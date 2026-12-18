@@ -6568,9 +6568,10 @@
     const fx = { on: {}, reads: [], bad: [] };
     // What a state read tells the core about them (the full parse would need a whole dump).
     function fxStateRead() {
-      fxReads.known = fxReads.asked;
-      for (const k of FX_BLOCK_KEYS) if (!(state.stateAskedAt <= fxReads.at[k])) fxReads.off[k] = !fx.on[k];
+      for (const k of FX_BLOCK_KEYS) if (!(fxReads.askedAt < fxReads.at[k])) fxReads.off[k] = !fx.on[k];
+      fxReads.taken();
     }
+    let unanswered = 0;   // state reads dropped by hooks.dropStateReads: they count as answered with the next one that is
     const saved = new Map(); // preset -> snapshot JSON
     // Which of the demo's sounds each preset slot holds (a preset move reorders them).
     const origin = Array.from({ length: 64 }, (_, i) => i + 1);
@@ -6744,7 +6745,10 @@
       if (state.stateMode === 'current' || state.stateMode === 'metadata') setTimeout(() => { if (state.stateMode !== 'library') state.stateMode = 'idle'; }, 20);
       // A current-state read (1 {1:3 3:1 4:1 5:1}) completes like the core's parse would end it: the preset load is
       // over and the read counts (pro/live-sync.js). Test hook: hooks.dropStateReads leaves it unanswered.
-      if (type === 1 && bytes[4] === 0x18 && bytes[5] === 0x01 && !hooks.dropStateReads) {
+      const stateAsked = type === 1 && bytes[4] === 0x18 && bytes[5] === 0x01;
+      if (type === 1 && !stateAsked) setTimeout(() => fxReads.answered(), 20);   // the lists
+      if (stateAsked && hooks.dropStateReads) unanswered++;
+      else if (stateAsked) {
         setTimeout(() => {
           if (state.stateMode === 'current') state.stateMode = 'idle';
           state.protocol.presetLoad = false;
@@ -6753,6 +6757,8 @@
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
             state.currentCapture = { name: audition.capture, id: '', inBank: [...state.captureNames.values()].some(n => sameName(n, audition.capture)) };
           } else if (audition.presetCapture) { state.currentCapture = audition.presetCapture; audition.presetCapture = null; }
+          fxReads.owed = Math.max(1, fxReads.owed - unanswered); unanswered = 0;
+          fxReads.answered();
           fxStateRead();
           NanoLive.noteStateRead({ tempo: false });
           if (fwAtLeast23()) reportTempo();   // 55 / 56 / 61, as the pedal's dump carries them
@@ -7050,6 +7056,8 @@
       NanoLive.presetKnown();
       fromPreset(2);
       for (const k of FX_BLOCK_KEYS) fx.on[k] = state.blocks[k].on;
+      fxReads.connected(); unanswered = 0;
+      fxReads.asked = fxReads.change; fxReads.askedAt = ++fxReads.tick;
       fxStateRead();
       reportFxModels();
       applyStateDump();

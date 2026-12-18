@@ -690,11 +690,42 @@ const fxReads = {
       current: null,                    // { key, payload, sent }: the read under way; none after a cancel
       change: 0, asked: 0, known: -1,   // counts preset changes: up to now, when a state was asked for, the one last read
       off: {}, at: {},                  // the effects that are off, and when that was last switched or reported
-      switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = Date.now(); },
+      tick: 0, askedAt: 0,              // the order of things: `at`, and when a state was last asked for
+      // State answers (type 2) the Nano still owes. They don't say which request they are for, so one that comes late
+      // looks like the newest one's. Nothing is read, and no answer counts, until all have come or the link is new.
+      owed: 0, tail: [], missed: false, turning: null,
+      connected() { Object.assign(fxReads, { known: -1, owed: 0, tail: [], missed: false, turning: null }); fxReads.change++; },
+      switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
       readable(key) {
         const block = state.blocks[key];
-        return fxReads.known === fxReads.change && !fxReads.off[key] && Boolean(block && block.on && block.model !== 'None');
+        return !fxReads.owed && fxReads.known === fxReads.change && !fxReads.off[key] && Boolean(block && block.on && block.model !== 'None');
       },
+      // Every packet that comes in: the last one of a state answer (it ends with its type) settles one request.
+      heard(data) {
+        const first = (data[1] & 0x40) !== 0, last = (data[1] & 0x80) !== 0;
+        const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
+        if (!(first && last)) fxReads.tail = last ? [] : tail;   // (a short message between the packets of a long one)
+        if (last && tail.join() === '2,0,0,0') fxReads.answered();
+      },
+      answered() {
+        if (fxReads.owed && --fxReads.owed === 0 && fxReads.missed) setTimeout(fxReads.askAgain, 50);
+      },
+      // A state answer was taken over: it counts only as the newest request's, with no other one to come.
+      taken() {
+        fxReads.missed = fxReads.owed > 0;
+        fxReads.known = fxReads.missed ? -1 : fxReads.asked;
+        if (fxReads.missed) log('Effect values wait: ' + fxReads.owed + ' more state answer(s) to come.');
+      },
+      // All have come, but an earlier answer was taken in place of the newest: asked once more.
+      askAgain() {
+        if (!state.connected || !fxReads.missed || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
+        if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
+        fxReads.missed = false;
+        state.feBytes = [];   // (the newest answer ended up here)
+        requestCurrentPresetState();
+      },
+      // What must not have changed while a switch-on is being written, for it to count.
+      since(key) { return [fxReads.change, state.selectedPreset, fxReads.at[key]].join(); },
       // A switch frame's { key, on }, else null.
       switchOf(payload) {
         if (frameType(payload) !== MSG.BypassControl) return null;
@@ -704,21 +735,27 @@ const fxReads = {
       // Right before a packet is written: false = it must not go.
       mayGo(payload) {
         const type = frameType(payload);
+        if (type === 1) {   // the state, or the lists (the state is in there too)
+          fxReads.owed++;
+          fxReads.asked = fxReads.change;
+          fxReads.askedAt = ++fxReads.tick;
+        }
         if (type === MSG.SetPresetSlotsRequest) {
           const preset = framePayloadFields(payload)[4];
           if (!(preset && preset[0] && preset[0].value > 63)) fxReads.change++;   // (-1: only a footswitch is assigned)
         }
         const turned = fxReads.switchOf(payload);
         if (turned && !turned.on) fxReads.switched(turned.key, false);
+        fxReads.turning = turned && turned.on ? fxReads.since(turned.key) : null;
         if (type !== 137) return true;
         const read = fxReads.current;
         if (!read || read.payload !== payload || state.pendingParamBlock !== read.key || !fxReads.readable(read.key)) return false;
         return read.sent = true;
       },
-      // The Nano has taken it.
+      // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
       went(payload) {
         const turned = fxReads.switchOf(payload);
-        if (turned && turned.on) fxReads.switched(turned.key, true);
+        if (turned && turned.on && fxReads.turning === fxReads.since(turned.key)) fxReads.switched(turned.key, true);
       }
     };
 
@@ -879,6 +916,7 @@ async function connectNano() {
         autoLink.boardAlone = false;
         state.c305.addEventListener('characteristicvaluechanged', onC305);
 
+        fxReads.connected();
         state.connected = true;
         try { localStorage.setItem('nanoLastDevice', device.id); } catch (err) { /* no storage */ }
         // "Nano Cortex Controller": the hardware controller passes everything on to the Nano.
@@ -957,7 +995,6 @@ function beginPresetLoad() {
     }
 
 async function requestCurrentPresetState() {
-      fxReads.asked = fxReads.change;
       state.stateAskedAt = Date.now();   // (a model chosen after this is not in its answer)
       if (state.stateTimer) clearTimeout(state.stateTimer);
       state.stateTimer = null;
@@ -1024,6 +1061,7 @@ function onC305(event) {
       const data = new Uint8Array(event.target.value.buffer.slice(0));
       if (frameType(data) === MSG.TunerMetering) { handleTunerMetering(data); return; }
       if (frameType(data) === 64 && capMeter(data)) return;   // capture meters (many per second, not logged)
+      fxReads.heard(data);
       if (frameType(data) === MSG.ControllerSwitch) { controllerSwitch(data); return; }
       if (ctlPacket(data)) return;
       log('RX C305: ' + hex(data.slice(0, 24)) + (data.length > 24 ? ' ...' : ''));
@@ -1261,7 +1299,7 @@ function parseBufferedCurrentState() {
       state.stateMode = 'idle';
 
       state.protocol.presetLoad = false;
-      fxReads.known = fxReads.asked;
+      fxReads.taken();
 
       requestCabIRParamRefresh();
       queueFXParamRefreshes();
@@ -1372,7 +1410,7 @@ function applyFXEnabledStatesFromCurrentState(fields) {
       const entry = fields[31] && fields[31][0] ? fields[31][0] : null;
       if (!entry || !entry.raw || entry.raw.length < 5) {
         log('FX bypass states not found.');
-        if (fxSwitch.preset !== state.selectedPreset) FX_BLOCK_KEYS.forEach(key => { fxReads.off[key] = true; });   // not known: not read
+        if (fxSwitch.preset !== state.selectedPreset || fxReads.known !== fxReads.change) FX_BLOCK_KEYS.forEach(key => { fxReads.off[key] = true; });   // not known: not read
         return;
       }
 
@@ -1382,7 +1420,7 @@ function applyFXEnabledStatesFromCurrentState(fields) {
 
       keys.forEach((key, index) => {
         const reported = entry.raw[index] === 0, switched = fxSwitch.switched[key];
-        if (!(state.stateAskedAt <= fxReads.at[key])) fxReads.off[key] = !reported;   // (else it was switched since)
+        if (!(fxReads.askedAt < fxReads.at[key])) fxReads.off[key] = !reported;   // (else it was switched since)
         if (otherPreset || reported !== fxSwitch.reported[key] || reported === switched) {
           delete fxSwitch.switched[key];   // the report moved or agrees: it counts
           state.blocks[key].on = reported;
