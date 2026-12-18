@@ -522,6 +522,7 @@
     },
     async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
+      if (!U.listsRead()) refuseWith(U.LISTS_UNREAD);
       return {
         line: 'listed the presets',
         result: {
@@ -747,6 +748,7 @@
     async assign_footswitch(a, ctx) {
       const f = U.FOOTSWITCHES.find((x) => x.label === a.footswitch);
       const n = a.preset;
+      if (!U.listsRead()) refuseWith(U.LISTS_UNREAD);
       const now = fsPreset(f.key);
       if (now === n) return { line: 'footswitch ' + f.label + ' already loads preset ' + n, result: { assigned: true, footswitch: f.label, preset: n } };
       const ok = await confirmDialog(ctx, {

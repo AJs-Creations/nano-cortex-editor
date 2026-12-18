@@ -1113,7 +1113,7 @@ async function run() {
     const names = async () => JSON.parse(await held())[0], loadedLists = () => js('state.protocol.metadataLoaded');
     const askLists = async () => { await js('state.protocol.metadataLoaded = false; void refreshLists()'); await sleep(60); };
     await js('__demo.hooks.dropListReads = true'); await settle();
-    const own = await held();
+    const own = await held(), slotNames = await js('JSON.stringify([[...state.captureNames], [...state.irNames]])');
     await askLists(); await stream('metadata', stateAnswer);
     check('a state answer that comes while the lists are waited for does not replace them', (await held()) === own && !(await loadedLists()), (await held()).slice(0, 200));
     await stream('metadata', lists(40));
@@ -1127,7 +1127,43 @@ async function run() {
     const readsBefore = await js('state.protocol.metadataLoaded = false; state.presetNames.set(1, "Old"); NanoLive.stateReads');
     await stream('current', lists());
     check('lists that come while a state is waited for are taken as the lists, not as the state', (await names())[0][1] === 'Listed 1' && (await js('NanoLive.stateReads')) === readsBefore && (await js('state.stateMode')) === 'current', JSON.stringify([(await names())[0], readsBefore, await js('NanoLive.stateReads'), await js('state.stateMode')]));
-    await js('state.stateMode = "idle"; __demo.hooks.dropListReads = false'); await reread();
+    await js(`(() => { const [caps, irs] = ${slotNames}; state.stateMode = 'idle'; __demo.hooks.dropListReads = false; state.captureNames = new Map(caps); state.irNames = new Map(irs); })()`); await reread();
+    check('… and the demo has its own lists back', (await held()) === own, (await held()).slice(0, 200));
+
+    // Until the list was read on this connection, nothing is written to a preset picked from it.
+    const changes = async (m) => (await txSince(m)).filter(t => /^TX (save preset|Delete preset|Rename|Move preset|Assign)/i.test(t));
+    const unread = () => js('document.getElementById("toast").textContent'), noModal = () => js('!document.querySelector(".modal-bg")');
+    const here = await js('state.selectedPreset'), attempts = {
+      'Save as (keyboard)': () => key('s', [MOD, 'shift']),
+      'Save as (button)': () => js('void __nanoAgentUI.doSaveAs(); 0'),
+      'Save as onto a preset': () => js('void __nanoAgentUI.doSaveAs(40, { name: "Asked For" }); 0'),
+      'Rename': () => js('void __nanoAgentUI.doRename({ name: "Asked For" }); 0'),
+      'Delete': async () => { await rightClick('.preset-row[data-n="5"]'); await js(ctxItem('Delete') + '.click()'); },
+      'reorder': () => js('void __movePresetOrder(4, 6); 0'),
+      'footswitch': () => js('void __nanoAgentUI.assignFootswitch("a1", 8); 0'),
+    };
+    const went = {};
+    for (const [what, run] of Object.entries(attempts)) {
+      await js('state.protocol.metadataLoaded = false; toast("-")');
+      const m = await mark(); await run(); await settle();
+      went[what] = [(await changes(m)).length, await noModal(), /^The preset list has not been read/.test(await unread())];
+      if (!(await noModal())) await key('Escape');
+    }
+    check('before the list was read: Save as (also by keyboard), Delete, Rename, reorder and footswitches don’t start', Object.values(went).every(r => r[0] === 0 && r[1] && r[2]), JSON.stringify(went));
+    const saveAs = async (meanwhile) => {
+      await js('state.protocol.metadataLoaded = true; state.emptyPresets.add(40); state.presetNames.set(40, "Empty"); toast("-"); void __nanoAgentUI.doSaveAs(40, { name: "Asked For" }); 0'); await waitFor('!!document.querySelector(".modal .btn.primary")');
+      const warned = await js('document.querySelector(".modal .warn").textContent'), m = await mark();
+      await js(meanwhile); await click('.modal .btn.primary'); await waitFor('!document.querySelector(".modal-bg")'); await settle();
+      return [warned, (await changes(m)).length, await unread()];
+    };
+    const lost = await saveAs('state.protocol.metadataLoaded = false; 0'), taken = await saveAs('state.emptyPresets.delete(40); state.presetNames.set(40, "Mine"); 0');
+    check('Save as checks the list again when it saves: not read any more', lost[0] === '' && lost[1] === 0 && /has not been read/.test(lost[2]), JSON.stringify(lost));
+    check('… or the preset it was going to is in use now', taken[0] === '' && taken[1] === 0 && /Preset 40 changed on the pedal meanwhile/.test(taken[2]), JSON.stringify(taken));
+    await js('state.protocol.metadataLoaded = true; __demo.hooks.dropStateReads = true; toast("-")'); await js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 0x01, 0x20, ${here - 1}, 0x28, state.presetSlots.a1, 0x30, state.presetSlots.b1, 0x38, state.presetSlots.a2, 0x40, state.presetSlots.b2], MSG.SetPresetSlotsRequest).buffer } } }); 0`); await js('void __nanoAgentUI.doSaveAs(); 0'); await sleep(30);
+    const unsettled = [await noModal(), await unread()];
+    await js('__demo.hooks.dropStateReads = false'); await js(`selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
+    check('Save as does not open before the current preset was read', unsettled[0] && /still being read/.test(unsettled[1]), JSON.stringify(unsettled));
+    await reread();
   }
 
   // ---------------------------------------------------------------- footswitches (4-Preset mode slots IA IB IIA IIB)
@@ -5398,6 +5434,11 @@ async function run() {
     const odd = (await mc.call('list_presets')).data.presets;
     await js(`state.presetNames.set(50, ${JSON.stringify(wasNamed)}); state.presetNames.set(51, 'Empty'); state.emptyPresets?.add(50); state.emptyPresets?.add(51); 0`);
     check('list_presets: a preset called "Empty", or without a readable name, is not empty', odd[49].empty === false && odd[49].name === 'Empty' && odd[50].empty === false && odd[50].name === 'Preset 51' && odd[51].empty === true, JSON.stringify(odd.slice(48, 53)));
+
+    await js('state.protocol.metadataLoaded = false'); const unreadSent = await mark();
+    const unreadCalls = []; for (const [tool, args] of [['list_presets', {}], ['save_as', { name: 'Asked For' }], ['rename', { name: 'Asked For' }], ['assign_footswitch', { footswitch: 'IB', preset: 9 }]]) unreadCalls.push(await mc.call(tool, args));
+    await js('state.protocol.metadataLoaded = true');
+    check('before the preset list was read, the tools that rely on it say so and send nothing', unreadCalls.every(r => r.isError && /preset list has not been read/.test(r.text)) && reads(await txSince(unreadSent)).length === 0, JSON.stringify(unreadCalls.map(r => [r.isError, String(r.text).slice(0, 90)])));
 
     // apply_tone: everything validated first, applied in order, read back; the exact packets, the UI updated.
     const post3 = fx.slots.find(s => s.slot === 'post3');

@@ -46,7 +46,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   the footswitch picker and AI assistants follow the same rule.
 - **Preset list:** another answer from the pedal that came while the editor was reading the lists could replace all preset,
   capture and cab names with nothing. The lists are replaced only by a whole list now. Otherwise the old ones stay, and a
-  message says that they could not be read.
+  message says that they could not be read. Save as, Delete, Rename, reordering and footswitch assignment wait until the list
+  was read on this connection, and Save as checks the chosen preset again before it writes.
 
 ## 1.3.0 — 2026-11-24
 
