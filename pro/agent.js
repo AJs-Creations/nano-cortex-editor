@@ -215,7 +215,9 @@
   const fsPreset = (key) => { const v = state.presetSlots && state.presetSlots[key]; return Number.isInteger(v) && v >= 0 && v < 64 ? v + 1 : null; };
 
   // ------------------------------------------------------------------ planning edits (validate first, then apply)
-  // Each planner checks one part against the state before the call and returns { lines, ops }; ops run in order.
+  // Each planner checks one part against the state before the call and returns { lines, ops }; ops run in order, each a
+  // step with its own words, so a change that stops halfway can be told apart.
+  const step = (what, run) => ({ what, run });
   function planAmp(a) {
     const lines = [], ops = [];
     const before = { level: ampOf(state.amp.level), volume_db: round1(state.captureVolumeDb || 0) };
@@ -229,23 +231,23 @@
       if (a[k] === undefined) continue;
       const raw = rawOfAmp(a[k]);
       parts.push(label + ' ' + round1(a[k]).toFixed(1));
-      ops.push(() => { state.amp[k] = raw; U.noteExpressionLocalOverride(k, 'range', raw); return setAmpKnob(k, raw); });
+      ops.push(step('amp ' + parts.at(-1), () => { state.amp[k] = raw; U.noteExpressionLocalOverride(k, 'range', raw); return setAmpKnob(k, raw); }));
     }
     if (a.volume_db !== undefined) {
       const v = round1(a.volume_db);
       parts.push('volume ' + fmtDb(v));
-      ops.push(() => { state.captureVolumeDb = v; U.noteExpressionLocalOverride('level', 'range', v); return setCaptureVolumeDb(v); });
+      ops.push(step('amp ' + parts.at(-1), () => { state.captureVolumeDb = v; U.noteExpressionLocalOverride('level', 'range', v); return setCaptureVolumeDb(v); }));
     }
     if (parts.length) lines.push('amp ' + parts.join(', '));
     return { lines, ops };
   }
   function planGate(g) {
     const parts = [], ops = [];
-    if (g.on !== undefined) { parts.push(g.on ? 'on' : 'off'); ops.push(() => U.setStageOn('gate', g.on)); }
+    if (g.on !== undefined) { parts.push(g.on ? 'on' : 'off'); ops.push(step('gate ' + parts.at(-1), () => U.setStageOn('gate', g.on))); }
     if (g.reduction !== undefined) {
       const r = Math.round(g.reduction);
       parts.push('reduction ' + r + ' %');
-      ops.push(() => { NanoLive.gate.setPercent(r); U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); });
+      ops.push(step('gate ' + parts.at(-1), () => { NanoLive.gate.setPercent(r); U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); }));
     }
     return { lines: parts.length ? ['gate ' + parts.join(', ')] : [], ops };
   }
@@ -258,21 +260,23 @@
       if (t.level_db > C.safety.cabLevelDbMax + EPS && t.level_db > before + EPS) refuseWith(maxRefusal('cab level_db', '+' + fmtNum(C.safety.cabLevelDbMax) + ' dB'));
       const v = round1(t.level_db);
       parts.push('level ' + fmtDb(v));
-      ops.push(() => setCabIRLevelDb(v));
+      ops.push(step('cab ' + parts.at(-1), () => setCabIRLevelDb(v)));
     }
-    if (t.high_pass_hz !== undefined) { const v = Math.round(t.high_pass_hz); parts.push('high pass ' + v + ' Hz'); ops.push(() => setCabIRHighPassHz(v)); }
-    if (t.low_pass_hz !== undefined) { const v = Math.round(t.low_pass_hz); parts.push('low pass ' + v + ' Hz'); ops.push(() => setCabIRLowPassHz(v)); }
+    if (t.high_pass_hz !== undefined) { const v = Math.round(t.high_pass_hz); parts.push('high pass ' + v + ' Hz'); ops.push(step('cab ' + parts.at(-1), () => setCabIRHighPassHz(v))); }
+    if (t.low_pass_hz !== undefined) { const v = Math.round(t.low_pass_hz); parts.push('low pass ' + v + ' Hz'); ops.push(step('cab ' + parts.at(-1), () => setCabIRLowPassHz(v))); }
     return { lines: parts.length ? ['cab ' + parts.join(', ')] : [], ops };
   }
   function planCaptureSlot(slot, field = 'capture_slot') {
     const count = U.captureSlotCount();
     if (slot > count) refuseWith(msg('captureSlotRange', { field, count }));
-    return { lines: ['capture slot ' + slot + ' ' + quote(state.captureNames.get(slot) || 'Capture ' + slot)], ops: [() => U.pickCaptureSlot(slot)] };
+    const line = 'capture slot ' + slot + ' ' + quote(state.captureNames.get(slot) || 'Capture ' + slot);
+    return { lines: [line], ops: [step(line, () => U.pickCaptureSlot(slot))] };
   }
   function planCabSlot(slot, field = 'cab_slot') {
     const count = U.irSlotCount();
     if (slot > count) refuseWith(msg('cabSlotRange', { field, count }));
-    return { lines: ['cab slot ' + slot + ' ' + quote(state.irNames.get(slot) || 'IR ' + slot)], ops: [() => U.pickCabSlot(slot)] };
+    const line = 'cab slot ' + slot + ' ' + quote(state.irNames.get(slot) || 'IR ' + slot);
+    return { lines: [line], ops: [step(line, () => U.pickCabSlot(slot))] };
   }
   // A value for one effect parameter, checked against its range or options and the loudness step.
   function paramValue(title, p, value) {
@@ -316,7 +320,7 @@
     const params = changing ? startParams(key, b, model) : (starting ? structuredClone(b.params) : b.params);
     if (starting) for (const q of params) if (levelDb(q) && Number(q.value) > startDb) q.value = startDb;
     const after = params.map((q) => ({ ...q }));   // with this call's values, for the Sync checks
-    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(() => U.chooseModel(key, model.name)); }
+    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(step(lines.at(-1), () => { U.chooseModel(key, model.name); return model.name === 'None'; })); }
     const entries = Object.entries(e.params || {});
     if (entries.length) {
       if (unknown) refuseWith(title + ' holds an effect the editor does not know, so its parameters cannot be set.');
@@ -328,13 +332,13 @@
         const mine = after.find((q) => q.name === p.name);
         if (mine) mine.value = v;
         lines.push(title + ' ' + p.name + ' → ' + paramDisplayValue({ ...p, value: v }));
-        ops.push(() => {
+        ops.push(step(lines.at(-1), () => {
           const q = state.blocks[key].params.find((x) => x.name === p.name);
           if (!q) return;
           q.value = coerceParamValue(q, v);
           U.noteExpressionLocalOverride(key, 'param', q);
           return setFXParam(key, q);
-        });
+        }));
       }
     }
     for (const [name] of entries) {
@@ -345,17 +349,17 @@
       if (!levelDb(q) || entries.some(([n]) => ci(n, q.name))) continue;
       const v = roundToStep(Math.min(Number(q.value), startDb), q.meta.step || 0.1);   // always written: the pedal may hold a value the editor has not read
       lines.push(title + ' ' + q.name + ' → ' + paramDisplayValue({ ...q, value: v }));
-      ops.push(() => {
+      ops.push(step(lines.at(-1), () => {
         const x = state.blocks[key].params.find((y) => y.name === q.name);
         if (!x) return;
         x.value = coerceParamValue(x, v);
         return setFXParam(key, x);
-      });
+      }));
     }
     if (e.on !== undefined) {
       if (e.on && target === 'None' && !unknown) refuseWith(title + ' is empty: choose a model before switching it on.');
       lines.push(title + ' ' + (e.on ? 'on' : 'off'));
-      ops.push(() => U.setStageOn(key, e.on));
+      ops.push(step(lines.at(-1), () => U.setStageOn(key, e.on)));
     }
     return { lines, ops };
   }
@@ -363,23 +367,42 @@
   // Edits are checked against those amounts (loudness steps), so they wait as well.
   const PRESET_READ_MS = 5000;
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot']);
+  const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
   async function presetRead({ cab }) {
     const read = () => NanoLive.presetSettled() && (!cab || cabLevelKnown());
-    if (!(await waitUntil(() => !state.connected || read(), PRESET_READ_MS))) {
+    if (!(await waitUntil(() => !state.connected || read() || (!cab && presetMoved()), PRESET_READ_MS))) {
       // The cab's level comes after the state; ask once more when only that is missing.
       if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
     }
     if (!state.connected) refuseWith(C.errors.notConnected);
+    if (!cab && presetMoved()) return;   // the caller says so
     if (!read()) refuseWith(C.errors.busy);
   }
-  // In order, each one finished (its write sent, a switch's queued write included) before the next. They were checked
-  // against one preset, so they stop when the pedal goes to another.
-  async function runOps(ops) {
-    const preset = NanoLive.presetToken();
+  // The call being run belongs to the preset the pedal was on when it was made (a token of NanoLive; null: not known yet).
+  let boundTo = null;
+  const presetMoved = () => boundTo !== null && NanoLive.presetToken() !== boundTo;
+  function refusePartly(why, done, left) {
+    refuseWith(why + ' ' + (done.length ? 'Sent before that: ' + done.join('; ') + '. ' : 'Nothing was sent. ')
+      + (done.length && left.length ? 'Not sent: ' + left.join('; ') + '. ' : '')
+      + (presetMoved() ? 'Unsaved edits are lost when the pedal changes presets, so read' : 'Read') + ' the current preset before you try again.');
+  }
+  const MOVED = 'The pedal went to another preset after this was asked.';
+  // In order, each one finished (its write taken by the pedal, a switch's queued write included) before the next. They
+  // were checked against one preset, so they stop when the pedal goes to another, and the answer says how far it got.
+  // `after`: what else belongs to the change (apply_tone's read-back).
+  async function runOps(ops, after) {
+    const done = [];
+    const left = () => ops.slice(done.length).map((op) => op.what);
     for (const op of ops) {
-      if (NanoLive.presetToken() !== preset) refuseWith('The pedal went to another preset, so the rest of the change was not sent.');
-      await op();
+      if (presetMoved()) refusePartly(MOVED, done, left());
+      const written = U.trackEditWrites();
+      let result, writes;
+      try { result = await op.run(); } finally { writes = await written(); }
+      if (writes.every(Boolean) && (writes.length || result === true)) { done.push(op.what); continue; }
+      refusePartly(presetMoved() ? MOVED : 'The pedal did not take ' + op.what + '.', done, left());
     }
+    if (after && !presetMoved()) await after();
+    if (presetMoved()) refusePartly(MOVED, done, left());
     U.render();
   }
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -546,8 +569,7 @@
       }
       const plan = merge(...plans);
       if (!plan.ops.length) refuseWith('apply_tone got nothing to change.');
-      await runOps(plan.ops);
-      await readBack();
+      await runOps(plan.ops, readBack);
       return { line: 'applied a tone: ' + plan.lines.join('; '), result: { changes: plan.lines, preset: currentPreset() } };
     },
     async set_amp(a) {
@@ -778,7 +800,7 @@
     if (a.slot === undefined && a.on === undefined) refuseWith('Give slot, on, or both.');
     if (a.slot !== undefined && a.on === false) refuseWith(msg('slotOrOff'));
     const plan = a.slot !== undefined ? (kind === 'capture' ? planCaptureSlot(a.slot, 'slot') : planCabSlot(a.slot, 'slot'))
-      : { lines: [(kind === 'capture' ? 'capture ' : 'cab ') + (a.on ? 'on' : 'off')], ops: [() => U.setStageOn(key, a.on)] };
+      : { lines: [key + (a.on ? ' on' : ' off')], ops: [step(key + (a.on ? ' on' : ' off'), () => U.setStageOn(key, a.on))] };
     await runOps(plan.ops);
     const slot = kind === 'capture' ? U.activeCaptureSlot() : U.activeIRSlot();
     const name = kind === 'capture' ? (state.currentCapture.name || '') : (state.currentIR.shortName || '');
@@ -812,12 +834,18 @@
   // ------------------------------------------------------------------ running a call
   // One at a time (the shell already sends them one by one; this keeps it so if a reply is late).
   let chain = Promise.resolve();
+  // An edit is for the preset the pedal was on when the call was made, which may be a while before its turn. The shell
+  // queues calls too: it announces each one (onArrived) as it comes in. A preset change of the assistant's own, in a call
+  // before this one, is what it meant: `ownMove` is the token after the last of those.
+  let ownMove = 0;
+  const arrivals = new Map();   // the shell's number of a call → the token when it came in
   function run(tool, args, client) {
-    const job = chain.then(() => runOne(tool, args, client));
+    const at = NanoLive.presetToken();
+    const job = chain.then(() => runOne(tool, args, client, at));
     chain = job.catch(() => {});
     return job;
   }
-  async function runOne(tool, argsIn, client) {
+  async function runOne(tool, argsIn, client, at) {
     await contractReady();
     const args = argsIn && typeof argsIn === 'object' && !Array.isArray(argsIn) ? argsIn : {};
     const refuse = (msg) => { say('refused ' + tool + ': ' + msg); return { ok: false, error: msg }; };
@@ -830,20 +858,29 @@
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
-      if (EDITS.has(tool)) await presetRead({ cab: false });
+      if (EDITS.has(tool)) {
+        boundTo = at === null ? null : Math.max(at, ownMove);
+        await presetRead({ cab: false });
+        if (presetMoved()) refusePartly(MOVED, [], []);
+        boundTo = NanoLive.presetToken();
+      }
       const r = await TOOLS[tool](args, ctx);
+      if (OWN_MOVES.has(tool) && (r.result.preset || r.result).number === state.selectedPreset) ownMove = NanoLive.presetToken() || 0;
       say(r.line);
       return { ok: true, result: r.result };
     } catch (err) {
       if (err === CANCELLED) { say(tool + ' cancelled in the editor'); return { ok: false, error: C.errors.cancelled }; }
       if (err instanceof Refusal) return refuse(err.message);
       return refuse('The editor hit an error: ' + ((err && err.message) || err));
-    } finally { disarm(); }
+    } finally { disarm(); boundTo = null; }
   }
   let current = null;   // the call being run: { id }
+  if (bridge && bridge.onArrived) bridge.onArrived((n) => arrivals.set(n, NanoLive.presetToken()));
   if (bridge) bridge.onCall((call) => {
     const c = call && typeof call === 'object' ? call : {};
-    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null); });
+    const at = arrivals.has(c.arrival) ? arrivals.get(c.arrival) : NanoLive.presetToken();
+    for (const n of arrivals.keys()) if (n <= c.arrival) arrivals.delete(n);   // calls come in order
+    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null, at); });
     chain = job.catch(() => {}).then(() => { current = null; });
     job.then((answer) => bridge.reply(c.id, answer));
   });

@@ -8,7 +8,8 @@
 // IPC (page side: window.nanoAgent in src/editor-preload.js; every request checks that it came from the editor page):
 //   agent-contract  → mcp/tools.json             agent-status → the status below      agent-set(on) → the status
 //                    (off stops the server, closes every connection and cancels the open call's dialog)
-//   agent-call      ← { id, tool, args, client } (to the page)   agent-reply(id, { ok, result | error }) (from the page)
+//   agent-arrived   ← n (a call came in and may have to wait its turn)
+//   agent-call      ← { id, tool, args, client, arrival: n } (to the page)   agent-reply(id, { ok, result | error }) (from the page)
 //   agent-status    ← status (pushed on change)  agent-connected ← label (a new assistant)
 //   agent-front     the page opened an assistant confirmation: bring the window to the front
 //   agent-cloud(op, args)  op: search | bundle | open | signed-in
@@ -33,11 +34,12 @@ function statusText(on, st) {
 
 function createAgentShell({ ipcMain, getPage, store, env = process.env, version = '0.0.0', setup, cloud = {}, focusWindow = () => {}, log = () => {} }) {
   const pending = new Map();   // call id → { resolve, timer }
-  let nextId = 1;
+  let nextId = 1, arrivals = 0;
 
   const server = createMcpServer({
     env, editor: { name: 'Nano Cortex Editor', edition: 'electron', version },
     onCall: forward,
+    onArrived: () => { push('agent-arrived', ++arrivals); return arrivals; },
     onStatus: () => push('agent-status', status()),
     onConnect: (label) => { log('[assistants] ' + label + ' connected'); push('agent-connected', label); },
     log: (m) => log('[assistants] ' + m),
@@ -66,7 +68,7 @@ function createAgentShell({ ipcMain, getPage, store, env = process.env, version 
     return new Promise((resolve) => {
       const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: 'The editor page did not answer.' }); }, pageTimeout(tool, args));
       pending.set(id, { resolve: (r) => { clearTimeout(timer); resolve(r); }, timer });
-      p.send('agent-call', { id, tool, args, client: client || null });
+      p.send('agent-call', { id, tool, args, client: client || null, arrival: call ? call.arrival : undefined });
       // The helper went away or AI assistants were turned off: the page cancels that call's open dialog (as the
       // user's Cancel would), and the queue does not wait for its answer.
       if (call) call.onAbort(() => {

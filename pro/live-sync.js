@@ -92,17 +92,22 @@
 
   // ------------------------------------------------------------------ which preset the values belong to
   // From the moment a preset change starts (here or on the pedal) until its state has been read, the amounts in `state`
-  // are the old preset's. `presetToken` changes with every load, so an edit begun before one can tell that it is late;
-  // `presetSettled` is false until a read that was asked for after the change has completed.
-  let presetLoads = 0;
-  let awaited = { load: true, asked: false };   // nothing is known before the first read of a connection
-  const presetToken = () => presetLoads + '/' + state.selectedPreset;
+  // are the old preset's. `presetToken` is a number that grows with every load, so an edit begun before one can tell that
+  // it is late; null before the first read of a connection, when nothing is known. `presetSettled` is false until a read
+  // that was asked for after the change has completed.
+  let presetLoads = 1, known = false, loadedPreset = 0, selecting = 0;
+  let awaited = { load: true, asked: false };
+  const presetToken = () => (known ? presetLoads : null);
   const presetSettled = () => state.connected && !awaited.load && state.stateMode !== 'metadata';
-  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; };
-  // Queued knob writes (the ones with a coalescing key) were made for the preset that is gone.
+  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; };
+  const presetKnown = () => { awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
+  // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models.
+  const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);
+  // Queued knob writes (edits with a coalescing key) were made for the preset that is gone. Others with a key stay, such
+  // as the one that closes the pedal's tempo screen.
   function dropQueuedEdits() {
     for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
-      if (!gattWriteQueue[i].key) continue;
+      if (!gattWriteQueue[i].key || !EDIT_TYPES.has(frameType(gattWriteQueue[i].payload))) continue;
       const [job] = gattWriteQueue.splice(i, 1);
       log('Not sent, the preset changed: ' + job.label);
       job.waiters.forEach(resolve => resolve(false));
@@ -110,8 +115,12 @@
   }
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
-    if (state.connected) noteLoadStarted();   // the core begins the load only once the pedal has taken the write
-    return coreSelectPreset.apply(this, arguments);
+    if (!state.connected) return coreSelectPreset.apply(this, arguments);
+    noteLoadStarted();   // the core begins the load only once the pedal has taken the write
+    selecting++;
+    const done = coreSelectPreset.apply(this, arguments);
+    loadedPreset = state.selectedPreset;   // the core has set it by now
+    return Promise.resolve(done).finally(() => { selecting--; });
   };
 
   // ------------------------------------------------------------------ state reads
@@ -128,6 +137,10 @@
   function noteStateRead() {
     stateReads++;
     if (awaited.asked) awaited.load = false;
+    if (!awaited.load) {
+      if (known && state.selectedPreset !== loadedPreset) presetLoads++;   // the pedal is on another one than it last said
+      presetKnown();
+    }
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
   }
 
@@ -305,7 +318,8 @@
   window.beginPresetLoad = function () {
     cancelExpression();
     cancelStateRefresh();
-    noteLoadStarted();
+    // The load selectPreset announced, or a new one.
+    if (selecting && state.selectedPreset === loadedPreset) awaited = { load: true, asked: false }; else noteLoadStarted();
     dropQueuedEdits();
     return coreBeginPresetLoad.apply(this, arguments);
   };
@@ -426,11 +440,12 @@
     cancelExpression();
     recentFXParam = null;
     noteLoadStarted();
+    known = false;
   }
 
   window.NanoLive = {
-    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
-    presetKnown() { awaited.load = false; },   // demo mode fills the state in without a read
+    MSG: LIVE_MSG, EDIT_TYPES, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
+    presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,

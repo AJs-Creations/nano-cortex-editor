@@ -1749,21 +1749,25 @@
   // Edits on their way to the pedal. Its dirty report (115) comes after an edit lands, so a prompt right after an
   // edit would see a clean preset: an edit write queued or in flight, or sent less than 300 ms ago with no 115 since,
   // counts as unsaved for the "Save changes to …?" prompts (isDirtyNow). The mark in the header stays the pedal's.
-  const EDIT_WRITE_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);   // knobs, slots, bypass, expression, cab, FX, models
   const editWrites = { inFlight: 0, lastSentAt: 0, lastReportAt: 0 };
   const isEditWrite = (p) => {
     const type = p && p.length >= 6 ? frameType(p) : null;
-    return EDIT_WRITE_TYPES.has(type) || (type === TEMPO_MSG && p[2] === 0x18 && p[3] === 0);   // tempo: the preset's, not the live one
+    return NanoLive.EDIT_TYPES.has(type) || (type === TEMPO_MSG && p[2] === 0x18 && p[3] === 0);   // tempo: the preset's, not the live one
   };
+  // While an assistant's edit runs: the outcome of every edit write it makes (true = the pedal took it).
+  let trackedWrites = null;
+  function trackEditWrites() { const list = trackedWrites = []; return () => { trackedWrites = null; return Promise.all(list); }; }
   const coreWriteC304 = window.writeC304;
   window.writeC304 = function (label, payload) {
     if (!isEditWrite(payload)) return coreWriteC304.apply(this, arguments);
     editWrites.inFlight++;
-    return coreWriteC304.apply(this, arguments).then((ok) => {
+    const written = coreWriteC304.apply(this, arguments).then((ok) => {
       editWrites.inFlight--;
       if (ok) editWrites.lastSentAt = Date.now();
       return ok;
     });
+    if (trackedWrites) trackedWrites.push(written);
+    return written;
   };
   const coreTypedForDirty = window.handleTypedMessage;
   window.handleTypedMessage = function (data) {
@@ -5008,9 +5012,10 @@
     let val = el('div', { class: 'val' });
     root.append(label, svg, val);
 
-    // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it.
-    const preset = NanoLive.presetToken();
-    const late = () => NanoLive.presetToken() !== preset;
+    // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it. One
+    // drawn while a preset loads still shows the last one's value, so nothing may start from it: the read redraws it.
+    const preset = NanoLive.presetToken(), read = NanoLive.presetSettled();
+    const late = () => !read || NanoLive.presetToken() !== preset;
 
     let current = snap(o.get());
     const draw = () => {
@@ -5036,7 +5041,7 @@
     // newer one by then. Expression-assignment knobs omit `send` because their type-62
     // message replaces the whole assignment set and should still be committed once.
     const setLive = (v, force = false) => {
-      if (late()) { render(); return false; }
+      if (late()) { if (!read) toast('This preset is still being read from the pedal.'); render(); return false; }
       const next = snap(v);
       // `unknown`: the knob only rests here, its value isn't the pedal's, so choosing this very value is a change too.
       if (!force && next === current && !(o.unknown && o.unknown())) return false;
@@ -6399,7 +6404,7 @@
     const reply = (frame) => setTimeout(() => handleTypedMessage(frame), 30);
     const notify = (frame) => setTimeout(() => window.onC305({ target: { value: { buffer: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) } } }), 30);
     const reassemble = NanoTransfer.makeReassembler();
-    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, dropStateReads, quiet115, writeDelay
+    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, dropStateReads, quiet115, writeDelay, refuseWrite
     // A capture audition on the (demo) pedal. While it plays, a state read reports the previewed capture as the current
     // one, as the pedal does; after the stop the next read reports the preset's own capture again.
     const audition = { capture: '', presetCapture: null };
@@ -6740,7 +6745,8 @@
       CAPTURES.forEach((c, i) => state.captureNames.set(i + 1, c));
       IRS.forEach((_, i) => state.irNames.set(i + 1, IR_NAME(i + 1)));
       // Test hook: hooks.writeDelay (ms) keeps each write in flight that long.
-      state.c304 = { writeValueWithResponse: async (bytes) => { onWrite(bytes); if (hooks.writeDelay) await new Promise(r => setTimeout(r, hooks.writeDelay)); } };
+      // hooks.refuseWrite: a write whose label starts with it fails.
+      state.c304 = { writeValueWithResponse: async (bytes) => { if (hooks.refuseWrite && (window.__ui.logs.at(-1) || { text: '' }).text.startsWith('TX ' + hooks.refuseWrite)) throw new Error('refused by the test'); onWrite(bytes); if (hooks.writeDelay) await new Promise(r => setTimeout(r, hooks.writeDelay)); } };
       state.firmware = DEMO_FW;
       origWait = window.waitForPresetState;
       window.waitForPresetState = async () => true; // no state read-back without a pedal
@@ -6789,7 +6795,7 @@
   // through the real packet builders (and demo mode answers them). Nothing here runs code or sends raw packets.
   function setStageOn(key, on) {   // the bypass switch, set to a value instead of toggled (toggleStage)
     on = Boolean(on);
-    if (stageEnabled(key) === on) return Promise.resolve(false);
+    if (stageEnabled(key) === on) return Promise.resolve(true);   // nothing to send
     setStageEnabled(key, on);
     noteExpressionLocalOverride(key, 'bypass', on);
     queueStageEnabled(key, on);
@@ -6809,7 +6815,7 @@
     ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, PRESET_UNKNOWN,
     presetName, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
     isDirtyNow, stageEnabled, sameName, auditioning, irAuditioning, fwAtLeast23, clampTempo,
-    setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
+    trackEditWrites, setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
     setTempo: (bpm) => tempoCommit(bpm),
     // The pedal's tempo range (NanOS 2.3+: 40–240 with decimals; before: 30–300 whole BPM), and whether an external
     // MIDI clock sets the tempo (then the pedal ignores tempo writes).

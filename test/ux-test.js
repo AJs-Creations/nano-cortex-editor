@@ -659,7 +659,7 @@ async function run() {
     Object.assign(state.blocks.pre1, ${pre1BeforeExpression});
     Object.assign(state.exp, ${expBeforeExpression});
     state.connected = true;
-    NanoLive.reset();
+    NanoLive.reset(); NanoLive.presetKnown();
     render();
   })()`);
   await frame();
@@ -684,7 +684,7 @@ async function run() {
   await rxExpressionPosition(255);
   tx = await txWait(n0, t => t.some(x => /^TX Pre FX 2 param refresh/.test(x)));
   check('an effect whose Amount parameter isn\'t known (' + vague.model + ') is not animated but read back', (await js('JSON.stringify(state.blocks.pre2.params.map(p => p.value))')) === vague.values && JSON.stringify(await js('NanoLive.expressionReadbackKeys()')) === '["pre2"]' && tx.some(t => /^TX Pre FX 2 param refresh/.test(t)), JSON.stringify(tx));
-  await js(`(() => { Object.assign(state.exp, ${expSaved2}); Object.assign(state.blocks.pre2, ${pre2Saved}); NanoLive.reset(); render(); })()`);
+  await js(`(() => { Object.assign(state.exp, ${expSaved2}); Object.assign(state.blocks.pre2, ${pre2Saved}); NanoLive.reset(); NanoLive.presetKnown(); render(); })()`);
   await settle();
 
   // type exact value
@@ -1621,10 +1621,40 @@ async function run() {
   await gateDump(178); await js(`state.selectedPreset = ${homePreset}; render()`); await frame();
   n0 = await mark();
   await js('__demo.hooks.writeDelay = 120');
-  await wheelGate(`state.gate.on = true; setGateReduction(72); setGateReduction(73); ${devicePreset(awayPreset)}`);
+  await wheelGate(`state.gate.on = true; setGateReduction(72); setGateReduction(73); void writeC304('Tempo screen close', buildFrame([0x18, 0x00], 145), 'tempo23-close'); ${devicePreset(awayPreset)}`);
   await loaded(); await settle(); await js('__demo.hooks.writeDelay = 0');
   tx = await gateWrites(n0);
   check('a knob write still waiting to be sent is dropped when the pedal changes presets', tx.length === 1 && !/73%/.test(tx[0]), JSON.stringify(tx));
+  check('… but not the command that closes the pedal’s tempo screen', (await txSince(n0)).some(t => /^TX Tempo screen close/.test(t)), JSON.stringify(await txSince(n0)));
+  await js(devicePreset(homePreset)); await loaded(); await settle();
+  // Between the change and the pedal's state the knob still shows the last preset's 70 %: nothing may start from it.
+  const gateState = (n, raw) => `state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 3, 0x68, ${n - 1}, 0xAD, 0x03, ...float32LE(${raw} / 255), 0xC5, 0x03, ...float32LE(120)]; parseBufferedCurrentState();`;
+  const asked = () => waitFor(() => js('state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning'));
+  const GATE_SVG = 'document.querySelector(\'[data-fk="gate-red"] svg\')';
+  await js(`state.selectedPreset = ${homePreset}; render()`); await frame(); await gateDump(178);
+  await js('__demo.hooks.dropStateReads = true');
+  await js(devicePreset(awayPreset)); await js('render()'); await frame(); await asked();
+  n0 = await mark();
+  await wheelGate('');
+  await js(`document.querySelector('[data-fk="gate-red"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))`);
+  await sleep(300); await settle(); await frame();
+  check('a knob redrawn before the new preset was read sends nothing (wheel, arrow key)', (await gateWrites(n0)).length === 0 && (await js('NanoLive.presetSettled()')) === false, JSON.stringify(await gateWrites(n0)));
+  // A drag begun before the read goes on after it: it began at the last preset's value.
+  n0 = await mark();
+  await js(`(() => {
+    const at = (type, y) => new PointerEvent(type, { clientX: 5, clientY: y, button: 0, bubbles: true, cancelable: true });
+    ${GATE_SVG}.dispatchEvent(at('pointerdown', 300));
+    ${gateState(awayPreset, 128)}
+    window.dispatchEvent(at('pointermove', 290));
+    window.dispatchEvent(at('pointerup', 290));
+  })()`);
+  await settle(); await frame();
+  check('… nor does a drag that began before the read', (await gateWrites(n0)).length === 0 && (await js('NanoLive.gate.raw')) === 128, JSON.stringify([await gateWrites(n0), await js('NanoLive.gate.raw')]));
+  n0 = await mark();
+  await wheelGate(''); await sleep(300); await settle();
+  tx = await gateWrites(n0);
+  check('… and once it was read, the knob starts from the new preset’s 20 %', tx.length === 1 && /21%/.test(tx[0]), JSON.stringify(tx));
+  await js('__demo.hooks.dropStateReads = false');
   await js(devicePreset(homePreset)); await loaded(); await settle();
   await js(`state.selectedPreset = ${homePreset}; clearLocalEdit(); render()`); await frame();
   await gateDump(178);
@@ -4290,6 +4320,83 @@ async function run() {
       await js(`selectPreset(${home}).then(() => __demo.load(${home}))`);
       await waitFor(() => js('!state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"')); await settle();
       await js('state.presetDirty = false; clearLocalEdit(); render()'); await frame();
+
+      // Back to `home` with the demo's own values, whatever a check before left behind.
+      const goHome = async () => {
+        await js('__demo.hooks.dropStateReads = false; __demo.hooks.writeDelay = 0');
+        await loaded(); await settle();
+        await js(`selectPreset(${home}).then(() => __demo.load(${home}))`);
+        await loaded(); await settle();
+        await js('state.presetDirty = false; clearLocalEdit(); render()'); await frame();
+      };
+      const third = [5, 6, 7].find(n => n !== home && n !== away);
+      const edits = async (n) => (await txSince(n)).filter(t => /^TX (Amp|Gate|Capture volume)/.test(t));
+      const answered = (n, raw) => js(`(() => { ${gateState(n, raw)} })()`);
+      const requested = (n) => waitFor(() => js(`state.selectedPreset === ${n} && state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning`));
+      let m;
+
+      // An edit belongs to the preset the pedal was on when the assistant asked.
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      await js(devicePreset(away)); await requested(away);
+      let waiting = mc.call('set_gate', { reduction: 30 });
+      await sleep(400);
+      await js(devicePreset(third)); await requested(third); await answered(third, 158);
+      let res = await waiting;
+      check('an edit waiting for one preset is refused when the pedal goes to a third', res.isError && /went to another preset/.test(res.text) && /Nothing was sent/.test(res.text) && (await edits(m)).length === 0 && (await js('NanoLive.gate.raw')) === 158, JSON.stringify([res.text.slice(0, 200), await edits(m)]));
+      await goHome();
+      // … also when it is still behind another call, outside the page.
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      await js(devicePreset(away)); await requested(away);
+      const reading = mc.call('get_current_preset');
+      waiting = mc.call('set_gate', { reduction: 30 });
+      await sleep(400);
+      await js(devicePreset(third)); await requested(third); await answered(third, 158);
+      const readThird = await reading;
+      res = await waiting;
+      check('… also when it was still queued behind another call', readThird.data.number === third && res.isError && /went to another preset/.test(res.text) && (await edits(m)).length === 0, JSON.stringify([readThird.data && readThird.data.number, res.text.slice(0, 200), await edits(m)]));
+      await goHome();
+      // The assistant's own preset change, asked for just before, is what it meant.
+      m = await mark();
+      const [selected, after] = await Promise.all([mc.call('select_preset', { number: away }), mc.call('set_gate', { reduction: 30 })]);
+      check('select_preset and set_gate sent together: the edit goes to the selected preset', !selected.isError && !after.isError && (await js('state.selectedPreset')) === away && (await edits(m)).length === 1, JSON.stringify([selected.text.slice(0, 120), after.text.slice(0, 200), await edits(m)]));
+      await js('state.presetDirty = false; clearLocalEdit()');
+      await goHome();
+
+      // apply_tone meets a preset change halfway, at its last write and while it reads back: it says how far it got.
+      m = await mark();
+      await js('__demo.hooks.writeDelay = 600');
+      let tone = mc.call('apply_tone', { amp: { gain: 2, bass: 3 }, gate: { reduction: 35 } });
+      await waitFor(async () => (await txSince(m)).some(t => /^TX Amp gain/.test(t)));
+      await js(devicePreset(away));
+      res = await tone;
+      await js('__demo.hooks.writeDelay = 0');
+      check('apply_tone stops when the pedal changes presets halfway: only the first write was sent', (await edits(m)).length === 1 && /^TX Amp gain/.test((await edits(m))[0]) && (await js('state.selectedPreset')) === away, JSON.stringify(await edits(m)));
+      check('… and says what was and was not sent', res.isError && /Sent before that: amp Gain 2\.0\. Not sent: amp Bass 3\.0; gate reduction 35 %\./.test(res.text), res.text.slice(0, 300));
+      await goHome();
+      m = await mark();
+      await js('__demo.hooks.writeDelay = 1200; void setCaptureVolumeDb(-5)');   // a write under way, so the edit has to queue
+      const last = mc.call('set_amp', { gain: 2 });
+      await waitFor(() => js('gattWriteQueue.some(job => /^Amp gain/.test(job.label))'));
+      await js(devicePreset(away));
+      res = await last;
+      check('an edit whose only write was dropped with the old preset is not reported as done', res.isError && /Nothing was sent/.test(res.text) && !(await edits(m)).some(t => /^TX Amp gain/.test(t)), JSON.stringify([res.text.slice(0, 200), await edits(m)]));
+      await goHome();
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      tone = mc.call('apply_tone', { amp: { gain: 2 } });
+      await waitFor(async () => (await txSince(m)).some(t => /^TX Current preset state request/.test(t)));
+      await js(devicePreset(away)); await requested(away); await answered(away, 158);
+      res = await tone;
+      check('apply_tone does not report success when the pedal changes presets while it reads back', res.isError && /went to another preset/.test(res.text) && /Sent before that: amp Gain 2\.0\./.test(res.text), res.text.slice(0, 300));
+      await goHome();
+      m = await mark();
+      await js('__demo.hooks.refuseWrite = "Amp bass"');
+      res = await mc.call('set_amp', { gain: 2, bass: 3 });
+      await js('__demo.hooks.refuseWrite = ""');
+      check('a write the link refuses is named as not sent', res.isError && /did not take amp Bass 3\.0\. Sent before that: amp Gain 2\.0\. Not sent: amp Bass 3\.0\./.test(res.text), res.text.slice(0, 300));
+      await goHome();
     }
 
     // Read tools.
