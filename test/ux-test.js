@@ -1627,6 +1627,33 @@ async function run() {
   check('a knob write still waiting to be sent is dropped when the pedal changes presets', tx.length === 1 && !/73%/.test(tx[0]), JSON.stringify(tx));
   check('… but not the command that closes the pedal’s tempo screen', (await txSince(n0)).some(t => /^TX Tempo screen close/.test(t)), JSON.stringify(await txSince(n0)));
   await js(devicePreset(homePreset)); await loaded(); await settle();
+  // Refresh reads the same preset again: that is no change, so an edit still waiting goes out and the knob stays usable.
+  await js(`state.selectedPreset = ${homePreset}; state.protocol.metadataLoaded = true; render()`); await frame(); await gateDump(178);
+  n0 = await mark();
+  await js('__demo.hooks.writeDelay = 300; state.gate.on = true; void setGateReduction(72); void setGateReduction(73); void refreshLists(); 0');
+  const drawnInRefresh = await js('NanoLive.presetSettled()');
+  await loaded(); await js('__demo.hooks.writeDelay = 0'); await settle();
+  tx = await gateWrites(n0);
+  check('Refresh on the same preset keeps a knob write that is still waiting', tx.length === 2 && /73%/.test(tx[1]), JSON.stringify(tx));
+  await gateDump(178);
+  n0 = await mark();
+  await js('void refreshLists(); 0'); await js('render()'); await frame();
+  await wheelGate(''); await sleep(250); await loaded(); await settle();
+  tx = await gateWrites(n0);
+  check('… and a knob turned during the refresh still works', drawnInRefresh === true && tx.length === 1 && /71%/.test(tx[0]), JSON.stringify([drawnInRefresh, tx]));
+  // A refresh that finds the pedal on another preset is a change: what waits was made for the last one.
+  await gateDump(178);
+  n0 = await mark();
+  await js(`(() => {
+    __demo.hooks.writeDelay = 400;
+    void setGateReduction(72); void setGateReduction(73); void refreshLists();
+    state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 3, 0x68, ${awayPreset - 1}, 0xAD, 0x03, ...float32LE(158 / 255), 0xC5, 0x03, ...float32LE(120)];
+    parseBufferedCurrentState();
+  })()`);
+  await loaded(); await js('__demo.hooks.writeDelay = 0'); await settle();
+  tx = await gateWrites(n0);
+  check('… but when the refresh finds another preset, the waiting write is dropped', tx.length === 1 && /72%/.test(tx[0]), JSON.stringify(tx));
+  await js(devicePreset(homePreset)); await loaded(); await settle();
   // Between the change and the pedal's state the knob still shows the last preset's 70 %: nothing may start from it.
   const gateState = (n, raw) => `state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 3, 0x68, ${n - 1}, 0xAD, 0x03, ...float32LE(${raw} / 255), 0xC5, 0x03, ...float32LE(120)]; parseBufferedCurrentState();`;
   const asked = () => waitFor(() => js('state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning'));

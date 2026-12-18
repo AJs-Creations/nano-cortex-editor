@@ -95,10 +95,10 @@
   // are the old preset's. `presetToken` is a number that grows with every load, so an edit begun before one can tell that
   // it is late; null before the first read of a connection, when nothing is known. `presetSettled` is false until a read
   // that was asked for after the change has completed.
-  let presetLoads = 1, known = false, loadedPreset = 0, selecting = 0;
+  let presetLoads = 1, known = false, loadedPreset = 0, selecting = 0, pedalChanged = false;
   let awaited = { load: true, asked: false };
   const presetToken = () => (known ? presetLoads : null);
-  const presetSettled = () => state.connected && !awaited.load && state.stateMode !== 'metadata';
+  const presetSettled = () => state.connected && !awaited.load && !(state.stateMode === 'metadata' && !state.protocol.metadataLoaded);
   const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; };
   const presetKnown = () => { awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
   // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models.
@@ -138,7 +138,7 @@
     stateReads++;
     if (awaited.asked) awaited.load = false;
     if (!awaited.load) {
-      if (known && state.selectedPreset !== loadedPreset) presetLoads++;   // the pedal is on another one than it last said
+      if (known && state.selectedPreset !== loadedPreset) { presetLoads++; dropQueuedEdits(); }   // the pedal is on another one than it last said
       presetKnown();
     }
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
@@ -318,9 +318,11 @@
   window.beginPresetLoad = function () {
     cancelExpression();
     cancelStateRefresh();
-    // The load selectPreset announced, or a new one.
-    if (selecting && state.selectedPreset === loadedPreset) awaited = { load: true, asked: false }; else noteLoadStarted();
-    dropQueuedEdits();
+    // A change: the one selectPreset announced, or one the pedal reported. Anything else (Refresh, reading the list again)
+    // reads the same preset once more: its edits stay, and noteStateRead sees it if the pedal is on another one after all.
+    if (selecting && state.selectedPreset === loadedPreset) { awaited = { load: true, asked: false }; dropQueuedEdits(); }
+    else if (selecting || pedalChanged) { noteLoadStarted(); dropQueuedEdits(); }
+    else if (awaited.load) awaited.asked = false;
     return coreBeginPresetLoad.apply(this, arguments);
   };
   // The assignments arrive after the state: show the position the pedal already reported.
@@ -431,7 +433,8 @@
         return true;
       }
     } catch (err) { log('ERROR: live report ' + type + ': ' + err.message); return true; }
-    return coreTyped.apply(this, arguments);
+    pedalChanged = type === MSG.SetPresetSlotsRequest;
+    try { return coreTyped.apply(this, arguments); } finally { pedalChanged = false; }
   };
 
   // Disconnect (or demo stop): drop every timer and what the pedal last reported.
