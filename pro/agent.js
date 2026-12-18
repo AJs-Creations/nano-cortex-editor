@@ -379,7 +379,10 @@
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
   async function presetRead({ cab }) {
-    const read = () => NanoLive.presetSettled() && (!cab || U.cabTone.settled());
+    // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
+    const failed = () => NanoLive.edits.failed().length > 0;
+    const read = () => NanoLive.presetSettled() && !failed() && (!cab || U.cabTone.settled());
+    if (failed()) U.recoverEdits();
     if (!(await waitUntil(() => !state.connected || read() || presetMoved(), PRESET_READ_MS))) {
       // The cab's level comes after the state; ask once more when only that is missing.
       if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
@@ -702,7 +705,7 @@
       const r = await U.doSaveAs(a.number, { name: a.name, asked: ctx.asked });
       if (r && r.cancelled) cancelled();
       if (!r || r.error) refuseWith((r && r.error) || 'The preset was not saved.');
-      return { line: 'saved as preset ' + r.number + ' ' + quote(r.name), result: { saved: true, number: r.number, name: r.name } };
+      return { line: 'sent the save as preset ' + r.number + ' ' + quote(r.name), result: { sent: true, number: r.number, name: r.name } };
     },
     async rename(a, ctx) {
       await opensDialog();
@@ -728,7 +731,7 @@
       }
       const position = a.position !== undefined ? a.position : Number(state.cabIR.position);
       const oldMic = state.cabIR.mic, oldPos = Number(state.cabIR.position);
-      if (ci(mic, oldMic) && position === oldPos) return { line: 'the cab mic is already ' + mic + ', position ' + position, result: { mic: oldMic, position: oldPos } };
+      if (ci(mic, oldMic) && position === oldPos && !NanoLive.edits.open('mic')) return { line: 'the cab mic is already ' + mic + ', position ' + position, result: { mic: oldMic, position: oldPos } };
       const slot = U.activeIRSlot();
       const cabName = state.currentIR.shortName;
       const ok = await confirmDialog(ctx, {
@@ -737,7 +740,7 @@
         ok: 'Change',
       });
       if (!ok) cancelled();
-      if (presetMoved() || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
+      if (presetMoved() || U.activeIRSlot() !== slot || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
       await runOps([step('cab mic ' + mic + ', position ' + position, () => setCabIRMicPosition(mic, position))]);
       return { line: 'cab mic ' + state.cabIR.mic + ', position ' + state.cabIR.position, result: { mic: state.cabIR.mic, position: Number(state.cabIR.position) } };
     },
