@@ -675,7 +675,7 @@ async function run() {
   const vague = await js(`(() => {
     const b = state.blocks.pre2;
     const m = b.models.find(x => x.name !== 'None' && x.params && x.params.length && !x.params.some(p => /^(mix|amount)$/i.test(p.name)));
-    b.model = m.name; b.params = structuredClone(m.params); b.on = true;
+    b.model = m.name; b.params = structuredClone(m.params); b.on = __demo.fx.on.pre2 = true; fxReads.switched('pre2', true);   // on the pedal as well
     state.exp.ranges = { pre2: { on: true, inverted: false, min: 0, max: 100 } };
     render();
     return { model: m.name, values: JSON.stringify(b.params.map(p => p.value)) };
@@ -684,7 +684,7 @@ async function run() {
   await rxExpressionPosition(255);
   tx = await txWait(n0, t => t.some(x => /^TX Pre FX 2 param refresh/.test(x)));
   check('an effect whose Amount parameter isn\'t known (' + vague.model + ') is not animated but read back', (await js('JSON.stringify(state.blocks.pre2.params.map(p => p.value))')) === vague.values && JSON.stringify(await js('NanoLive.expressionReadbackKeys()')) === '["pre2"]' && tx.some(t => /^TX Pre FX 2 param refresh/.test(t)), JSON.stringify(tx));
-  await js(`(() => { Object.assign(state.exp, ${expSaved2}); Object.assign(state.blocks.pre2, ${pre2Saved}); NanoLive.reset(); NanoLive.presetKnown(); render(); })()`);
+  await js(`(() => { Object.assign(state.exp, ${expSaved2}); Object.assign(state.blocks.pre2, ${pre2Saved}); __demo.fx.on.pre2 = state.blocks.pre2.on; fxReads.switched('pre2', state.blocks.pre2.on); NanoLive.reset(); NanoLive.presetKnown(); render(); })()`);
   await settle();
 
   // type exact value
@@ -2078,6 +2078,65 @@ async function run() {
   })()`);
   check('Save as while a Save runs is refused, and says why', overlap.first === true && /already running/.test((overlap.second || {}).error || '') && overlap.saves.length === 1 && overlap.saves[0] === 'save preset ' + homePreset, JSON.stringify(overlap));
   await js(`__late.ready('').then(() => { __ui.selected = 'gate'; state.presetDirty = false; render(); })`); await settle();
+  // Reads of an effect's values (137). The demo pedal knows which effects are on: reading one that is off has crashed a
+  // real pedal. Each case has a slow write in front, so that the read waits; MARK is when things change on the pedal.
+  {
+    await home();
+    const reads = await js(`(async () => {
+      const pause = (ms) => new Promise(r => setTimeout(r, ms));
+      const until = async (t, ms = 8000) => { const a = Date.now(); while (!t()) { if (Date.now() - a > ms) return false; await pause(5); } return true; };
+      const quiet = () => until(() => !gattWriteQueue.length && !gattWritePumpRunning && !state.presetLoadTimer && !state.protocol.presetLoad && state.stateMode === 'idle' && !state.paramRefreshDiscardPending && !state.pendingParamBlock && !state.paramRefreshQueue.length);
+      const hooks = __demo.hooks, fx = __demo.fx, rx = (d) => window.onC305({ target: { value: { buffer: d.buffer } } });
+      const go = async (n) => { hooks.writeDelay = 0; await selectPreset(n); __demo.load(n); await quiet(); fx.reads.length = fx.bad.length = 0; };
+      const pedalPreset = (n) => rx(buildFrame([0x08, 0x01, 0x20, n - 1, 0x28, state.presetSlots.a1, 0x30, state.presetSlots.b1, 0x38, state.presetSlots.a2, 0x40, state.presetSlots.b2], MSG.SetPresetSlotsRequest));
+      const pedalSwitch = (key, on) => { fx.on[key] = on; rx(buildFrame([0x08, 0x01, 0x18, blockSlotConfig[key].enableSlot, 0x20, on ? 0 : 1], 31)); };
+      const slow = (ms) => { hooks.writeDelay = ms; void writeC304('Read device info', buildFrame([0x08, 0x03, 0x18, 0x01], 21)); };
+      const reply = (key, v) => { const n = state.blocks[key].params.length, body = Array.from({ length: n }, () => float32LE(v)).flat(); rx(buildFrame([0x08, 0x06, 0x22, body.length, ...body], 138)); };
+      const steps = (m) => __ui.logs.filter(l => l.seq > m && /param refresh:|MARK|Preset change \\d|(ON|OFF):|timed out/.test(l.text)).map(l => l.text.split(': ')[0].replace('TX ', ''));
+      const out = {}, done = async (name, m) => { const s = steps(m); hooks.writeDelay = 0; await quiet(); out[name] = { steps: s, reads: fx.reads.length, bad: fx.bad.slice() }; };
+      // Preset 1 has Pre FX 1 and Post FX 1 on, preset 3 has Pre FX 1 loaded and off.
+      let m;
+      const start = async (ms, keys = ['pre1']) => { await go(1); m = __ui.logSeq; slow(ms); NanoLive.queueFXParamReads(keys); await pause(50); };
+      await start(400); await pause(600); await done('nothing changes', m);
+      await start(400); log('MARK'); for (const k of FX_BLOCK_KEYS) fx.on[k] = false; pedalPreset(3); await pause(700); hooks.writeDelay = 0; __demo.load(3); await done('preset change on the pedal', m);
+      await start(400); void selectPreset(3); await pause(1200); hooks.writeDelay = 0; __demo.load(3); await done('preset change in the editor', m);
+      await go(1); m = __ui.logSeq; hooks.writeDelay = 500; void selectPreset(3); await pause(50); log('MARK'); for (const k of FX_BLOCK_KEYS) fx.on[k] = false;
+      NanoLive.queueFXParamReads(['pre1']); await pause(900); hooks.writeDelay = 0; __demo.load(3); await done('asked for while the preset change goes out', m);
+      await start(400); log('MARK'); pedalSwitch('pre1', false); await pause(700); await done('switched off on the pedal', m);
+      await go(1); m = __ui.logSeq; hooks.writeDelay = 30; NanoLive.queueFXParamReads(['pre1', 'post1']); await pause(60);
+      void __nanoAgentUI.setStageOn('post1', false); await pause(2600); await done('the second one switched off in the editor', m);
+      await start(400); log('MARK'); cancelFXParamRefresh(); await pause(700); await done('cancelled', m);
+      await start(1300); await pause(1600); await done('waits longer than the time-out', m);
+      // Off and on again: the second switch waits for the read-back of the first, so the screen says on, the pedal off.
+      await go(1); m = __ui.logSeq; const held = []; __ui.demo = false; const wait = window.waitForPresetState; window.waitForPresetState = () => new Promise(r => held.push(r));
+      void __nanoAgentUI.setStageOn('pre1', false); await until(() => held.length); void __nanoAgentUI.setStageOn('pre1', true); await pause(50);
+      const shown = state.blocks.pre1.on; NanoLive.queueFXParamReads(['pre1']); await pause(100); const early = [shown, fx.reads.length, fx.bad.length];
+      window.waitForPresetState = async () => true; held.forEach(r => r(true)); await until(() => fx.on.pre1); await pause(400); __ui.demo = true; window.waitForPresetState = wait; await done('off and on again', m); out['off and on again'].early = early;
+      // Whoever writes such a frame without asking through the list gets nothing sent.
+      await go(1); m = __ui.logSeq; out.raw = [await writeC304('Pre FX 1 param refresh', new Uint8Array([0x08, 0xC0, 0x08, 0x03, 0x18, 0x00, 0x89, 0, 0, 0])), fx.reads.length];
+      // Late replies. They don't name their effect: Pre FX 1's must not become Post FX 1's values.
+      const values = () => JSON.stringify(state.blocks.post1.params.map(p => p.value));
+      const late = async (name, run) => { await go(1); state.blocks.post1.paramsLoaded = false; const before = values(); await run(); out[name] = { taken: state.blocks.post1.paramsLoaded || values() !== before, reads: fx.reads.slice() }; hooks.writeDelay = 0; cancelFXParamRefresh(); await quiet(); };
+      await late('late reply after a time-out', async () => { NanoLive.queueFXParamReads(['pre1', 'post1']); await until(() => !state.pendingParamBlock, 1500); await pause(500); reply('pre1', 0.9); await pause(30); });
+      await late('reply before the next read was sent', async () => { NanoLive.queueFXParamReads(['pre1']); await until(() => fx.reads.length); state.pendingParamBlock = null; slow(400); state.paramRefreshQueue = ['post1']; requestNextFXParamRefresh(); await pause(30); reply('pre1', 0.9); await pause(30); });
+      await late('model chosen while another read is under way', async () => { const b = state.blocks.post1; NanoLive.queueFXParamReads(['pre1']); await until(() => fx.reads.length); await setFXModel('post1', b.models.find(x => x.id && x.name !== b.model).name); b.paramsLoaded = false; const now = values(); await pause(200); reply('pre1', 0.9); await pause(30); if (values() === now && !b.paramsLoaded) Object.assign(b, { params: JSON.parse(JSON.stringify(b.params)) }); else b.paramsLoaded = true; out.model = !b.paramsLoaded && values() === now; });
+      return out;
+    })()`);
+    const all = (name) => JSON.stringify(reads[name]);
+    const afterMark = (name) => { const s = reads[name].steps; return s.slice(s.indexOf('MARK') + 1); };
+    const none = (name) => !afterMark(name).includes('Pre FX 1 param refresh') && reads[name].bad.length === 0;
+    check('a waiting read of an effect’s values still goes out when nothing changed', reads['nothing changes'].steps.includes('Pre FX 1 param refresh') && reads['nothing changes'].reads === 1, all('nothing changes'));
+    for (const name of ['preset change on the pedal', 'asked for while the preset change goes out', 'switched off on the pedal', 'cancelled']) check('… and is dropped: ' + name, none(name), all(name));
+    { const s = reads['preset change in the editor'], at = s.steps.indexOf('Pre FX 1 param refresh'), change = s.steps.indexOf('Preset change 3'); check('… a preset change in the editor: never after it', s.bad.length === 0 && change >= 0 && at < change, JSON.stringify(s)); }
+    { const s = reads['the second one switched off in the editor']; check('… the next effect in the list is not read once it was switched off', s.bad.length === 0 && s.steps.includes('Post FX 1 OFF') && !s.steps.includes('Post FX 1 param refresh'), JSON.stringify(s)); }
+    { const s = reads['waits longer than the time-out'].steps; check('… and its time-out starts when it is sent', s.indexOf('Pre FX 1 param refresh') === 0 && reads['waits longer than the time-out'].reads === 1, JSON.stringify(s)); }
+    { const s = reads['off and on again']; check('… nor while the screen says on and the pedal is still off', s.early[0] === true && s.early[1] === 0 && s.bad.length === 0, JSON.stringify(s)); }
+    check('a read nobody asked for through the list is not sent', reads.raw[0] === false && reads.raw[1] === 0, JSON.stringify(reads.raw));
+    check('a late reply after a time-out is not taken for the next effect', !reads['late reply after a time-out'].taken, all('late reply after a time-out'));
+    check('… nor one that comes before the next read was sent', !reads['reply before the next read was sent'].taken, all('reply before the next read was sent'));
+    check('… nor for a model chosen while another effect was read', reads.model === true, JSON.stringify(reads.model));
+    await home();
+  }
   // The cab's level and filters come after the state, and only for a cab that is on and in a slot. Until then they are
   // another cab's: shown as "?" and never a starting point.
   await home();

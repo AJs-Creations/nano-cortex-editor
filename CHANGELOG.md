@@ -6,6 +6,9 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 
 ### Fixed
 
+- **Effect values:** the editor no longer asks the pedal for the values of an effect that is switched off. Such a request
+  has crashed a pedal. It could happen when the request was still waiting while you changed presets with a footswitch, or
+  switched the effect off. A late answer is no longer taken for another effect's values.
 - **Gate:** when a preset's gate amount is outside the range the editor knows, the Reduction knob no longer keeps
   showing the previous preset's percentage. It shows the pedal's own value (for example "raw 82") with a note, and
   nothing changes on the pedal until you set a new amount. AI assistants get `null` for such an amount.

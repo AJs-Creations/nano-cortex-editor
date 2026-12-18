@@ -537,6 +537,7 @@
     const key = FX_BLOCK_KEYS.find(k => blockSlotConfig[k] && blockSlotConfig[k].enableSlot === slot.value);
     if (!key || (v !== 0 && v !== 1)) return false;
     const enabled = v === 0;
+    fxReads.switched(key, enabled);   // what the pedal has, also while the screen keeps a newer click
     if (hooks.keepLocalBypass(key, enabled)) return true;
     if (state.blocks[key].on !== enabled) {
       edits.movedOnPedal();

@@ -6563,6 +6563,14 @@
     const IR_NAME = (n) => IRS[n - 1].split('/')[0];
     const FULL_IR = (n) => 'Factory/' + IRS[n - 1].split('/')[1] + '/' + IR_NAME(n);
 
+    // The effects the (demo) pedal has switched on, and the reads of their values it was sent: `bad` are those of an effect
+    // that is off, which has crashed a real one.
+    const fx = { on: {}, reads: [], bad: [] };
+    // What a state read tells the core about them (the full parse would need a whole dump).
+    function fxStateRead() {
+      fxReads.known = fxReads.asked;
+      for (const k of FX_BLOCK_KEYS) if (!(state.stateAskedAt <= fxReads.at[k])) fxReads.off[k] = !fx.on[k];
+    }
     const saved = new Map(); // preset -> snapshot JSON
     // Which of the demo's sounds each preset slot holds (a preset move reorders them).
     const origin = Array.from({ length: 64 }, (_, i) => i + 1);
@@ -6745,12 +6753,16 @@
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
             state.currentCapture = { name: audition.capture, id: '', inBank: [...state.captureNames.values()].some(n => sameName(n, audition.capture)) };
           } else if (audition.presetCapture) { state.currentCapture = audition.presetCapture; audition.presetCapture = null; }
+          fxStateRead();
           NanoLive.noteStateRead({ tempo: false });
           if (fwAtLeast23()) reportTempo();   // 55 / 56 / 61, as the pedal's dump carries them
           else tempoFromDump(parseProtoFields([0xC5, 0x03, ...float32LE(tempoBuf)]));   // 56: the stored one
           render();
         }, 20);
       }
+      const turned = fxReads.switchOf(bytes);
+      if (turned) fx.on[turned.key] = turned.on;
+      if (type === 137) { const key = FX_BLOCK_KEYS[bytes[5]]; fx.reads.push(key); if (!fx.on[key]) fx.bad.push(key); }
       // The cab's level and filters (95 → 96 { 8: { 1–3: floats 0–1 } }). Test hook: hooks.cabReplies { slot: [dB, Hz, Hz] }.
       const cabValues = type === 95 && hooks.cabReplies && hooks.cabReplies[bytes[5] + 1];
       if (cabValues) {
@@ -7004,6 +7016,7 @@
       if (!running) return;
       audition.capture = ''; audition.presetCapture = null;
       if (saved.has(n)) applySnapshot(saved.get(n)); else if (origin[n - 1] <= 24) fromPreset(origin[n - 1]); else blank();
+      for (const k of FX_BLOCK_KEYS) { fx.on[k] = state.blocks[k].on; delete fxReads.at[k]; fxReads.off[k] = !fx.on[k]; }
       reportFxModels();
       applyStateDump();
       emitTempo();
@@ -7036,6 +7049,8 @@
       state.selectedPreset = 2;
       NanoLive.presetKnown();
       fromPreset(2);
+      for (const k of FX_BLOCK_KEYS) fx.on[k] = state.blocks[k].on;
+      fxStateRead();
       reportFxModels();
       applyStateDump();
       window.setStatus('Connected', true);
@@ -7068,7 +7083,7 @@
     const store = (n) => { saved.set(n, snapshot()); expSaved.set(n, expOf(state.selectedPreset)); expLive.delete(n); };
     const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); state.presetNames.set(n, 'Empty'); };
     const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
-    return { start, stop, load, store, erase, forget, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
+    return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
       reportTempo: () => { state.stateAskedAt = Date.now(); reportTempo(); },   // a whole read: asked for and answered
       setScreen: (open) => { screenOpen = Boolean(open); }, get pedalTempo() { return { open: screenOpen, global: Boolean(hooks.globalTempo), globalTempo, clock: Boolean(hooks.midiClock), now: tempoNow(), metro: pedalMetro }; } };
   })();

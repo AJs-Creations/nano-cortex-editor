@@ -456,7 +456,13 @@ from the pedal, never an assumed one.
 
 The current-state response reports each FX slot's model and bypass state, but not the effect's parameter floats.
 Parameter values arrive through a separate refresh response. The editor requests those refreshes for active FX only;
-querying a bypassed block has been unstable on the Nano. Enabling a block triggers a readback.
+querying a bypassed block has crashed a Nano. Enabling a block triggers a readback.
+
+Each request (137) is checked right before it is written, in the one place every packet passes (`pumpGattWriteQueue`,
+`editor/patches/0003-effect-reads.patch`): it was not cancelled, the state of the loaded preset has been read, and the
+effect is on as the pedal has it (last switched, reported or read), which the screen can be ahead of. Otherwise it is
+dropped. The reply (138) does not say which effect it is for. The editor therefore counts the 900 ms time-out from the
+write, and waits another 1.2 s before the next request; a reply later than that would still be taken for the next effect's.
 
 The editor caches complete readbacks (and imported parameter values) locally by device, preset, slot and model. This
 cache is only a display fallback: a bypassed block shows cached values with a stale-data note, and a missing cache is
