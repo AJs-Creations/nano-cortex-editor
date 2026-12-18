@@ -2053,7 +2053,7 @@ async function run() {
       hooks.dropStateReads = false; hooks.cabReplies = Object.fromEntries([1, 2, 3, 4, 5].map(n => [n, [-8, 100, 9000]]));
       if (state.stateMode === 'current') state.stateMode = 'idle';
       await NanoLive.readCurrentState();
-      if (/effect parameter/.test(kind)) paramReply();
+      if (/effect parameter/.test(kind)) { await until(() => !fxReads.owed && fxReads.known === fxReads.change); paramReply(); }   // (the state may be asked for once more first)
       if (/cab level/.test(kind)) void requestCabIRParamRefresh();
       await quiet(); await until(() => !state.exp.pending); await until(() => !NanoLive.edits?.failed().length, 800);
       const left = NanoLive.edits?.failed(), m2 = __ui.logSeq;
