@@ -609,6 +609,7 @@ const state = {
       connected: false,
       selectedPreset: 1,
       presetNames: new Map(),
+      emptyPresets: new Set(),   // the ones the Nano itself lists as empty, whatever the others are called
       captureNames: new Map(),
       irNames: new Map(),
       currentCapture: { name: '', id: '', inBank: true },
@@ -2243,8 +2244,11 @@ function parseBufferedFE() {
       });
 
       state.presetNames = new Map();
+      state.emptyPresets = new Set();
       parsed.presets.forEach((preset, idx) => {
-        state.presetNames.set(idx + 1, preset.name || 'Empty');
+        if (preset.empty) state.emptyPresets.add(idx + 1);
+        const name = preset.empty ? 'Empty' : preset.name;
+        if (name) state.presetNames.set(idx + 1, name);   // (no name that can be read: shown as "Preset 7")
       });
 
       state.irNames = new Map();
@@ -2262,7 +2266,7 @@ function parseBufferedFE() {
       log('Metadata locked for this session.');
 
       if (parsed.captures.length > 0) log('Capture sample: ' + parsed.captures.slice(0, 5).map(x => x.name).join(' | '));
-      if (parsed.presets.length > 0) log('Preset sample: ' + parsed.presets.slice(0, 8).map(x => x.name || 'Empty').join(' | '));
+      if (parsed.presets.length > 0) log('Preset sample: ' + parsed.presets.slice(0, 8).map(x => x.empty ? 'Empty' : x.name || '?').join(' | '));
       if (parsed.irs.length > 0) log('IR sample: ' + parsed.irs.map(x => x.shortName).join(' | '));
 
      renderPresetSelect();
@@ -2276,7 +2280,7 @@ function parseStructuredFE(bytes) {
       const top = parseProtoFields(bytes);
       // Slot lists keep every record in place: list position = slot number, even if a name cannot be read.
       const captures = (top[17] || []).filter(entry => entry.wire === 2).map(entry => parseCaptureRecord(entry.raw)).slice(0, 25);
-      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).filter(record => isValidPresetRecord(record)).slice(0, 64);
+      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
       while (presets.length < 64) presets.push({ name: '', captureName: '', captureID: '', irShortName: '', irFullName: '' });
       const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
       return { captures, presets, irs };
@@ -2287,21 +2291,16 @@ function parseCaptureRecord(payload) {
       return { id: firstString(fields, 1), name: firstString(fields, 2), creator: nestedStrings(fields, 4).join(' / '), instrument: firstString(fields, 10) };
     }
 
+const EMPTY_PRESET_RECORD = '0A 00 22 04 0A 00 12 00';
+
 function parsePresetRecord(payload) {
-      const fields = parseProtoFields(payload);
-      return { name: firstString(fields, 1), captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
+      const fields = parseProtoFields(payload), name = firstString(fields, 1);
+      return { name: name.length > 120 ? '' : name, empty: hex(payload) === EMPTY_PRESET_RECORD, captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
     }
 
 function parseIRRecord(payload) {
       const fields = parseProtoFields(payload);
       return { shortName: firstString(fields, 1), fullName: firstString(fields, 3) };
-    }
-
-function isValidPresetRecord(record) {
-      if (record.name === '') return true;
-      if (record.name === null || record.name === undefined) return false;
-      if (record.name.length > 120) return false;
-      return true;
     }
 
 function parseProtoFields(bytes) {
@@ -2977,6 +2976,7 @@ async function renamePresetTo(preset, entered) {
 
       if (levelStore.marks[preset]) { levelStore.marks[preset].name = name; saveLevelStore(); }   // the levelled mark goes with the name
       state.presetNames.set(preset, name);
+      state.emptyPresets.delete(preset);
       renderPresetSelect();
       return null;
     }
@@ -4114,6 +4114,7 @@ async function savePreset() {
           showSaveResult('Save failed', 'error', 'The Bluetooth write failed: preset ' + preset + ' was not saved.');
           return;
         }
+        state.emptyPresets.delete(preset);   // also when the check below fails: it may be in use now
         await new Promise(r => setTimeout(r, 150));
         const checked = waitForPresetState(preset, 5000);
         requestCurrentPresetState();

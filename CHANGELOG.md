@@ -41,6 +41,9 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **AI assistants:** `get_current_preset` and edits wait until a preset that is loading has been read, instead of using
   the last preset's amounts. An edit only goes to the preset the pedal was on when it was asked for, and when the pedal
   changes presets halfway, the assistant is told what was and was not sent.
+- **Empty presets:** only a preset the pedal itself lists as empty counts as free. One that is called "Empty", or whose name
+  can't be read, was offered by **Save as** without the overwrite warning and could not be deleted. The slot usage scan,
+  the footswitch picker and AI assistants follow the same rule.
 
 ## 1.3.0 — 2026-11-24
 

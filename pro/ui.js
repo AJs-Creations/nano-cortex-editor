@@ -255,6 +255,7 @@
   window.__stageColor = stageColor;   // the UX test checks every category's colour
 
   const presetName = (n) => state.presetNames.get(n) || ('Preset ' + n);
+  const presetEmpty = (n) => state.emptyPresets.has(n);   // by the pedal's own list, never by the name: a preset can be called "Empty"
   const captureSlotCount = () => Math.max(25, ...state.captureNames.keys());
   const irSlotCount = () => Math.max(5, ...state.irNames.keys());
   const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
@@ -603,17 +604,17 @@
     if (presetUnknownRefuses()) return { error: PRESET_UNKNOWN };
     const sound = currentSound(), from = sound.n;
     let target = Number.isInteger(preselect) && preselect !== from ? preselect : 0;
-    for (let i = 1; !target && i <= 64; i++) if (i !== from && presetName(i) === 'Empty') { target = i; break; }
+    for (let i = 1; !target && i <= 64; i++) if (i !== from && presetEmpty(i)) { target = i; break; }
     if (!target) target = from % 64 + 1;
-    const input = el('input', { class: 'search', type: 'text', value: opts.name != null ? String(opts.name) : (presetName(from) === 'Empty' ? 'Preset ' + from : presetName(from)) + ' copy', maxlength: '64', 'aria-label': 'New preset name', spellcheck: 'false', dataset: { fk: 'saveas-name' } });
+    const input = el('input', { class: 'search', type: 'text', value: opts.name != null ? String(opts.name) : (presetEmpty(from) ? 'Preset ' + from : presetName(from)) + ' copy', maxlength: '64', 'aria-label': 'New preset name', spellcheck: 'false', dataset: { fk: 'saveas-name' } });
     const warn = el('p', { class: 'warn' });
     const list = el('div', { class: 'slots presets', role: 'listbox', 'aria-label': 'Destination preset' });
     const draw = () => {
       list.replaceChildren(...Array.from({ length: 64 }, (_, i) => i + 1).map(i => el('button', {
         class: 'slot' + (i === target ? ' on' : '') + (i === from ? ' current' : ''), role: 'option', 'aria-selected': String(i === target), disabled: i === from ? 'true' : null,
         dataset: { fk: 'saveas-' + i }, onclick: () => { target = i; draw(); },
-      }, el('span', { class: 'n', text: i }), el('span', { class: 't' + (presetName(i) === 'Empty' ? ' empty' : ''), text: presetName(i) }))));
-      warn.textContent = presetName(target) === 'Empty' ? '' : 'Preset ' + target + ' \u201c' + presetName(target) + '\u201d will be overwritten.';
+      }, el('span', { class: 'n', text: i }), el('span', { class: 't' + (presetEmpty(i) ? ' empty' : ''), text: presetName(i) }))));
+      warn.textContent = presetEmpty(target) ? '' : 'Preset ' + target + ' \u201c' + presetName(target) + '\u201d will be overwritten.';
     };
     draw();
     const choice = await modal({
@@ -650,6 +651,7 @@
     ui.lastAction = '';
     if (!sent) return why || 'Save failed: the Bluetooth write did not go through.';
     state.presetNames.set(n, name);
+    state.emptyPresets.delete(n);
     if (ui.demo) demo.store(n);
     ui.sideSig = '';
     const told = 'Sent to the pedal as preset ' + n + ', ' + name + '. The pedal doesn\u2019t confirm it';
@@ -668,7 +670,7 @@
   // (docs/INVESTIGATION.md §7). Confirmed in a dialog; the slot comes back empty.
   async function doDelete(n) {
     if (!state.connected) { toast('Connect your Nano Cortex first'); return; }
-    if (presetName(n) === 'Empty') { toast('Preset ' + n + ' is already empty'); return; }
+    if (presetEmpty(n)) { toast('Preset ' + n + ' is already empty'); return; }
     const choice = await modal({
       title: 'Delete preset ' + n + ', \u201c' + presetName(n) + '\u201d?',
       body: 'The slot on the pedal becomes empty. There is no undo; if you might want it back, use Save as\u2026 to copy it to a free slot first.',
@@ -679,6 +681,7 @@
     const ok = await deletePresetOnPedal(n);
     if (!ok) { toast('The pedal refused to delete preset ' + n); render(); return; }
     state.presetNames.set(n, 'Empty');
+    state.emptyPresets.add(n);
     if (ui.demo) demo.erase(n);
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
@@ -2530,7 +2533,7 @@
     ui.scanning = true; ui.scanStop = false;
     const origin = state.selectedPreset;
     const todo = [];
-    for (let i = 1; i <= 64; i++) if (!/^empty$/i.test(presetName(i))) todo.push(i);
+    for (let i = 1; i <= 64; i++) if (!presetEmpty(i)) todo.push(i);
     const res = { captures: {}, cabs: {}, library: [], cabLibrary: [], date: null, complete: false, scanned: 0, total: todo.length };
     const add = (map, k, n) => { (map[k] = map[k] || []).push(n); };
     const note = (n) => {
@@ -4317,7 +4320,7 @@
   function renderSide() {
     const q = ui.filter.trim().toLowerCase();
     const names = [];
-    for (let i = 1; i <= 64; i++) names.push(presetName(i));
+    for (let i = 1; i <= 64; i++) names.push(presetName(i) + (presetEmpty(i) ? '\n' : ''));   // (empty or only called that)
     const sig = [state.connected, state.selectedPreset, ui.presetUnknown, q, canReorder(), names.join('|')].join('#');
     if (sig === ui.sideSig) return;
     ui.sideSig = sig;
@@ -4333,7 +4336,7 @@
     for (let i = 1; i <= 64; i++) {
       const name = presetName(i);
       if (q && !name.toLowerCase().includes(q) && String(i) !== q) continue;
-      const empty = /^empty$/i.test(name);
+      const empty = presetEmpty(i);
       const grip = el('span', { class: 'grip', title: 'Drag to move this preset', 'aria-hidden': 'true' });
       grip.innerHTML = GRIP_SVG;
       rows.push(el('div', {
@@ -4366,13 +4369,13 @@
   function renderFootswitches() {
     const slots = state.presetSlots || {};
     const at = (f) => (state.connected && Number.isInteger(slots[f.key]) && slots[f.key] >= 0 && slots[f.key] < 64 ? slots[f.key] + 1 : 0);
-    const sig = [state.connected, state.selectedPreset, ...FOOTSWITCHES.map(f => at(f) + ':' + (at(f) ? presetName(at(f)) : ''))].join('#');
+    const sig = [state.connected, state.selectedPreset, ...FOOTSWITCHES.map(f => at(f) + ':' + (at(f) ? presetName(at(f)) + presetEmpty(at(f)) : ''))].join('#');
     if (sig === ui.fsSig) return;
     ui.fsSig = sig;
     $('fsGrid').replaceChildren(...FOOTSWITCHES.map(f => {
       const n = at(f);
       const name = n ? presetName(n) : '';
-      const empty = !n || /^empty$/i.test(name);
+      const empty = !n || presetEmpty(n);
       const cell = el('button', {
         class: 'fs-cell' + (n && n === state.selectedPreset ? ' active' : '') + (empty ? ' empty' : ''),
         type: 'button', disabled: state.connected ? null : 'true', dataset: { fk: 'fs-' + f.key },
@@ -4383,12 +4386,12 @@
           { label: 'Assign current preset', disabled: !state.connected || n === state.selectedPreset, action: () => assignFootswitch(f.key, state.selectedPreset - 1) },
           { label: 'Assign\u2026', disabled: !state.connected, action: () => openFootswitchPicker(f, cell) },
         ]),
-      }, el('span', { class: 'k', text: f.label }), el('span', { class: 'n', text: n || '' }), el('span', { class: 't', text: n ? (empty ? 'Empty' : name) : '\u2014' }));
+      }, el('span', { class: 'k', text: f.label }), el('span', { class: 'n', text: n || '' }), el('span', { class: 't', text: n ? name : '\u2014' }));
       return cell;
     }));
   }
   function openFootswitchPicker(f, anchor) {
-    const presets = Array.from({ length: 64 }, (_, i) => ({ n: i + 1, name: (i + 1) + ' \u00b7 ' + presetName(i + 1), cat: presetName(i + 1) === 'Empty' ? 'Empty slots' : 'Presets' }));
+    const presets = Array.from({ length: 64 }, (_, i) => ({ n: i + 1, name: (i + 1) + ' \u00b7 ' + presetName(i + 1), cat: presetEmpty(i + 1) ? 'Empty slots' : 'Presets' }));
     pickerPopover({
       anchor, color: 'var(--accent)', label: 'Choose the preset for footswitch ' + f.label, placeholder: 'Preset for footswitch ' + f.label,
       items: [...presets.filter(p => p.cat === 'Presets'), ...presets.filter(p => p.cat !== 'Presets')],
@@ -6575,18 +6578,40 @@
     const saved = new Map(); // preset -> snapshot JSON
     // Which of the demo's sounds each preset slot holds (a preset move reorders them).
     const origin = Array.from({ length: 64 }, (_, i) => i + 1);
-    const moved = { names: null, current: 0 };   // what the next metadata / state read reports after a move
+    const moved = { current: 0 };   // what the next state read reports after a move
+    // The (demo) pedal's preset list: the name of each preset in use, null for an empty one. Saves, renames, deletes and
+    // moves change it, and a read of the list reports it in the pedal's form. Test hook: hooks.presetEntries { n: bytes }.
+    let presetList = [];
+    function listBytes() {
+      const enc = (s) => Array.from(new TextEncoder().encode(s));
+      const num = (n, v) => [...encodeVarint(n << 3), ...encodeVarint(v)];
+      const entry = (name, i) => {
+        if (name === null) return [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00];
+        const capture = i % 25, cab = i % 5, cabName = IR_NAME(cab + 1);
+        return [...field(1, enc(name)), ...field(4, [...field(1, enc('demo')), ...field(2, enc('demo'))]), ...num(5, capture), ...num(6, cab + 1),
+          ...field(7, enc(CAPTURES[capture])), ...field(8, enc((capture + 10).toString(16).padStart(2, '0').repeat(32))), ...field(9, enc(cabName)), ...field(10, enc(cabName + '/' + IRS[cab].split('/')[1] + '/0'))];
+      };
+      const names = (map, count) => Array.from({ length: count }, (_, i) => map.get(i + 1) || '');
+      return [...names(state.captureNames, captureSlotCount()).flatMap(name => field(17, field(2, enc(name)))),
+        ...presetList.flatMap((name, i) => field(18, (hooks.presetEntries && hooks.presetEntries[i + 1]) || entry(name, i))),
+        ...names(state.irNames, irSlotCount()).flatMap(name => field(19, field(1, enc(name))))];
+    }
+    function reportLists() {
+      state.protocol.metadataLoaded = false;
+      state.feBytes = listBytes();
+      parseBufferedFE();
+    }
     function movePresets(from, to) {
       if (!(from >= 0 && from < 64 && to >= 0 && to < 64) || from === to) return;
       const after = (i) => (i === from ? to : from < to && i > from && i <= to ? i - 1 : from > to && i >= to && i < from ? i + 1 : i);
       const remap = (map) => { const out = new Map(); for (const [n, v] of map) out.set(after(n - 1) + 1, v); map.clear(); for (const [n, v] of out) map.set(n, v); };
-      const names = Array.from({ length: 64 }, (_, i) => presetName(i + 1));
+      const names = presetList.slice();
       const o = origin.slice();
       const nextNames = [];
       for (let i = 0; i < 64; i++) { nextNames[after(i)] = names[i]; origin[after(i)] = o[i]; }
       [saved, expSaved, expLive].forEach(remap);
       FS_FIELDS.forEach(([key]) => { fsSlots[key] = after(fsSlots[key]); });
-      moved.names = nextNames;
+      presetList = nextNames;
       moved.current = after(state.selectedPreset - 1) + 1;
     }
     // The (demo) pedal's footswitch slots, 0-based preset indices; reported in the state dump as fields 14/15/38/39.
@@ -6779,8 +6804,7 @@
       // The metadata read (1 {1:3}): the preset list as the pedal now has it (after a move: in the new order).
       if (type === 1 && bytes.length === 8 && bytes[4] === 0x01) {
         setTimeout(() => {
-          if (moved.names) { moved.names.forEach((name, i) => state.presetNames.set(i + 1, name)); moved.names = null; }
-          Object.assign(state.protocol, { feSyncComplete: true, metadataLoaded: true });
+          reportLists();
           if (state.stateMode === 'metadata') state.stateMode = 'idle';
           render();
         }, 20);
@@ -6795,7 +6819,10 @@
           notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse));
         } else { reply(buildFrame([0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
       }
-      else if (type === 3) { if (fwAtLeast23()) tempoBuf = tempoRun; notify(buildFrame([], MSG.PresetDirtyStateChanged)); }   // saved: clean
+      else if (type === 3) {
+        const f = framePayloadFields(bytes);
+        presetList[f[3] ? f[3][0].value : 0] = textField(f, 5);
+        if (fwAtLeast23()) tempoBuf = tempoRun; notify(buildFrame([], MSG.PresetDirtyStateChanged)); }   // saved: clean
       else if (type === TEMPO_MSG && fwAtLeast23()) tempoScreen23(framePayloadFields(bytes));
       else if (type === TEMPO_MSG) {
         const f = framePayloadFields(bytes);
@@ -6805,7 +6832,11 @@
         if (bpm !== null && scope === 0) { tempoBuf = bpm; notify(buildFrame([0x18, 0x01], MSG.PresetDirtyStateChanged)); }
         else notify(buildFrame([0x08, 0x01, 0x18, 0x01, 0x2D, ...float32LE(tempoRun)], TEMPO_MSG));   // the echo
       }
-      else if (type === MSG.RenamePresetRequest) reply(buildFrame([0x20, 0x01], MSG.RenamePresetResponse));
+      else if (type === MSG.RenamePresetRequest) {
+        const f = framePayloadFields(bytes);
+        presetList[f[3] ? f[3][0].value : 0] = textField(f, 4);
+        reply(buildFrame([0x20, 0x01], MSG.RenamePresetResponse));
+      }
       else if (type === MSG_PRESET_MOVE) {
         // 143 { 1: 4, 3: from, 4: to } → 144 { 1: 6, 3: from, 4: to, 5: 1 }: the demo pedal moves the preset (and what
         // it stores for it) by insertion; its current preset and footswitches follow the presets.
@@ -6814,7 +6845,7 @@
         movePresets(from, to);
         notify(buildFrame([0x08, 0x06, 0x18, from, 0x20, to, 0x28, 0x01], MSG_PRESET_MOVE_REPLY));
       }
-      else if (type === 50) { const idx = bytes[5]; notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x06, 0x18, idx, 0x20, 0x01], 51)); }   // via onC305, where the delete ack is read
+      else if (type === 50) { const idx = bytes[5]; presetList[idx] = null; notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x06, 0x18, idx, 0x20, 0x01], 51)); }   // via onC305, where the delete ack is read
       else if (type === MSG.RetrieveExpAssignmentsRequest) {
         // 60 {1:3 3:index} → 64 {1:1 3:2} (meaning unknown, seen in the trace) and 61 {1:1, records at field − 1}.
         const n = framePayloadFields(bytes)[3][0].value + 1;
@@ -7042,9 +7073,12 @@
       running = true;
       ui.demo = true;
       ui.connectError = '';
-      for (let i = 1; i <= 64; i++) state.presetNames.set(i, i <= 24 ? PRESETS[(i - 1) % PRESETS.length].name + (i > 10 ? ' ' + Math.ceil(i / 10) : '') : 'Empty');
       CAPTURES.forEach((c, i) => state.captureNames.set(i + 1, c));
       IRS.forEach((_, i) => state.irNames.set(i + 1, IR_NAME(i + 1)));
+      presetList = Array.from({ length: 64 }, (_, i) => (i < 24 ? PRESETS[i % PRESETS.length].name + (i > 9 ? ' ' + Math.ceil((i + 1) / 10) : '') : null));
+      const before = { ...state.protocol };
+      reportLists();
+      Object.assign(state.protocol, { feSyncComplete: before.feSyncComplete, metadataLoaded: before.metadataLoaded });
       // Test hook: hooks.writeDelay (ms) keeps each write in flight that long.
       // hooks.refuseWrite: a write whose label starts with it fails.
       state.c304 = { writeValueWithResponse: async (bytes) => { if (hooks.refuseWrite && (window.__ui.logs.at(-1) || { text: '' }).text.startsWith('TX ' + hooks.refuseWrite)) throw new Error('refused by the test'); onWrite(bytes); if (hooks.writeDelay) await new Promise(r => setTimeout(r, hooks.writeDelay)); } };
@@ -7081,7 +7115,7 @@
       tunerDemo(false);
       if (state.tuner.open) closeTuner(false);
       state.library = { factory: [], user: [], irFactory: [], irUser: [], loaded: false, requested: false };
-      state.presetNames.clear(); state.captureNames.clear(); state.irNames.clear();
+      state.presetNames.clear(); state.emptyPresets.clear(); state.captureNames.clear(); state.irNames.clear();
       blank();
       state.presetDirty = false;
       beginExpressionBoundary();
@@ -7089,7 +7123,7 @@
       render();
     }
     const store = (n) => { saved.set(n, snapshot()); expSaved.set(n, expOf(state.selectedPreset)); expLive.delete(n); };
-    const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); state.presetNames.set(n, 'Empty'); };
+    const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };
     const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
     return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
       reportTempo: () => { state.stateAskedAt = Date.now(); reportTempo(); },   // a whole read: asked for and answered
@@ -7121,7 +7155,7 @@
   }
   window.__nanoAgentUI = Object.freeze({
     ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, PRESET_UNKNOWN,
-    presetName, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
+    presetName, presetEmpty, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
     isDirtyNow, stageEnabled, sameName, auditioning, irAuditioning, fwAtLeast23, clampTempo,
     trackEditWrites, setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
     // True once the pedal took the tempo (≥ 2.3 its screen opens first), or when it already had it.
