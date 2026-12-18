@@ -3601,8 +3601,10 @@
       }
     } catch { /* the core parse below logs malformed dumps */ }
     let r;
+    cabTone.parsing = true;
     try { r = coreParseState.apply(this, arguments); }
     catch (err) { log('ERROR: state parse failed: ' + err.message); }
+    // (cabTone.stateParsed() at the end: the slot and the name are settled below.)
     if (src && src.pos > 5) {
       Object.assign(state.capture, { selectedSlot: null, lastActiveSlot: null, activeSlot: null });
       log('Capture comes straight from the library: ' + (state.currentCapture.name || 'unknown') + ' (position ' + src.pos + ')');
@@ -3636,6 +3638,7 @@
       state.cabIR.selectedSlot = src.cab;
       state.cabIR.lastActiveSlot = src.cab;
     }
+    cabTone.stateParsed();
     try {
       const all = parseProtoFields(bytes);
       const fw = all[24] && all[24][0] && all[24][0].wire === 2 ? new TextDecoder().decode(Uint8Array.from(all[24][0].raw)).trim() : '';
@@ -3665,7 +3668,11 @@
     state.cabIR.paramsLoaded = true;   // the core clears it when it asks; it doesn't for a slot it can't tell
     const done = coreCabParamRefresh.apply(this, arguments);
     if (state.cabIR.paramsLoaded) state.cabIR.paramsLoaded = false;
-    else cabTone.asked.push({ place: cabTone.place(), at: Date.now() });
+    else {
+      const ask = { place: cabTone.parsing ? null : cabTone.place(), parsing: cabTone.parsing, at: Date.now(), sentAt: Infinity };
+      cabTone.asked.push(ask);
+      void done.then(() => { ask.sentAt = Date.now(); });
+    }
     return done;
   };
   // The cab's level and filters come in a reply of their own after the state, and only for a cab that is on and in a
@@ -3674,13 +3681,19 @@
   // the values of the cabs in its slots.)
   const CAB_PARAMS = { 0x2D: 'level', 0x35: 'highPass', 0x3D: 'lowPass' };   // in a type-94 write
   const cabTone = {
-    token: null, at: '', values: new Set(), asked: [], off: false,
+    token: null, at: '', values: new Set(), asked: [], off: false, parsing: false,
     place: () => [NanoLive.presetToken(), state.cabIR.fromLibrary ? 'library' : activeIRSlot(), String(state.currentIR.shortName || '').trim().toLowerCase()].join('|'),
     current: () => cabTone.token !== null && cabTone.token === NanoLive.presetToken() && (!state.cabIR.on || cabTone.at === cabTone.place()),
     known: (value) => Boolean((ui.demo && !state.cabIR.fromLibrary) || (cabTone.current() && cabTone.values.has(value))),
     allKnown: () => Object.values(CAB_PARAMS).every(cabTone.known),
     // Nothing more to wait for: the values are here, or the pedal won't report any.
     settled: () => !state.cabIR.on || Boolean(state.cabIR.fromLibrary) || cabTone.allKnown(),
+    // The core asks while it reads a state, before that read has said which load it belongs to: the first one of a
+    // connection has no number yet, and a read can show another preset. So the place is filled in once it is read.
+    stateParsed() {
+      cabTone.parsing = false;
+      for (const a of cabTone.asked) if (a.parsing) Object.assign(a, { parsing: false, place: NanoLive.presetSettled() ? cabTone.place() : null });
+    },
     forget() { cabTone.token = null; cabTone.values.clear(); },
     note(values) {
       if (!cabTone.current()) { cabTone.token = NanoLive.presetToken(); cabTone.at = cabTone.place(); cabTone.values = new Set(); }
@@ -3690,7 +3703,7 @@
   const coreCabReply = window.handleCabIRParamRefreshResponse;
   window.handleCabIRParamRefreshResponse = function () {
     // Replies come in the order they were asked for; one that never came doesn't count for the next.
-    while (cabTone.asked.length && Date.now() - cabTone.asked[0].at > 8000) cabTone.asked.shift();
+    while (cabTone.asked.length && Date.now() - cabTone.asked[0].sentAt > 1500) cabTone.asked.shift();
     const asked = cabTone.asked.shift();
     const { levelDb, highPassHz, lowPassHz } = state.cabIR;
     if (asked && asked.place === cabTone.place()) {

@@ -1902,6 +1902,20 @@ async function run() {
   await js(`void __nanoAgentUI.pickCabSlot(2); 0`); await frame();
   await js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 0x06, 0x18, 0x01, 0x42, 5, 0x0D, ...float32LE(0.5)], 96).buffer } } })`); await frame();
   check('a cab reply for the slot that was left is not taken for the new one', (await cabKnob()) === '?', await cabKnob());
+  // The first state of a connection: the request goes out while it is read, before the load has a number. Its one reply counts.
+  for (const [what, before, n] of [
+    ['on a new connection', 'NanoLive.reset();', homePreset],
+    ['when the read itself shows another preset', '', awayPreset],
+  ]) {
+    await js('__demo.hooks.cabReplies = { 2: [-8, 100, 9000] }; 0');
+    if (before) await sleep(3000);   // the pick above reads its slot once more; a reply that never came doesn't count for long
+    await js(`(() => { ${before} requestCurrentPresetState(); })()`); await settle();
+    n0 = await mark();
+    const noNumber = await js('NanoLive.presetToken()');
+    await js(cabDump(n, 2, await irName(2))); await settle(); await frame();
+    const asks = (await txSince(n0)).filter(t => /^TX Cab\/IR param refresh/.test(t)).length;
+    check('the cab’s level is known ' + what + ', from one request and one reply', (before ? noNumber === null : noNumber !== null) && asks === 1 && (await cabKnob()) === '-8.0 dB', JSON.stringify([noNumber, asks, await cabKnob()]));
+  }
   await js('__demo.hooks.dropStateReads = false; __ui.demo = true; render()');
   await home();
   await gateDump(178);
