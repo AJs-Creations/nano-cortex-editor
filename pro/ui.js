@@ -313,7 +313,7 @@
       : key === 'cab' ? Boolean(state.cabIR.on) : Boolean(state.blocks[key] && state.blocks[key].on);
   const stageEnabled = (key) => {
     const pending = ui.pendingBypassTargets.get(key);
-    return pending && pending.preset === Number(state.selectedPreset) ? pending.on : actualStageEnabled(key);
+    return pending && pending.token === NanoLive.presetToken() ? pending.on : actualStageEnabled(key);
   };
 
   function stageInfo(key) {
@@ -374,10 +374,9 @@
   }
   const BYPASS_TARGET_GRACE_MS = 300;
   function applyPendingBypassTargets() {
-    const preset = Number(state.selectedPreset);
     let changed = false;
     for (const [key, target] of ui.pendingBypassTargets) {
-      if (target.preset === preset && actualStageEnabled(key) !== target.on) {
+      if (target.token === NanoLive.presetToken() && actualStageEnabled(key) !== target.on) {
         setStageEnabled(key, target.on);
         changed = true;
       }
@@ -385,7 +384,7 @@
     return changed;
   }
   function refreshAfterBypassWrites(job) {
-    if (job.generation !== ui.bypassWriteGeneration || job.preset !== Number(state.selectedPreset)) return Promise.resolve();
+    if (job.generation !== ui.bypassWriteGeneration || job.token !== NanoLive.presetToken()) return Promise.resolve();
     if (!state.connected || ui.demo) {
       if (job.generation === ui.bypassWriteGeneration) {
         setTimeout(() => {
@@ -400,17 +399,27 @@
     });
   }
   function queueStageEnabled(key, on) {
-    const job = { key, on: Boolean(on), preset: Number(state.selectedPreset), generation: ++ui.bypassWriteGeneration };
+    // Bound to this load of the preset, not to its number: the pedal may go away and come back before the write's turn.
+    const job = { key, on: Boolean(on), preset: Number(state.selectedPreset), token: NanoLive.presetToken(), generation: ++ui.bypassWriteGeneration };
     ui.pendingBypassTargets.set(key, job);
     ui.bypassWriteChain = ui.bypassWriteChain
       .catch(() => {})
-      .then(() => job.preset === Number(state.selectedPreset) ? writeStageEnabled(key, job.on) : false)
+      .then(() => job.token === NanoLive.presetToken() ? writeStageEnabled(key, job.on) : false)
       .then(() => refreshAfterBypassWrites(job))
       .catch(err => log('ERROR: bypass write: ' + err.message));
   }
 
+  // Until a new preset has been read the screen shows the last one: a switch or a pick would act on the wrong sound.
+  const PRESET_UNREAD = 'This preset is still being read from the pedal.';
+  function presetUnreadRefuses() {
+    if (!state.connected || NanoLive.presetSettled()) return false;
+    toast(PRESET_UNREAD);
+    render();
+    return true;
+  }
+
   function toggleStage(key) {
-    if (!state.connected) return;
+    if (!state.connected || presetUnreadRefuses()) return;
     if (key !== 'gate' && key !== 'capture' && key !== 'cab') {
       const b = state.blocks[key];
       if (!b) return;
@@ -425,7 +434,7 @@
 
   function chooseModel(key, name) {
     const b = state.blocks[key];
-    if (!b || (name === b.model && !b.unknownId)) return;
+    if (!b || (name === b.model && !b.unknownId) || presetUnreadRefuses()) return;
     if (name === 'None') {
       delete b.unknownId;   // like any effect: bypassed, and the slot shows empty until the pedal reports it again
       b.model = 'None';
@@ -441,8 +450,11 @@
     if (!state.connected) { toast('Connect your Nano Cortex to save'); return; }
     if (presetUnknownRefuses()) return;
     if (!(await stopAnyAudition('Save'))) return;
+    const n = state.selectedPreset, token = NanoLive.presetToken();
     await flushTempo();
-    await savePreset(); // the outcome arrives through showSaveResult()
+    const moved = () => NanoLive.presetToken() !== token;
+    if (!moved()) await savePreset(); // the outcome arrives through showSaveResult()
+    if (moved() && !(ui.lastSave && ui.lastSave.kind === 'ok' && ui.lastSave.token === token)) window.showSaveResult('Not saved', 'error', 'The pedal went to another preset, so preset ' + n + ' was not saved.');
   }
 
   // Throw away the live edits: re-selecting the current slot makes the pedal reload the preset as saved
@@ -482,7 +494,7 @@
   async function doSaveAs(preselect, opts = {}) {
     if (!state.connected) { toast('Connect your Nano Cortex to save'); return { error: 'Not connected.' }; }
     if (presetUnknownRefuses()) return { error: PRESET_UNKNOWN };
-    const from = state.selectedPreset;
+    const from = state.selectedPreset, token = NanoLive.presetToken();
     let target = Number.isInteger(preselect) && preselect !== from ? preselect : 0;
     for (let i = 1; !target && i <= 64; i++) if (i !== from && presetName(i) === 'Empty') { target = i; break; }
     if (!target) target = from % 64 + 1;
@@ -508,6 +520,12 @@
     if (name.length < 4) { toast('Preset name must have at least 4 characters.'); return { error: 'Preset name must have at least 4 characters.' }; }
     if (new TextEncoder().encode(name).length > 64) { toast('Preset name is too long.'); return { error: 'Preset name is too long.' }; }
     if (!(await stopAnyAudition('Save as'))) return { error: 'The pedal did not confirm stopping the preview, so nothing was saved.' };
+    // "The current sound" is the one the dialog was opened for.
+    if (NanoLive.presetToken() !== token || !NanoLive.presetSettled()) {
+      const error = 'The pedal went to another preset, so nothing was saved.';
+      toast(error); render();
+      return { error };
+    }
     return (await savePresetAs(target, name)) ? { number: target, name } : { error: 'Save failed: the Bluetooth write did not go through.' };
   }
   async function savePresetAs(n, name) {
@@ -1680,7 +1698,7 @@
   // expression target stays until the pedal moves again.
   NanoLive.hooks.keepLocalBypass = (key, enabled) => {
     const pending = ui.pendingBypassTargets.get(key);
-    return !!pending && pending.preset === Number(state.selectedPreset) && pending.on !== enabled;
+    return !!pending && pending.token === NanoLive.presetToken() && pending.on !== enabled;
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
   NanoLive.hooks.stateRead = () => { if (ui.presetUnknown) { ui.presetUnknown = false; ui.sideSig = ''; render(); } };
@@ -3363,7 +3381,7 @@
     (await modal({ title, body: text, buttons: [{ id: 'cancel', label: options.cancel || 'Cancel' }, { id: 'ok', label: options.ok || 'OK', primary: true }] })) === 'ok';
   window.showNotice = async (title, text) => { await modal({ title, body: text, buttons: [{ id: 'ok', label: 'OK', primary: true }] }); return true; };
   window.showSaveResult = function (text, kind, detail) {
-    ui.lastSave = { kind: kind || '', text: detail || text || '', at: Date.now() };   // what the assistants' save reports
+    ui.lastSave = { kind: kind || '', text: detail || text || '', at: Date.now(), token: NanoLive.presetToken() };   // what the assistants' save reports
     if (kind === 'ok') {
       if (ui.demo) demo.store(state.selectedPreset);
       toast('Saved to preset ' + state.selectedPreset + ', ' + presetName(state.selectedPreset));
@@ -4625,9 +4643,9 @@
       slots.append(el('button', {
         class: 'slot' + (i === cur ? ' on' : ''), role: 'option', 'aria-selected': String(i === cur),
         dataset: { fk: 'capslot-' + i }, disabled: !state.connected,
-        onclick: () => { if (i !== cur) { setCapture(i); if (ui.demo) demo.pickCapture(i); render(); } },
+        onclick: () => { if (i !== cur) pickCaptureSlot(i); },
         oncontextmenu: (e) => { const anchor = e.currentTarget; contextMenu(e, [   // currentTarget is gone by the time an item runs
-          { label: i === cur ? 'Loaded in this preset' : 'Load into this preset', disabled: !state.connected || i === cur, action: () => { setCapture(i); if (ui.demo) demo.pickCapture(i); render(); } },
+          { label: i === cur ? 'Loaded in this preset' : 'Load into this preset', disabled: !state.connected || i === cur, action: () => pickCaptureSlot(i) },
           { label: 'Put a library capture in slot ' + i + '\u2026', disabled: !state.connected, action: () => openLibraryPicker('capture', anchor, i) },
           '-',
           { label: 'Info\u2026', disabled: !state.connected, action: () => openCaptureInfo(i, anchor) },
@@ -4686,7 +4704,7 @@
 
     const knobs = el('div', { class: 'params' },
       knobControl({
-        fk: 'cab-level', label: 'Level', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
+        fk: 'cab-level', known: cabValuesRead, label: 'Level', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
         min: -96, max: 12, step: 0.1, defaultValue: 0, curve: 'db',
         get: () => Number(state.cabIR.levelDb),
         fmt: (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB',
@@ -4695,7 +4713,7 @@
         commit: (v) => { render(); },
       }),
       knobControl({
-        fk: 'cab-hp', label: 'High pass', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
+        fk: 'cab-hp', known: cabValuesRead, label: 'High pass', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
         min: 20, max: 800, step: 1, scale: 'log', defaultValue: 20,
         get: () => Number(state.cabIR.highPassHz),
         fmt: (v) => Math.round(v) + ' Hz',
@@ -4704,7 +4722,7 @@
         commit: (v) => { render(); },
       }),
       knobControl({
-        fk: 'cab-lp', label: 'Low pass', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
+        fk: 'cab-lp', known: cabValuesRead, label: 'Low pass', color: s.color, locked: !on, lockedTip: 'Cab / IR is bypassed',
         min: 1000, max: 20000, step: 1, scale: 'log', defaultValue: 20000,
         get: () => Number(state.cabIR.lowPassHz),
         fmt: (v) => (v >= 10000 ? (v / 1000).toFixed(1) + ' kHz' : Math.round(v) + ' Hz'),
@@ -4739,7 +4757,7 @@
           { label: 'Put a library cab in slot ' + i + '\u2026', disabled: !state.connected, action: () => openLibraryPicker('cab', anchor, i) },
         ]); },
         onclick: () => {
-          if (i === cur) return;
+          if (i === cur || presetUnreadRefuses()) return;
           Object.assign(state.currentIR, { shortName: name, fullName: name, inBank: true, slot: i });
           selectCabIRSlot(i);
           if (ui.demo) demo.pickIR(i);
@@ -4767,6 +4785,10 @@
       irLibrarySection()));
     return out;
   }
+
+  // The cab's level and filters come in a reply of their own after the preset's state; until then they are the last
+  // preset's. For a cab straight from the library the pedal doesn't report them (the demo knows its own).
+  const cabValuesRead = () => Boolean(ui.demo || state.cabIR.fromLibrary || state.cabIR.paramsLoaded);
 
   function inspGate(s) {
     const gate = NanoLive.gate, raw = gate.raw;
@@ -4840,7 +4862,7 @@
     return state.currentCapture.name || 'Capture';
   }
   const expAssigned = () => (state.exp.loaded ? expTargets().filter(x => x.entry() && x.entry().on) : []);
-  window.__exp = { assigned: () => expAssigned().map(x => x.id) };
+  window.__exp = { assigned: () => expAssigned().map(x => x.id), commit: () => expCommit() };
 
   // After a preset (re)load and on connect: read the new preset's set. `force` re-reads the same preset
   // (Discard, a reload in demo mode). Skipped while the usage scan walks the presets.
@@ -4852,7 +4874,7 @@
   // One 62 per committed edit (knobs commit on release, so a drag sends one); a queued, unsent 62 is
   // replaced by the newer one. The pedal answers 63 and reports the preset dirty (115); Save commits it.
   function expCommit() {
-    if (!state.connected || !state.exp.loaded) return;
+    if (!state.connected || !state.exp.loaded || state.exp.preset !== state.selectedPreset) return;   // the set of another preset
     const frame = expSaveFrame();
     if (frame.length - 2 > 255) { toast('Too many expression assignments for one message'); render(); return; }
     writeC304('Save expression assignments (preset ' + state.exp.preset + ')', frame, 'exp-save');
@@ -5014,7 +5036,7 @@
 
     // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it. One
     // drawn while a preset loads still shows the last one's value, so nothing may start from it: the read redraws it.
-    const preset = NanoLive.presetToken(), read = NanoLive.presetSettled();
+    const preset = NanoLive.presetToken(), read = NanoLive.presetSettled() && (!o.known || o.known());
     const late = () => !read || NanoLive.presetToken() !== preset;
 
     let current = snap(o.get());
@@ -5041,7 +5063,7 @@
     // newer one by then. Expression-assignment knobs omit `send` because their type-62
     // message replaces the whole assignment set and should still be committed once.
     const setLive = (v, force = false) => {
-      if (late()) { if (!read) toast('This preset is still being read from the pedal.'); render(); return false; }
+      if (late()) { if (!read) toast(PRESET_UNREAD); render(); return false; }
       const next = snap(v);
       // `unknown`: the knob only rests here, its value isn't the pedal's, so choosing this very value is a change too.
       if (!force && next === current && !(o.unknown && o.unknown())) return false;
@@ -6802,8 +6824,9 @@
     render();
     return ui.bypassWriteChain;   // settles once the switch's write (and its read-back) is done
   }
-  function pickCaptureSlot(i) { const w = setCapture(i); if (ui.demo) demo.pickCapture(i); render(); return w; }   // a capture slot button
+  function pickCaptureSlot(i) { if (presetUnreadRefuses()) return Promise.resolve(false); const w = setCapture(i); if (ui.demo) demo.pickCapture(i); render(); return w; }   // a capture slot button
   function pickCabSlot(i) {   // an IR slot button
+    if (presetUnreadRefuses()) return Promise.resolve(false);
     const name = state.irNames.get(i) || ('IR ' + i);
     Object.assign(state.currentIR, { shortName: name, fullName: name, inBank: true, slot: i });
     const w = selectCabIRSlot(i);

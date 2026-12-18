@@ -103,16 +103,29 @@
   const presetKnown = () => { awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
   // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models.
   const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);
-  // Queued knob writes (edits with a coalescing key) were made for the preset that is gone. Others with a key stay, such
-  // as the one that closes the pedal's tempo screen.
+  const SAVE_TYPE = 3;   // saves the current sound, so it is only right for the sound it was asked for
+  // Edits and saves still waiting in the queue were made for the preset that is gone. Everything else stays, such as the
+  // write that closes the pedal's tempo screen.
   function dropQueuedEdits() {
     for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
-      if (!gattWriteQueue[i].key || !EDIT_TYPES.has(frameType(gattWriteQueue[i].payload))) continue;
+      const type = frameType(gattWriteQueue[i].payload);
+      if (!EDIT_TYPES.has(type) && type !== SAVE_TYPE) continue;
       const [job] = gattWriteQueue.splice(i, 1);
       log('Not sent, the preset changed: ' + job.label);
       job.waiters.forEach(resolve => resolve(false));
     }
   }
+  // Nothing that changes or saves the sound goes out while the pedal's preset has not been read: what is on screen is
+  // still the last one's. Covers every path, also one that began before the change and writes only now.
+  const coreWrite = window.writeC304;
+  window.writeC304 = function (label, payload) {
+    const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    if ((EDIT_TYPES.has(type) || type === SAVE_TYPE) && state.connected && !presetSettled()) {
+      log('Not sent, this preset has not been read yet: ' + label);
+      return Promise.resolve(false);
+    }
+    return coreWrite.apply(this, arguments);
+  };
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
