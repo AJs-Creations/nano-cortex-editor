@@ -25,6 +25,8 @@
     expressionMoved: () => {},                     // the pedal moved: local edits of expression targets give way
     afterExpression: () => false,                  // re-apply local edits after a position was applied; true = changed
     stateRead: () => {},                           // a current-state read completed
+    readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
+    readLateMs: 7000,
   };
 
   const field = (fields, n) => fields[n] && fields[n][0];
@@ -98,20 +100,60 @@
   let presetLoads = 1, known = false, loadedPreset = 0, selecting = 0, pedalChanged = false;
   let awaited = { load: true, asked: false };
   const presetToken = () => (known ? presetLoads : null);
+  // A read can get lost. The user is told after a while; Refresh asks the pedal again.
+  let lateTimer = null, readLate = false;
+  function expectRead() {
+    clearTimeout(lateTimer);
+    readLate = false;
+    lateTimer = setTimeout(() => {
+      if (!state.connected || presetSettled()) return;
+      if (state.stateMode === 'metadata') { expectRead(); return; }   // still reading the lists; the state comes after them
+      readLate = true;
+      hooks.readMissing();
+    }, hooks.readLateMs);
+  }
   const presetSettled = () => state.connected && !awaited.load && !(state.stateMode === 'metadata' && !state.protocol.metadataLoaded);
-  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; };
-  const presetKnown = () => { awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
-  // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models.
-  const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);
-  // Queued knob writes (edits with a coalescing key) were made for the preset that is gone. Others with a key stay, such
-  // as the one that closes the pedal's tempo screen.
+  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; expectRead(); };
+  const presetKnown = () => { clearTimeout(lateTimer); readLate = false; awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
+  // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models. (95, next to the
+  // cab's 94, only asks for the cab's level and filters: it has to go out as soon as a new preset's state is in.)
+  const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 99, 136]);
+  const SAVE_TYPE = 3;   // saves the current sound, so it is only right for the sound it was asked for
+  // Edits and saves still waiting in the queue were made for the preset that is gone. Everything else stays, such as the
+  // write that closes the pedal's tempo screen.
   function dropQueuedEdits() {
     for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
-      if (!gattWriteQueue[i].key || !EDIT_TYPES.has(frameType(gattWriteQueue[i].payload))) continue;
+      const type = frameType(gattWriteQueue[i].payload);
+      if (!EDIT_TYPES.has(type) && type !== SAVE_TYPE) continue;
       const [job] = gattWriteQueue.splice(i, 1);
       log('Not sent, the preset changed: ' + job.label);
       job.waiters.forEach(resolve => resolve(false));
     }
+  }
+  // Nothing that changes or saves the sound goes out while the pedal's preset has not been read: what is on screen is
+  // still the last one's. Covers every path, also one that began before the change and writes only now.
+  const coreWrite = window.writeC304;
+  window.writeC304 = function (label, payload) {
+    const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    if ((EDIT_TYPES.has(type) || type === SAVE_TYPE) && state.connected && !presetSettled()) {
+      log('Not sent, this preset has not been read yet: ' + label);
+      return Promise.resolve(false);
+    }
+    if (type !== SAVE_TYPE || !saving) return coreWrite.apply(this, arguments);
+    const mine = saving;
+    if (presetToken() !== mine.token) {
+      log('Not sent, the preset changed: ' + label);
+      return Promise.resolve(false);
+    }
+    return coreWrite.apply(this, arguments).then((ok) => { if (ok) mine.sent = true; return ok; });
+  };
+  // Runs a save for the preset `token` stands for: its write never goes out for another one, also when that one has been
+  // read completely by then (the core may store a mic first). True when the pedal has taken the write.
+  let saving = null;
+  async function saveFor(token, run) {
+    const mine = saving = { token, sent: false };
+    try { await run(); } finally { if (saving === mine) saving = null; }
+    return mine.sent;
   }
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
@@ -322,7 +364,7 @@
     // reads the same preset once more: its edits stay, and noteStateRead sees it if the pedal is on another one after all.
     if (selecting && state.selectedPreset === loadedPreset) { awaited = { load: true, asked: false }; dropQueuedEdits(); }
     else if (selecting || pedalChanged) { noteLoadStarted(); dropQueuedEdits(); }
-    else if (awaited.load) awaited.asked = false;
+    else if (awaited.load) { awaited.asked = false; expectRead(); }
     return coreBeginPresetLoad.apply(this, arguments);
   };
   // The assignments arrive after the state: show the position the pedal already reported.
@@ -448,6 +490,7 @@
 
   window.NanoLive = {
     MSG: LIVE_MSG, EDIT_TYPES, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
+    saveFor, get readLate() { return readLate; },
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,

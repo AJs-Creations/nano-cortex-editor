@@ -86,7 +86,7 @@ Recording: a session recorded with this app (not published). Everything below wa
 
 Other notes:
 
-- A preset whose cab comes from the library (not one of the 5 slots) skips the cab tone read (`Cab/IR param refresh skipped: current slot is library/unknown`). Its level/HPF/LPF knobs are stale until that is handled.
+- A preset whose cab comes from the library (not one of the 5 slots) skips the cab tone read (`Cab/IR param refresh skipped: current slot is library/unknown`). Its level/HPF/LPF knobs show "?" until a value is typed (and the same while a cab is off).
 - Connect: the pedal only advertises when it is in pairing mode the first time; after that the auto-pick finds it within the 5 s scan.
 - Unsaved edits are discarded by the pedal on preset change and on power-off, as in the official app.
 

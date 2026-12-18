@@ -14,6 +14,15 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   way when another preset loads is dropped instead of landing on that preset. Until the new preset has been read, a
   knob doesn't move: it would start from the last preset's value. **Refresh** reads the same preset again and
   drops nothing.
+- **Preset changes:** effect, capture, cab and bypass changes and Save stay with the preset they were made for. When the
+  pedal goes to another preset first, they are dropped, and Save says that nothing was saved, or that it could not
+  confirm the save when that had already gone out. **Save and switch**, **Save and assign** and **Save and reorder** stop
+  as a whole when the pedal changes presets while the question is open. Until the new preset has been read, switches and
+  pickers do nothing and say why; when its state never arrives, the editor says to press **Refresh**.
+- **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
+  knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
+  switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and
+  can't change an unknown level.
 - **AI assistants:** `get_current_preset` and edits wait until a preset that is loading has been read, instead of using
   the last preset's amounts. An edit only goes to the preset the pedal was on when it was asked for, and when the pedal
   changes presets halfway, the assistant is told what was and was not sent.

@@ -1684,6 +1684,187 @@ async function run() {
   await js('__demo.hooks.dropStateReads = false');
   await js(devicePreset(homePreset)); await loaded(); await settle();
   await js(`state.selectedPreset = ${homePreset}; clearLocalEdit(); render()`); await frame();
+  // The same for every other way to change or save the sound. `busyLink` keeps one harmless write under way, so what
+  // follows waits in the queue; then the pedal changes presets.
+  const busyLink = "__demo.hooks.writeDelay = 250; void writeC304('Tempo screen close', buildFrame([0x18, 0x00], 145));";
+  const home = async () => {
+    await js('__demo.hooks.dropStateReads = false; __demo.hooks.writeDelay = 0'); await loaded(); await settle();
+    await js(devicePreset(homePreset)); await loaded(); await settle();
+    await js(`selectPreset(${homePreset}).then(() => __demo.load(${homePreset}))`); await loaded(); await settle();
+    await js('state.presetDirty = false; clearLocalEdit(); render()'); await frame();
+  };
+  const soundWrites = async (n) => (await txSince(n)).filter(t => /model select| (ON|OFF):|capture change|slot select|bypass|^TX (Gate|Amp|save preset|Save expression)/i.test(t));
+  const spareModel = await js(`state.blocks.post3.models.find(m => m.id && m.name !== state.blocks.post3.model).name`);
+  for (const [what, run] of [
+    ['an effect model', `void setFXModel('post3', ${JSON.stringify(spareModel)})`],
+    ['a capture slot', 'void setCapture(3)'],
+    ['a cab slot', 'void selectCabIRSlot(2)'],
+    ['an effect switch', "void setFXBlockEnabled('post3', false)"],
+    ['a save', 'void savePreset()'],
+  ]) {
+    await home();
+    n0 = await mark();
+    await js(`(async () => { ${busyLink} ${run}; await new Promise(r => setTimeout(r, 60)); ${devicePreset(awayPreset)} })()`);
+    await loaded(); await js('__demo.hooks.writeDelay = 0'); await settle();
+    check(what + ' still waiting to be sent is dropped when the pedal changes presets', (await soundWrites(n0)).length === 0, JSON.stringify(await soundWrites(n0)));
+  }
+  await home();
+  n0 = await mark();
+  await js(`(() => { ${busyLink} __agentUIToggle(); })()`.replace('__agentUIToggle()', "__nanoAgentUI.setStageOn('gate', !state.gate.on); __nanoAgentUI.setStageOn('post3', !state.blocks.post3.on)"));
+  await js(devicePreset(awayPreset)); await js(devicePreset(homePreset));   // away and back before the second switch's turn
+  await loaded(); await js('__demo.hooks.writeDelay = 0'); await settle();
+  check('a bypass click is dropped when the pedal went away and came back to the same preset', (await soundWrites(n0)).length === 0, JSON.stringify(await soundWrites(n0)));
+  await home();
+  await js('__demo.hooks.dropStateReads = true'); await js(devicePreset(awayPreset)); await asked();
+  const before = await js('JSON.stringify([state.gate.on, state.blocks.post3.model, state.capture.selectedSlot])');
+  n0 = await mark();
+  await js(`__ui.selected = 'gate'; document.querySelector('[data-stage=gate] .stomp').click(); __nanoAgentUI.chooseModel('post3', ${JSON.stringify(spareModel)}); void __nanoAgentUI.pickCaptureSlot(3); void setGateReduction(11); void savePreset()`);
+  await sleep(300); await settle();
+  check('until the new preset was read, no switch, pick, knob write or save goes out, and nothing on screen changes', (await soundWrites(n0)).length === 0 && (await js('JSON.stringify([state.gate.on, state.blocks.post3.model, state.capture.selectedSlot])')) === before, JSON.stringify([await soundWrites(n0), before]));
+  await home();
+  // Save and Save as are for the sound they were asked for.
+  n0 = await mark();
+  await js(`(async () => { ${busyLink} void __nanoAgentUI.doSave(); await new Promise(r => setTimeout(r, 60)); ${devicePreset(awayPreset)} })()`);
+  await checkSoon('Save says so when the pedal changed presets before it went out', async () => /went to another preset, so preset \d+ was not saved/.test(await toastText()), toastText);
+  check('… and nothing was saved', !(await soundWrites(n0)).some(t => /save preset/.test(t)), JSON.stringify(await soundWrites(n0)));
+  await home();
+  n0 = await mark();
+  await js(`window.__savedAs = __nanoAgentUI.doSaveAs(40, { name: 'Race Copy' }); 0`);
+  await waitFor(() => js('!!document.querySelector(".modal-bg .btn.primary")'));
+  await js(devicePreset(awayPreset)); await loaded(); await settle();
+  await js('document.querySelector(".modal-bg .btn.primary").click()');
+  const savedAs = await js('window.__savedAs');
+  check('Save as is refused when the pedal changed presets while its dialog was open', !!savedAs.error && /went to another preset/.test(savedAs.error) && !(await soundWrites(n0)).some(t => /save preset/.test(t)), JSON.stringify([savedAs, await soundWrites(n0)]));
+  await home();
+  // The expression assignments are written as a whole set: never the last preset's.
+  n0 = await mark();
+  await js(`(() => { const was = state.exp.preset, loadedBefore = state.exp.loaded; state.exp.loaded = true; state.exp.preset = ${awayPreset}; __exp.commit(); state.exp.preset = was; state.exp.loaded = loadedBefore; })()`);
+  await settle();
+  check('the last preset’s expression assignments are not written to this one', !(await soundWrites(n0)).some(t => /Save expression/.test(t)), JSON.stringify(await soundWrites(n0)));
+  // Refresh reads the same preset again: a model choice and a save that still wait go out.
+  for (const [what, run, sent] of [
+    ['an effect model', `void setFXModel('post3', ${JSON.stringify(spareModel)})`, /model select/],
+    ['a save', 'void savePreset()', /save preset/],
+  ]) {
+    await home();
+    n0 = await mark();
+    await js(`(async () => { state.protocol.metadataLoaded = true; ${busyLink} ${run}; await new Promise(r => setTimeout(r, 60)); void refreshLists(); })()`);
+    await loaded(); await js('__demo.hooks.writeDelay = 0'); await settle();
+    check(what + ' still waiting to be sent is kept by Refresh on the same preset', (await soundWrites(n0)).filter(t => sent.test(t)).length === 1, JSON.stringify(await soundWrites(n0)));
+  }
+  // What was asked for a preset stops when the pedal goes to another one while a question is open: also when that one has
+  // been read completely and has edits of its own, and when the pedal comes back (the edits are gone then).
+  const actionWrites = async (n) => (await txSince(n)).filter(t => /^TX (save preset|Preset change \d|Assign preset|Move preset)/.test(t));
+  const dirtyHome = async () => { await home(); await js('state.presetDirty = true; render()'); await frame(); };
+  const moves = [['has loaded another preset', devicePreset(awayPreset), ''], ['went away and came back', devicePreset(awayPreset), devicePreset(homePreset)]];
+  const primary = 'document.querySelector(".modal-bg .btn.primary").click()';
+  for (const [how, go, back] of moves) for (const [what, run, click, told] of [
+    ['Save and switch', 'void __nanoAgentUI.goToPreset(12)', primary, /preset 12 was not loaded/],
+    ['Don’t save and switch', 'void __nanoAgentUI.goToPreset(12)', '[...document.querySelectorAll(".modal-bg .btn")].find(b => /Don/.test(b.textContent)).click()', /preset 12 was not loaded/],
+    ['Save and assign', 'void __assignFootswitch(FOOT, 11)'.replace('FOOT', '__nanoAgentUI.FOOTSWITCHES[0].key'), primary, /preset 12 was not assigned/],
+    ['Save and reorder', 'void __movePresetOrder(20, 21)', primary, /presets were not reordered/],
+  ]) {
+    await dirtyHome();
+    n0 = await mark();
+    await js(run); await waitFor('!!document.querySelector(".modal-bg .btn.primary")');
+    await js(go); await loaded(); if (back) { await js(back); await loaded(); }
+    await settle(); await js('state.presetDirty = true');
+    await js(click); await settle({ quiet: 600 });
+    const toldText = await toastText();
+    check(what + ' stops when the pedal ' + how + ' while the question is open', (await actionWrites(n0)).length === 0 && told.test(toldText) && /went to another preset/.test(toldText), JSON.stringify([await actionWrites(n0), toldText]));
+  }
+  for (const [how, go, back] of moves) {
+    await dirtyHome();
+    n0 = await mark();
+    await js(`__demo.hooks.stopDelay = 900; __nanoAgentUI.irAudition.active = { name: 'Test IR', kind: 'user' }; void __nanoAgentUI.doSave(); 0`);
+    await js(go); await loaded(); if (back) { await js(back); await loaded(); }
+    await js('state.presetDirty = true');
+    await waitFor('!__nanoAgentUI.irAudition.active && !__nanoAgentUI.irAudition.busy'); await settle({ quiet: 600 });
+    await js('__demo.hooks.stopDelay = 0');
+    check('Save stops when the pedal ' + how + ' while a preview is being stopped', (await actionWrites(n0)).length === 0 && /went to another preset, so preset \d+ was not saved/.test(await toastText()), JSON.stringify([await actionWrites(n0), await toastText()]));
+  }
+  await dirtyHome();
+  n0 = await mark();
+  await js(`(() => { const was = window.storeCabMic; window.storeCabMic = async () => { window.storeCabMic = was; ${devicePreset(awayPreset)} await waitUntil(() => !state.protocol.presetLoad && NanoLive.presetSettled(), 5000); return null; }; void __nanoAgentUI.doSave(); })()`);
+  await checkSoon('Save stops when the pedal goes to another preset while the mic is stored first', async () => /was not saved/.test(await toastText()), toastText);
+  check('… and nothing was saved', (await actionWrites(n0)).length === 0, JSON.stringify(await actionWrites(n0)));
+  await dirtyHome();
+  n0 = await mark();
+  await js('__demo.hooks.writeDelay = 300; void __nanoAgentUI.doSave(); 0');
+  await waitFor(async () => (await actionWrites(n0)).length === 1);
+  await js(devicePreset(awayPreset));
+  await checkSoon('a save that had gone out before the pedal changed presets is not called "not saved" but not confirmed', async () => /could not confirm the save of preset \d+/.test(await toastText()), toastText);
+  await js('__demo.hooks.writeDelay = 0');
+  // A preset's state that never comes: the user is told what to do, and it works.
+  await home();
+  await js('__demo.hooks.dropStateReads = true; NanoLive.hooks.readLateMs = 400');
+  await js(devicePreset(awayPreset));
+  await checkSoon('a preset that is never read: the user is told to press Refresh', async () => /Press Refresh/.test(await toastText()), toastText);
+  await js('document.getElementById("toast").textContent = ""'); await js('document.querySelector("#saveBtn").click()'); await frame();
+  check('… also when they try to save', /Press Refresh/.test(await toastText()), await toastText());
+  await js('__demo.hooks.dropStateReads = false; NanoLive.hooks.readLateMs = 7000; void refreshLists(); 0'); await loaded(); await settle();
+  check('… and Refresh reads it', await js('NanoLive.presetSettled()'));
+  // The cab's level and filters come after the state, and only for a cab that is on and in a slot. Until then they are
+  // another cab's: shown as "?" and never a starting point.
+  await home();
+  const cabDump = (n, slot, name) => `state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 1, ${slot ? '0x60, ' + slot + ',' : ''} 0x68, ${n - 1}, 0x8A, 0x02, ${name.length + 2}, 0x12, ${name.length}, ...new TextEncoder().encode(${JSON.stringify(name)}), 0xAD, 0x03, ...float32LE(158 / 255), 0xC5, 0x03, ...float32LE(120)]; parseBufferedCurrentState();`;
+  const irName = (slot) => js(`state.irNames.get(${slot})`);
+  const cabKnob = (fk = 'cab-level') => js(`document.querySelector('[data-fk="${fk}"] .val').textContent`);
+  const cabWrites = async (n) => (await txSince(n)).filter(t => /^TX Cab\/IR (level|high pass|low pass)/.test(t));
+  const wheelCab = () => js(`document.querySelector('[data-fk="cab-level"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true }))`);
+  await js(`__ui.selected = 'cab'; __ui.demo = false; __demo.hooks.dropStateReads = true; __demo.hooks.cabReplies = { 2: [-8, 100, 9000], 3: [-20, 200, 5000] }; render()`); await frame();
+  await js(devicePreset(awayPreset)); await asked(); await js(cabDump(awayPreset, 2, await irName(2)));
+  await checkSoon('a new preset’s cab values are read and shown', async () => (await cabKnob()) === '-8.0 dB' && (await cabKnob('cab-hp')) === '100 Hz', async () => JSON.stringify([await cabKnob(), await cabKnob('cab-hp')]));
+  n0 = await mark();
+  await wheelCab(); await sleep(250); await settle();
+  check('… and the knob starts from them', /^TX Cab\/IR level -(8\.[1-9]|9\.|1\d\.)/.test((await cabWrites(n0))[0] || ''), JSON.stringify(await cabWrites(n0)));
+  await js(devicePreset(homePreset)); await asked(); await js(cabDump(homePreset, 6, 'Library Cab')); await settle(); await frame();
+  n0 = await mark();
+  const libKnobs = [await cabKnob(), await cabKnob('cab-hp'), await cabKnob('cab-lp')];
+  await wheelCab();
+  await js(`document.querySelector('[data-fk="cab-level"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))`);
+  await sleep(250); await settle();
+  check('a cab straight from the library shows no level or filters of the last cab', libKnobs.join() === '?,?,?', libKnobs.join());
+  check('… and its level knob does not turn from the last cab’s', (await cabWrites(n0)).length === 0 && /type a value/.test(await toastText()), JSON.stringify([await cabWrites(n0), await toastText()]));
+  n0 = await mark();
+  await click('[data-fk="cab-level"] .val');
+  const emptyField = await js('document.querySelector("[data-fk=cab-level] input").value');
+  await type('-12'); await key('Return'); await settle(); await frame();
+  check('… a typed level is sent and known from then on, the filters stay unknown', emptyField === '' && (await cabWrites(n0)).length === 1 && /level -12\.0 dB/.test((await cabWrites(n0))[0]) && (await cabKnob()) === '-12.0 dB' && (await cabKnob('cab-hp')) === '?', JSON.stringify([emptyField, await cabWrites(n0), await cabKnob(), await cabKnob('cab-hp')]));
+  n0 = await mark();
+  await wheelCab(); await sleep(250); await settle();
+  check('… so the knob turns from it', /^TX Cab\/IR level -1[2-9]\./.test((await cabWrites(n0))[0] || ''), JSON.stringify(await cabWrites(n0)));
+  // Off (the values are not reported), then switched on: read before they are used.
+  await js(devicePreset(awayPreset)); await asked(); await js(cabDump(awayPreset, 2, await irName(2))); await settle();
+  await js(devicePreset(homePreset)); await asked(); await js(cabDump(homePreset, 0, await irName(3))); await settle(); await frame();
+  check('a cab that is off shows "?" instead of the last preset’s level', (await cabKnob()) === '?', await cabKnob());
+  n0 = await mark();
+  await js(`state.cabIR.lastActiveSlot = 3; __nanoAgentUI.setStageOn('cab', true); Object.assign(state.currentIR, { shortName: ${JSON.stringify(await irName(3))}, inBank: true, slot: 3 }); render()`); await frame();
+  const onSoon = await cabKnob();
+  await wheelCab(); await sleep(250);
+  check('… nor does switching it on make the old level usable', onSoon === '?' && (await cabWrites(n0)).length === 0, JSON.stringify([onSoon, await cabWrites(n0)]));
+  await checkSoon('… until its own was read', async () => (await cabKnob()) === '-20.0 dB', cabKnob);
+  // A reply for the slot that was left does not count for the new one.
+  await js('__demo.hooks.cabReplies = null; void requestCabIRParamRefresh(); 0'); await settle();
+  await js(`void __nanoAgentUI.pickCabSlot(2); 0`); await frame();
+  await js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 0x06, 0x18, 0x01, 0x42, 5, 0x0D, ...float32LE(0.5)], 96).buffer } } })`); await frame();
+  check('a cab reply for the slot that was left is not taken for the new one', (await cabKnob()) === '?', await cabKnob());
+  // The first state of a connection: the request goes out while it is read, before the load has a number. Its one reply counts.
+  for (const [what, before, n] of [
+    ['on a new connection', 'NanoLive.reset();', homePreset],
+    ['when the read itself shows another preset', '', awayPreset],
+  ]) {
+    await js('__demo.hooks.cabReplies = { 2: [-8, 100, 9000] }; 0');
+    if (before) await sleep(3000);   // the pick above reads its slot once more; a reply that never came doesn't count for long
+    await js(`(() => { ${before} requestCurrentPresetState(); })()`); await settle();
+    n0 = await mark();
+    const noNumber = await js('NanoLive.presetToken()');
+    await js(cabDump(n, 2, await irName(2))); await settle(); await frame();
+    const asks = (await txSince(n0)).filter(t => /^TX Cab\/IR param refresh/.test(t)).length;
+    check('the cab’s level is known ' + what + ', from one request and one reply', (before ? noNumber === null : noNumber !== null) && asks === 1 && (await cabKnob()) === '-8.0 dB', JSON.stringify([noNumber, asks, await cabKnob()]));
+  }
+  await js('__demo.hooks.dropStateReads = false; __ui.demo = true; render()');
+  await home();
   await gateDump(178);
   await js(`__ui.selected = ${JSON.stringify(selectedBeforeGate)}; render()`); await frame();
   await js('state.stateBytes = Array.from(bytesFromHex("08 01 18 7F 20 7F 28 7F 30 7F 38 7F 40 36 48 03 C2 01 05 32 2E 33 2E 30 AD 03 B3 B2 32 3F")); parseBufferedCurrentState()'); await frame();
@@ -4423,6 +4604,48 @@ async function run() {
       res = await mc.call('set_amp', { gain: 2, bass: 3 });
       await js('__demo.hooks.refuseWrite = ""');
       check('a write the link refuses is named as not sent', res.isError && /did not take amp Bass 3\.0\. Sent before that: amp Gain 2\.0\. Not sent: amp Bass 3\.0\./.test(res.text), res.text.slice(0, 300));
+      await goHome();
+
+      // Save from an assistant is for the preset it was asked on, as it was then.
+      await js('state.presetDirty = true; render()');
+      m = await mark();
+      const saving = mc.call('save', {}, 60000);
+      await waitFor('!!document.querySelector(".modal-bg .modal-asked")');
+      await js(devicePreset(away)); await loaded(); await js(devicePreset(home)); await loaded(); await settle(); await js('state.presetDirty = true');
+      await js('document.querySelector(".modal-bg .btn.primary").click()');
+      res = await saving;
+      check('save is refused when the pedal went away and came back while its dialog was open', res.isError && /nothing was saved/.test(res.text) && !(await txSince(m)).some(t => /save preset/.test(t)), JSON.stringify([res.text, (await txSince(m)).filter(t => /save/.test(t))]));
+      await goHome();
+
+      // The cab's level and filters are null until they are known, and then a level can't be checked.
+      const cabTx = async (n) => (await txSince(n)).filter(t => /^TX (Amp|Cab\/IR)/.test(t));
+      const cabOf = async () => (({ level_db, high_pass_hz, low_pass_hz }) => JSON.stringify([level_db, high_pass_hz, low_pass_hz]))((await mc.call('get_current_preset')).data.cab);
+      await js(`Object.assign(state.cabIR, { on: true, selectedSlot: null, fromLibrary: true, levelDb: -3, highPassHz: 111, lowPassHz: 7777 }); state.currentIR = { shortName: 'Library Cab', fullName: 'Library Cab', inBank: false }; render()`);
+      const unknownCab = await cabOf();
+      check('get_current_preset: the level and filters of a cab straight from the library are null', unknownCab === '[null,null,null]', unknownCab);
+      m = await mark();
+      res = await mc.call('set_cab_tone', { level_db: -2 });
+      check('set_cab_tone refuses a level it cannot check', res.isError && /not reported the cab level/.test(res.text) && (await cabTx(m)).length === 0, JSON.stringify([res.text, await cabTx(m)]));
+      res = await mc.call('apply_tone', { amp: { gain: 2 }, cab_tone: { level_db: -2, high_pass_hz: 90 } });
+      check('… and apply_tone refuses the whole call before anything is sent', res.isError && /not reported the cab level/.test(res.text) && (await cabTx(m)).length === 0, JSON.stringify([res.text, await cabTx(m)]));
+      res = await mc.call('set_cab_tone', { high_pass_hz: 90 });
+      check('… but a filter can be set, and is known then', !res.isError && JSON.stringify(res.data.cab) === '{"level_db":null,"high_pass_hz":90,"low_pass_hz":null}' && (await cabTx(m)).length === 1, JSON.stringify([res.data || res.text, await cabTx(m)]));
+      await js('setCabIRLevelDb(-6)');
+      res = await mc.call('set_cab_tone', { level_db: -5 });
+      check('… and a level the user set is what the next step is checked against', !res.isError && res.data.cab.level_db === -5, JSON.stringify(res.data || res.text));
+      await goHome();
+      const otherSlot = (await js('__nanoAgentUI.activeIRSlot()')) === 2 ? 3 : 2;
+      m = await mark();
+      res = await mc.call('apply_tone', { amp: { gain: 2 }, cab_slot: otherSlot, cab_tone: { level_db: 1 } });
+      check('apply_tone refuses a level together with another cab slot, whose level is not known yet, before anything is sent', res.isError && /Change the slot first/.test(res.text) && (await cabTx(m)).length === 0, JSON.stringify([res.text || res.data, await cabTx(m)]));
+      // Switched on: the level is read before a step is checked against it.
+      await js(`__ui.demo = false; __demo.hooks.cabReplies = { 1: [-20, 100, 9000], 2: [-20, 100, 9000], 3: [-20, 100, 9000], 4: [-20, 100, 9000], 5: [-20, 100, 9000] }; state.cabIR.levelDb = 0`);
+      await mc.call('use_cab_slot', { on: false });
+      await mc.call('use_cab_slot', { on: true });
+      m = await mark();
+      res = await mc.call('set_cab_tone', { level_db: 1 });
+      check('a cab just switched on: the step is checked against its own level once that was read', res.isError && /smaller steps/.test(res.text) && !(await cabTx(m)).some(t => /level/.test(t)) && (await js('Math.round(state.cabIR.levelDb)')) === -20, JSON.stringify([res.text || res.data, await js('state.cabIR.levelDb')]));
+      await js('__demo.hooks.cabReplies = null; __ui.demo = true');
       await goHome();
     }
 

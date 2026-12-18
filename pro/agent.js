@@ -204,7 +204,7 @@
       cab: {
         on: U.stageEnabled('cab'), slot: state.cabIR.fromLibrary ? null : (cabSlot || null), name: state.currentIR.shortName || '',
         factory, mic: factory ? state.cabIR.mic : null, position: factory ? Number(state.cabIR.position) : null, mics: cabMics(),
-        level_db: round1(state.cabIR.levelDb), high_pass_hz: Math.round(state.cabIR.highPassHz), low_pass_hz: Math.round(state.cabIR.lowPassHz),
+        ...cabTone(),
         fromLibrary: Boolean(state.cabIR.fromLibrary),
       },
       gate: { on: U.stageEnabled('gate'), reduction: gateReduction() },
@@ -251,9 +251,19 @@
     }
     return { lines: parts.length ? ['gate ' + parts.join(', ')] : [], ops };
   }
-  function planCabTone(t) {
+  // The cab's level and filters: null when the pedal has not reported them for this preset and nobody set them.
+  const cabTone = () => ({
+    level_db: U.cabTone.known('level') ? round1(state.cabIR.levelDb) : null,
+    high_pass_hz: U.cabTone.known('highPass') ? Math.round(state.cabIR.highPassHz) : null,
+    low_pass_hz: U.cabTone.known('lowPass') ? Math.round(state.cabIR.lowPassHz) : null,
+  });
+  // `cabSlot`: the cab slot the same call picks first (apply_tone). Its level is not known until the pedal plays it.
+  function planCabTone(t, cabSlot) {
     const parts = [], ops = [];
-    if (t.level_db !== undefined && !cabLevelKnown()) refuseWith('The cab level of this preset has not been read from the pedal yet, so a level change can\'t be checked. Try again in a moment.');
+    if (t.level_db !== undefined) {
+      if (cabSlot !== undefined && !(U.stageEnabled('cab') && cabSlot === U.activeIRSlot())) refuseWith('The cab level can\'t be checked together with a change of the cab slot. Nothing was sent. Change the slot first, then set cab level_db in a second call.');
+      if (!U.cabTone.known('level')) refuseWith('The pedal has not reported the cab level of this preset, so a level change can\'t be checked. Nothing was sent. The user can set the level in the editor; the filters can still be set.');
+    }
     const before = round1(state.cabIR.levelDb);
     if (t.level_db !== undefined) {
       if (t.level_db > before + C.safety.cabLevelDbStep + EPS) refuseWith(stepRefusal('cab level_db', fmtNum(C.safety.cabLevelDbStep) + ' dB'));
@@ -369,7 +379,7 @@
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
   async function presetRead({ cab }) {
-    const read = () => NanoLive.presetSettled() && (!cab || cabLevelKnown());
+    const read = () => NanoLive.presetSettled() && (!cab || U.cabTone.settled());
     if (!(await waitUntil(() => !state.connected || read() || (!cab && presetMoved()), PRESET_READ_MS))) {
       // The cab's level comes after the state; ask once more when only that is missing.
       if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
@@ -377,6 +387,14 @@
     if (!state.connected) refuseWith(C.errors.notConnected);
     if (!cab && presetMoved()) return;   // the caller says so
     if (!read()) refuseWith(C.errors.busy);
+  }
+  // The cab's level and filters come after the state (and again after a cab is switched on or picked): wait for them, and
+  // ask once more when they don't come.
+  async function cabRead(ms = PRESET_READ_MS) {
+    const done = () => !state.connected || presetMoved() || U.cabTone.settled();
+    if (await waitUntil(done, ms)) return;
+    requestCabIRParamRefresh();
+    await waitUntil(done, 1500);
   }
   // The call being run belongs to the preset the pedal was on when it was made (a token of NanoLive; null: not known yet).
   let boundTo = null;
@@ -435,9 +453,6 @@
     } catch { /* the defaults */ }
     return params;
   }
-  // The cab's level is known when the editor has read it for this preset (or the cab is off / from the library, when
-  // the pedal does not report it; the demo knows its own).
-  const cabLevelKnown = () => U.ui.demo || !state.cabIR.on || state.cabIR.fromLibrary || Boolean(state.cabIR.paramsLoaded);
   const merge = (...plans) => ({ lines: plans.flatMap((p) => p.lines), ops: plans.flatMap((p) => p.ops) });
   const live = (lines, extra) => ({ summary: lines.join('; '), ...extra });
 
@@ -560,7 +575,7 @@
       if (a.cab_slot !== undefined) plans.push(planCabSlot(a.cab_slot));
       if (a.amp) plans.push(planAmp(a.amp));
       if (a.gate) plans.push(planGate(a.gate));
-      if (a.cab_tone) plans.push(planCabTone(a.cab_tone));
+      if (a.cab_tone) plans.push(planCabTone(a.cab_tone, a.cab_slot));
       const seen = new Set();
       for (const e of a.effects || []) {
         if (seen.has(e.slot)) refuseWith('effects lists ' + e.slot + ' twice.');
@@ -569,7 +584,7 @@
       }
       const plan = merge(...plans);
       if (!plan.ops.length) refuseWith('apply_tone got nothing to change.');
-      await runOps(plan.ops, readBack);
+      await runOps(plan.ops, async () => { await readBack(); if (a.cab_slot !== undefined) await cabRead(3000); });
       return { line: 'applied a tone: ' + plan.lines.join('; '), result: { changes: plan.lines, preset: currentPreset() } };
     },
     async set_amp(a) {
@@ -607,7 +622,7 @@
       const plan = planCabTone(a);
       if (!plan.ops.length) refuseWith('Give at least one of level_db, high_pass_hz or low_pass_hz.');
       await runOps(plan.ops);
-      return { line: plan.lines.join('; '), result: live(plan.lines, { cab: { level_db: round1(state.cabIR.levelDb), high_pass_hz: Math.round(state.cabIR.highPassHz), low_pass_hz: Math.round(state.cabIR.lowPassHz) } }) };
+      return { line: plan.lines.join('; '), result: live(plan.lines, { cab: cabTone() }) };
     },
     async use_capture_slot(a) { return useSlot('capture', a); },
     async use_cab_slot(a) { return useSlot('cab', a); },
@@ -672,12 +687,12 @@
       const n = state.selectedPreset;
       if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
       if (!U.isDirtyNow()) refuseWith(msg('nothingToSave', { number: n }));
-      const name = U.presetName(n);
+      const name = U.presetName(n), sound = U.currentSound();
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();
       // The pedal may have switched presets (a footswitch) while the dialog was open: never save over another one.
-      if (state.selectedPreset !== n || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
+      if (!U.stillOn(sound) || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
       const t0 = Date.now();
-      await U.doSave();
+      await U.doSave(sound);
       const r = U.ui.lastSave;
       if (!r || r.at < t0 || r.kind !== 'ok') refuseWith(r && r.at >= t0 && r.kind === 'error' ? r.text : 'The pedal did not confirm the save.');
       return { line: 'saved preset ' + n + ' ' + quote(U.presetName(n)), result: { saved: true, number: n, name: U.presetName(n) } };
@@ -861,6 +876,7 @@
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
         await presetRead({ cab: false });
+        if (tool === 'set_cab_tone' || args.cab_tone) await cabRead();
         if (presetMoved()) refusePartly(MOVED, [], []);
         boundTo = NanoLive.presetToken();
       }
