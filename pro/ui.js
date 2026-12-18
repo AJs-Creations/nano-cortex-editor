@@ -6594,7 +6594,7 @@
       const names = (map, count) => Array.from({ length: count }, (_, i) => map.get(i + 1) || '');
       return [...names(state.captureNames, captureSlotCount()).flatMap(name => field(17, field(2, enc(name)))),
         ...presetList.flatMap((name, i) => field(18, (hooks.presetEntries && hooks.presetEntries[i + 1]) || entry(name, i))),
-        ...names(state.irNames, irSlotCount()).flatMap(name => field(19, field(1, enc(name))))];
+        ...names(state.irNames, irSlotCount()).flatMap(name => field(19, field(1, enc(name)))), 2, 0, 0, 0];
     }
     function reportLists() {
       state.protocol.metadataLoaded = false;
@@ -6801,8 +6801,9 @@
         notify(buildFrame([0x08, 0x06, 0x18, 0x01, 0x42, 15, 0x0D, ...float32LE(cabIRLevelDbToNormalized(db)),
           0x15, ...float32LE(cabIRRangeToNormalized(hp, 20, 800, 1.68)), 0x1D, ...float32LE(cabIRRangeToNormalized(lp, 1000, 20000, 1.68))], 96));
       }
-      // The metadata read (1 {1:3}): the preset list as the pedal now has it (after a move: in the new order).
-      if (type === 1 && bytes.length === 8 && bytes[4] === 0x01) {
+      // The metadata read (1 {1:3}): the preset list as the pedal now has it (after a move: in the new order). Test hook:
+      // hooks.dropListReads leaves it unanswered.
+      if (type === 1 && bytes.length === 8 && bytes[4] === 0x01 && !hooks.dropListReads) {
         setTimeout(() => {
           reportLists();
           if (state.stateMode === 'metadata') state.stateMode = 'idle';

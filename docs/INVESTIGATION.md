@@ -452,6 +452,12 @@ assignments and the current preset follow a move is read from the pedal afterwar
 10 `name/mic/position − 1`; without a capture and a cab 5–10 are left out, so a named preset can be as short as an empty one.
 The editor counts a preset as free only when its entry is those eight bytes (`state.emptyPresets`,
 `editor/patches/0004-empty-presets.patch`), never by its name. An entry that can't be read keeps its place and counts as used.
+Empty does not mean a blank sound: an emptied preset can still load the names of an old capture and cab, bypassed (seen on a
+pedal, 2026-12-18). It is free to offer, but don't call it blank.
+
+The lists and the state come in answers of the same type (2), and an answer doesn't say which request it is for. The lists are
+taken only from a whole answer: 64 preset entries, the captures, the cabs and the type at the end
+(`editor/patches/0005-lists-from-their-answer.patch`). Anything else leaves the old ones, and the user is told.
 
 What the editor checks (from the contributor's spec): a 158 carries the exact index and name type 77 listed, in
 field 3 or 4 by kind, and never comes with a 78, 80 or a save; the stop sends 148 and accepts only a 149 with the same

@@ -973,6 +973,7 @@ async function syncMetadataAndState() {
           setTimeout(next, 100);
           return;
         }
+        if (!state.protocol.feSyncComplete) toast('The preset and capture lists could not be read. Click Refresh to try again.');
         renderPresetSelect();
         beginPresetLoad();
       };
@@ -1090,6 +1091,13 @@ function onC305(event) {
           appendCurrentStatePayload(data);
           if (last) {
             if (state.stateTimer) clearTimeout(state.stateTimer);
+            if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
+              state.feBytes = state.stateBytes;
+              state.stateBytes = [];
+              parseBufferedFE();
+              state.stateMode = 'current';
+              return;
+            }
             parseBufferedCurrentState();
           } else {
             scheduleCurrentStateParse();
@@ -2234,6 +2242,13 @@ function parseBufferedFE() {
       const bytes = state.feBytes.slice();
       log('Parsing FE payload buffer: ' + bytes.length + ' bytes');
       const parsed = parseStructuredFE(bytes);
+      // An answer to another request (a late state: the type is the same), or not whole: the lists stay as they are and
+      // are still waited for.
+      if (!parsed.whole) {
+        log('Not the whole preset and capture lists: ignored.');
+        state.feBytes = [];
+        return;
+      }
 
       state.captureNames = new Map();
       parsed.captures.forEach((capture, idx) => {
@@ -2283,7 +2298,8 @@ function parseStructuredFE(bytes) {
       const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
       while (presets.length < 64) presets.push({ name: '', captureName: '', captureID: '', irShortName: '', irFullName: '' });
       const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
-      return { captures, presets, irs };
+      const whole = (top[18] || []).length === 64 && captures.length > 0 && irs.length > 0 && bytes.slice(-4).join() === '2,0,0,0';
+      return { captures, presets, irs, whole };
     }
 
 function parseCaptureRecord(payload) {

@@ -1055,7 +1055,7 @@ async function run() {
   const listBytes = await js(`(() => { const names = (m, n) => Array.from({ length: n }, (_, i) => m.get(i + 1) || ''); return JSON.stringify([names(state.captureNames, 25), names(state.irNames, 5), names(state.presetNames, 64)]); })()`).then(JSON.parse).then(([caps, irs, names]) => [
     ...caps.flatMap(c => lenField(17, lenField(2, text(c)))),
     ...names.flatMap((name, i) => lenField(18, ODD[i + 1] || (i + 1 === 33 ? [...listEntry('Anchor'), ...playing] : i + 1 >= 32 ? EMPTY_ENTRY : [...listEntry(name), ...playing]))),
-    ...irs.flatMap(c => lenField(19, lenField(1, text(c))))]);
+    ...irs.flatMap(c => lenField(19, lenField(1, text(c)))), 2, 0, 0, 0]);
   await js(`state.protocol.metadataLoaded = false; state.feBytes = ${JSON.stringify(listBytes)}; parseBufferedFE(); __ui.sideSig = ''; render()`); await frame();
   const odd = Object.keys(ODD).map(Number);
   const rows = await js(`[...document.querySelectorAll('.preset-row')].map(r => [Number(r.dataset.n), r.querySelector('.t').textContent, r.classList.contains('empty')])`);
@@ -1101,6 +1101,34 @@ async function run() {
   await reread();
   check('… until it is deleted: then the pedal lists it as empty again', (await free(40)) && (await free(41)), JSON.stringify([await free(40), await free(41)]));
   await js(`selectPreset(${cameFrom}).then(() => __demo.load(${cameFrom}))`); await settle(); await js('state.presetDirty = false; render()'); await frame();
+
+  // The lists and the state come in answers of the same type. Only a whole answer with the lists may replace them. Real
+  // packets; the demo pedal doesn't answer the request for the lists meanwhile (and ends the wait for it, so it is set here).
+  {
+    const stream = (mode, bytes) => js(`(() => { const b = ${JSON.stringify(bytes)}, rx = (d) => window.onC305({ target: { value: { buffer: Uint8Array.from(d).buffer } } }); state.stateMode = '${mode}';
+      for (let i = 0; i < b.length; i += 200) { const p = b.slice(i, i + 200), last = i + 200 >= b.length; rx([last ? p.length : 0xFE, (i ? 0 : 0x40) | (last ? 0x80 : 0), ...p]); } })()`);
+    const lists = (count = 64) => [...Array.from({ length: 25 }, (_, i) => lenField(17, lenField(2, text('Cap ' + (i + 1))))).flat(), ...Array.from({ length: count }, (_, i) => lenField(18, i === 49 ? EMPTY_ENTRY : [...listEntry('Listed ' + (i + 1)), ...playing])).flat(), ...Array.from({ length: 5 }, (_, i) => lenField(19, lenField(1, text('Cab ' + (i + 1))))).flat(), 2, 0, 0, 0];
+    const stateAnswer = [0x08, 1, 0x18, 0x7F, 0x48, 1, 0x58, 1, 0x60, 1, 0x68, (await js('state.selectedPreset')) - 1, 0xFA, 0x01, 5, 0, 0, 0, 0, 0, ...Array(230).fill([0x40, 1]).flat(), 2, 0, 0, 0];
+    const held = () => js('JSON.stringify([[...state.presetNames], [...state.emptyPresets].sort((a, b) => a - b), [...state.captureNames], [...state.irNames]])');
+    const names = async () => JSON.parse(await held())[0], loadedLists = () => js('state.protocol.metadataLoaded');
+    const askLists = async () => { await js('state.protocol.metadataLoaded = false; void refreshLists()'); await sleep(60); };
+    await js('__demo.hooks.dropListReads = true'); await settle();
+    const own = await held();
+    await askLists(); await stream('metadata', stateAnswer);
+    check('a state answer that comes while the lists are waited for does not replace them', (await held()) === own && !(await loadedLists()), (await held()).slice(0, 200));
+    await stream('metadata', lists(40));
+    check('… nor do lists that are not whole', (await held()) === own && !(await loadedLists()), (await held()).slice(0, 200));
+    await waitFor('/lists could not be read/.test(document.getElementById("toast").textContent)', 9000);
+    check('… and when they never come, the old ones stay and a message says so', (await held()) === own && /lists could not be read\. Click Refresh/.test(await js('document.getElementById("toast").textContent')), await js('document.getElementById("toast").textContent'));
+    await settle(); await askLists(); await stream('metadata', stateAnswer); await stream('metadata', lists());
+    const after = await names();
+    check('… the lists that come after it are taken', after.length === 64 && after[0][1] === 'Listed 1' && after[49][1] === 'Empty' && (await js('[...state.emptyPresets].join()')) === '50' && (await loadedLists()), JSON.stringify(after.slice(0, 3)));
+    await sleep(400); await settle();
+    const readsBefore = await js('state.protocol.metadataLoaded = false; state.presetNames.set(1, "Old"); NanoLive.stateReads');
+    await stream('current', lists());
+    check('lists that come while a state is waited for are taken as the lists, not as the state', (await names())[0][1] === 'Listed 1' && (await js('NanoLive.stateReads')) === readsBefore && (await js('state.stateMode')) === 'current', JSON.stringify([(await names())[0], readsBefore, await js('NanoLive.stateReads'), await js('state.stateMode')]));
+    await js('state.stateMode = "idle"; __demo.hooks.dropListReads = false'); await reread();
+  }
 
   // ---------------------------------------------------------------- footswitches (4-Preset mode slots IA IB IIA IIB)
   // Assigning = type 29 with field 4 = -1, the slot's field (5-8) = preset index, the rest -1, field 9 = 0

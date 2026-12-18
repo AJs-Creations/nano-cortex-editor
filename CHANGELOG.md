@@ -44,6 +44,9 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **Empty presets:** only a preset the pedal itself lists as empty counts as free. One that is called "Empty", or whose name
   can't be read, was offered by **Save as** without the overwrite warning and could not be deleted. The slot usage scan,
   the footswitch picker and AI assistants follow the same rule.
+- **Preset list:** another answer from the pedal that came while the editor was reading the lists could replace all preset,
+  capture and cab names with nothing. The lists are replaced only by a whole list now. Otherwise the old ones stay, and a
+  message says that they could not be read.
 
 ## 1.3.0 — 2026-11-24
 
