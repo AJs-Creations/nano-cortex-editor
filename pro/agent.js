@@ -330,7 +330,7 @@
     const params = changing ? startParams(key, b, model) : (starting ? structuredClone(b.params) : b.params);
     if (starting) for (const q of params) if (levelDb(q) && Number(q.value) > startDb) q.value = startDb;
     const after = params.map((q) => ({ ...q }));   // with this call's values, for the Sync checks
-    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(step(lines.at(-1), () => { U.chooseModel(key, model.name); return model.name === 'None'; })); }
+    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(step(lines.at(-1), () => { U.chooseModel(key, model.name); return model.name === 'None' || undefined; })); }
     const entries = Object.entries(e.params || {});
     if (entries.length) {
       if (unknown) refuseWith(title + ' holds an effect the editor does not know, so its parameters cannot be set.');
@@ -376,16 +376,16 @@
   // While a preset loads, the state still holds the last one's amounts: wait for the read, else the editor is busy.
   // Edits are checked against those amounts (loudness steps), so they wait as well.
   const PRESET_READ_MS = 5000;
-  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot']);
+  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
   async function presetRead({ cab }) {
     const read = () => NanoLive.presetSettled() && (!cab || U.cabTone.settled());
-    if (!(await waitUntil(() => !state.connected || read() || (!cab && presetMoved()), PRESET_READ_MS))) {
+    if (!(await waitUntil(() => !state.connected || read() || presetMoved(), PRESET_READ_MS))) {
       // The cab's level comes after the state; ask once more when only that is missing.
       if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
     }
     if (!state.connected) refuseWith(C.errors.notConnected);
-    if (!cab && presetMoved()) return;   // the caller says so
+    if (presetMoved()) return;   // the caller says so
     if (!read()) refuseWith(C.errors.busy);
   }
   // The cab's level and filters come after the state (and again after a cab is switched on or picked): wait for them, and
@@ -416,7 +416,7 @@
       const written = U.trackEditWrites();
       let result, writes;
       try { result = await op.run(); } finally { writes = await written(); }
-      if (writes.every(Boolean) && (writes.length || result === true)) { done.push(op.what); continue; }
+      if (result !== false && writes.every(Boolean) && (writes.length || result === true)) { done.push(op.what); continue; }
       refusePartly(presetMoved() ? MOVED : 'The pedal did not take ' + op.what + '.', done, left());
     }
     if (after && !presetMoved()) await after();
@@ -631,9 +631,9 @@
       if (a.bpm < range.min || a.bpm > range.max) refuseWith(msg('tempoRange', { min: range.min, max: range.max }));
       if (U.tempoLocked()) refuseWith('An external MIDI clock sets the tempo on the pedal now, so it can\'t be changed here.');
       const bpm = U.clampTempo(a.bpm);   // NanOS 2.3+ keeps one decimal; older firmware takes whole BPM
-      U.setTempo(bpm);
       const shown = Number.isInteger(bpm) ? String(bpm) : bpm.toFixed(1);
       const lines = ['tempo ' + shown + ' BPM'];
+      await runOps([step(lines[0], () => U.setTempo(bpm))]);
       return { line: lines[0], result: live(lines, { bpm }) };
     },
     async select_preset(a) {
@@ -730,16 +730,15 @@
       const oldMic = state.cabIR.mic, oldPos = Number(state.cabIR.position);
       if (ci(mic, oldMic) && position === oldPos) return { line: 'the cab mic is already ' + mic + ', position ' + position, result: { mic: oldMic, position: oldPos } };
       const slot = U.activeIRSlot();
-      const preset = state.selectedPreset, cabName = state.currentIR.shortName;
+      const cabName = state.currentIR.shortName;
       const ok = await confirmDialog(ctx, {
         title: slot ? 'Change the mic of cab slot ' + slot + '?' : 'Change the mic of the cab?',
         body: oldMic + ', position ' + oldPos + ' → ' + mic + ', position ' + position + '. The mic is stored in the cab slot, so it changes for every preset that uses ' + (slot ? 'slot ' + slot : 'this cab') + '.',
         ok: 'Change',
       });
       if (!ok) cancelled();
-      if (state.selectedPreset !== preset || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
-      if (!(await setCabIRMicPosition(mic, position))) refuseWith('The pedal did not take the mic change (see the Activity log); nothing was changed.');
-      U.render();
+      if (presetMoved() || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
+      await runOps([step('cab mic ' + mic + ', position ' + position, () => setCabIRMicPosition(mic, position))]);
       return { line: 'cab mic ' + state.cabIR.mic + ', position ' + state.cabIR.position, result: { mic: state.cabIR.mic, position: Number(state.cabIR.position) } };
     },
     async assign_footswitch(a, ctx) {
@@ -873,7 +872,7 @@
     try {
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
-        await presetRead({ cab: false });
+        await presetRead({ cab: tool === 'set_cab_mic' });   // the mic comes with the cab's level
         if (tool === 'set_cab_tone' || args.cab_tone) await cabRead();
         if (presetMoved()) refusePartly(MOVED, [], []);
         boundTo = NanoLive.presetToken();

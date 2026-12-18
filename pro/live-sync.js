@@ -119,12 +119,16 @@
   // cab's 94, only asks for the cab's level and filters: it has to go out as soon as a new preset's state is in.)
   const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 99, 136]);
   const SAVE_TYPE = 3;   // saves the current sound, so it is only right for the sound it was asked for
+  const TEMPO_TYPE = 145;   // a frame with field 5 carries a tempo; without it, it only asks or closes the pedal's tempo screen
+  function forThisPreset(payload) {
+    const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    return EDIT_TYPES.has(type) || type === SAVE_TYPE || (type === TEMPO_TYPE && Boolean(framePayloadFields(payload)[5]));
+  }
   // Edits and saves still waiting in the queue were made for the preset that is gone. Everything else stays, such as the
   // write that closes the pedal's tempo screen.
   function dropQueuedEdits() {
     for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
-      const type = frameType(gattWriteQueue[i].payload);
-      if (!EDIT_TYPES.has(type) && type !== SAVE_TYPE) continue;
+      if (!forThisPreset(gattWriteQueue[i].payload)) continue;
       const [job] = gattWriteQueue.splice(i, 1);
       log('Not sent, the preset changed: ' + job.label);
       job.waiters.forEach(resolve => resolve(false));
@@ -134,12 +138,11 @@
   // still the last one's. Covers every path, also one that began before the change and writes only now.
   const coreWrite = window.writeC304;
   window.writeC304 = function (label, payload) {
-    const type = payload && payload.length >= 6 ? frameType(payload) : null;
-    if ((EDIT_TYPES.has(type) || type === SAVE_TYPE) && state.connected && !presetSettled()) {
+    if (state.connected && !presetSettled() && forThisPreset(payload)) {
       log('Not sent, this preset has not been read yet: ' + label);
       return Promise.resolve(false);
     }
-    if (type !== SAVE_TYPE || !saving) return coreWrite.apply(this, arguments);
+    if (!saving || !payload || payload.length < 6 || frameType(payload) !== SAVE_TYPE) return coreWrite.apply(this, arguments);
     const mine = saving;
     if (presetToken() !== mine.token) {
       log('Not sent, the preset changed: ' + label);

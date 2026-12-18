@@ -3748,6 +3748,57 @@ async function run() {
   await cleanSlate(); await frame();
   await click('.preset-row[data-n="' + tempoOrigin + '"]'); await waitFor(async () => (await js('state.selectedPreset')) === tempoOrigin); await settle();
 
+  // A tempo edit stays with its preset. The pedal goes from `from` (its own tempo) to `to`, whose state says 120, while an
+  // edit is under way. `before` runs on the old preset, `unread` once the new one is asked for, `after` once it was read;
+  // then everything that settles late gets its time. → the tempo frames sent since the pedal changed.
+  const tempoFrames = (list) => list.filter(t => /^TX (Live tempo|Preset tempo|Tempo \d)/.test(t));
+  const tempoField = "document.querySelector('[data-fk=\"tempo-bpm\"]')";
+  const tempoRace = async ({ before = async () => {}, unread = async () => {}, after = async () => {} }) => {
+    const from = 4, to = 7;
+    await js('__demo.hooks.dropStateReads = false; __demo.hooks.writeDelay = 0'); await loaded(); await settle();
+    await js(`selectPreset(${from}).then(() => __demo.load(${from}))`); await loaded(); await settle(); await cleanSlate(); await frame();
+    const own = await js('state.presetTempo');
+    await js('__demo.hooks.dropStateReads = true');
+    await before();
+    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+    const sent = async () => tempoFrames(await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`));
+    await js(devicePreset(to)); await waitFor(() => js('state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning'));
+    await unread();
+    await js(`(() => { ${gateState(to, 158)} })()`); await frame();
+    const read = await js('state.presetTempo');
+    await after();
+    await sleep(1000); await js('__demo.hooks.writeDelay = 0'); await settle(); await frame();
+    const out = { own, read, sent: await sent(), now: await js('state.presetTempo'), shown: await tempoVal() };
+    await js('document.activeElement && document.activeElement.blur(); __demo.hooks.dropStateReads = false');
+    return out;
+  };
+  const tempoStays = (r) => r.own !== 120 && r.read === 120 && r.sent.length === 0 && r.now === 120 && r.shown === '120';
+  const tempoRaces = async (fw) => {
+    const typeInField = async (text) => { await click('[data-fk="tempo-bpm"]'); await js(tempoField + '.select()'); await type(text); };
+    const pointer = (target, type, x) => js(`${target}.dispatchEvent(new PointerEvent('${type}', { clientX: ${x}, clientY: 5, button: 0, bubbles: true, cancelable: true }))`);
+    const label = "document.querySelector('[data-fk=\"tempo-scrub\"]')";
+    let q = await tempoRace({ before: () => click('[data-fk="tempo-up"]') });
+    check(fw + ': a tempo step still settling when the pedal changes presets is not written to the new one', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => js("__demo.hooks.writeDelay = 300; void writeC304('Read device info', buildFrame([0x08, 0x03, 0x18, 0x01], 21)); __tempo.commit(93); 0") });
+    check(fw + ': a tempo write still queued then is dropped', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => typeInField('93'), after: () => key('Return') });
+    check(fw + ': a tempo typed on the last preset is not sent to the new one by Return', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => typeInField('93'), after: () => js(tempoField + '.blur()') });
+    check(fw + ': … nor by leaving the field', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => click('[data-fk="tempo-bpm"]'), after: () => key('Return') });
+    check(fw + ': Return in a tempo field nobody typed into does not send the last preset’s tempo', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ unread: () => click('[data-fk="tempo-up"]') });
+    check(fw + ': a tempo step before the new preset was read sends nothing, also not later', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => pointer(label, 'pointerdown', 100), after: async () => { await pointer('window', 'pointermove', 180); await pointer('window', 'pointerup', 180); } });
+    check(fw + ': a tempo drag begun on the last preset does not go on in the new one', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: () => click('[data-fk="tempo-tap"]'), after: () => click('[data-fk="tempo-tap"]') });
+    check(fw + ': a tap before and one after the change make no tempo', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ after: () => click('[data-fk="tempo-up"]') });
+    check(fw + ': once it was read, a step starts from the new preset’s tempo (121)', q.read === 120 && q.now === 121 && q.sent.length >= 1 && q.sent.every(t => / 12[01] BPM/.test(t)), JSON.stringify(q));
+    await js(`selectPreset(${tempoOrigin}).then(() => __demo.load(${tempoOrigin}))`); await loaded(); await settle(); await cleanSlate(); await frame();
+  };
+  await tempoRaces('2.2.1');
+
   // ---------------------------------------------------------------- pedal tempo and metronome on NanOS 2.3.0
   // (docs/HANDOFF-NANOS-2.3.md, "Pedal tempo and metronome"). Type 145 TempoScreenMessage: the first 3:1 after a close
   // only opens the screen, so every change is open (the pedal's current tempo and mode) → answer → write → {3:0}.
@@ -3926,6 +3977,15 @@ async function run() {
   n0 = await mark();
   await key('Escape'); await waitFor('!__metro.state.open');
   check('2.3.0: closing the window closes the screen', JSON.stringify(t23(await txWait(n0))) === JSON.stringify([closeHex]));
+  {
+    const origin = await js('state.selectedPreset');
+    await tempoRaces('2.3.0');
+    // A pedal metronome setting goes out with the tempo: changed before the new preset was read, it waits for that tempo.
+    const q = await tempoRace({ unread: () => js('__pedalMetro.set({ volume: -3 }); 0') });
+    check('2.3.0: a pedal metronome setting changed before the new preset was read goes out after it, with its tempo', q.read === 120 && q.now === 120 && q.sent.length >= 1 && q.sent.every(t => /^TX Tempo 120 BPM/.test(t)) && /on|off/.test(q.sent[0]) && /-3\.0 dB|metronome off/.test(q.sent.at(-1)), JSON.stringify(q));
+    await js(`__pedalMetro.set({ volume: ${pmc.vol} }); 0`); await sleep(1000); await settle();
+    await js(`selectPreset(${origin}).then(() => __demo.load(${origin}))`); await loaded(); await settle(); await cleanSlate(); await frame();
+  }
   // Save flushes pending tempo writes and closes before the save frame.
   await settle();
   const s0 = await fieldTempo();
@@ -4614,6 +4674,63 @@ async function run() {
       const [selected, after] = await Promise.all([mc.call('select_preset', { number: away }), mc.call('set_gate', { reduction: 30 })]);
       check('select_preset and set_gate sent together: the edit goes to the selected preset', !selected.isError && !after.isError && (await js('state.selectedPreset')) === away && (await edits(m)).length === 1, JSON.stringify([selected.text.slice(0, 120), after.text.slice(0, 200), await edits(m)]));
       await js('state.presetDirty = false; clearLocalEdit()');
+      await goHome();
+
+      // set_tempo and set_cab_mic wait for the preset like the others, and stay with it.
+      const tempoSent = async (n) => (await txSince(n)).filter(t => /^TX (Live tempo|Preset tempo|Tempo \d)/.test(t));
+      const micSent = async (n) => (await txSince(n)).filter(t => /^TX Cab mic/.test(t));
+      const dialogOpen = () => js('!!document.querySelector(".modal-bg .modal-asked")');
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      await js(devicePreset(away)); await requested(away);
+      waiting = mc.call('set_tempo', { bpm: 133 });
+      await sleep(600);
+      const tempoEarly = await tempoSent(m);
+      await answered(away, 158);
+      res = await waiting;
+      check('set_tempo while a preset loads waits until it was read', tempoEarly.length === 0 && !res.isError && res.data.bpm === 133 && (await tempoSent(m)).some(t => /133 BPM/.test(t)) && (await js('state.presetTempo')) === 133, JSON.stringify([tempoEarly, res.text.slice(0, 200), await tempoSent(m)]));
+      await goHome();
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      await js(devicePreset(away)); await requested(away);
+      waiting = mc.call('set_tempo', { bpm: 133 });
+      await sleep(400);
+      await js(devicePreset(third)); await requested(third); await answered(third, 158);
+      res = await waiting;
+      check('… and is refused when the pedal goes to another preset meanwhile', res.isError && /went to another preset/.test(res.text) && (await tempoSent(m)).length === 0, JSON.stringify([res.text.slice(0, 200), await tempoSent(m)]));
+      await goHome();
+      m = await mark();
+      await js(`__demo.hooks.writeDelay = 700; void writeC304('Read device info', buildFrame([0x08, 0x03, 0x18, 0x01], 21)); 0`);
+      waiting = mc.call('set_tempo', { bpm: 133 });
+      await waitFor(() => js('gattWriteQueue.some(job => /^(Tempo|Live tempo)/.test(job.label))'));
+      await js(devicePreset(away));
+      res = await waiting;
+      await js('__demo.hooks.writeDelay = 0'); await loaded(); await settle();
+      check('… and does not report a tempo that was dropped with the old preset', res.isError && /Nothing was sent/.test(res.text) && !(await tempoSent(m)).some(t => /133 BPM/.test(t)), JSON.stringify([res.text.slice(0, 200), await tempoSent(m)]));
+      await goHome();
+      const micHome = await js('JSON.stringify([state.cabIR.mic, state.cabIR.position])');
+      const otherPosition = (await js('Number(state.cabIR.position)')) === 4 ? 5 : 4;
+      m = await mark();
+      await js('__demo.hooks.dropStateReads = true');
+      await js(devicePreset(away)); await requested(away);
+      waiting = mc.call('set_cab_mic', { position: otherPosition }, 60000);
+      await sleep(600);
+      const askedEarly = await dialogOpen();
+      await js(devicePreset(third)); await requested(third); await js('__demo.hooks.dropStateReads = false');
+      await js(`selectPreset(${third}).then(() => __demo.load(${third}))`);
+      const settledMic = await Promise.race([waiting, waitFor(dialogOpen).then(() => null)]);
+      if (!settledMic) { await js('document.querySelector(".modal-bg .modal .row button").click()'); }
+      res = await waiting;
+      check('set_cab_mic while a preset loads asks nothing yet, and is refused when the pedal moves on', askedEarly === false && res.isError && /went to another preset/.test(res.text) && (await micSent(m)).length === 0, JSON.stringify([askedEarly, res.text.slice(0, 200)]));
+      await goHome();
+      m = await mark();
+      waiting = mc.call('set_cab_mic', { position: otherPosition }, 60000);
+      await waitFor(dialogOpen);
+      await js(devicePreset(away)); await loaded();
+      await js(devicePreset(home)); await loaded(); await settle();   // away and back while the dialog is open
+      await js('document.querySelector(".modal-bg .modal .row .btn.primary").click()');
+      res = await waiting;
+      check('… also when it went away and came back while the dialog was open', res.isError && /changed while the dialog was open/.test(res.text) && (await micSent(m)).length === 0, JSON.stringify([micHome, res.text.slice(0, 200), await micSent(m)]));
       await goHome();
 
       // apply_tone meets a preset change halfway, at its last write and while it reads back: it says how far it got.

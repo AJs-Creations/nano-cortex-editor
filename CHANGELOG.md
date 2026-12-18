@@ -23,6 +23,10 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   save. When it fails, is not confirmed or another save is running, the live sound stays and the editor says why. Save and
   Save as first wait until every edit on screen is on the pedal, switches included, and save nothing when one did not
   arrive.
+- **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before the
+  pedal goes to another preset are dropped instead of changing the new preset's tempo, and Return in a tempo field you
+  didn't type into no longer sends what it showed. AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has
+  been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and
