@@ -204,7 +204,9 @@
             "integer",
             "null"
           ],
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "The pedal's number for the effect; at most 2147483647, so that every language reads it exactly."
         },
         "on": {
           "type": "boolean"

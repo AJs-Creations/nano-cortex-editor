@@ -106,7 +106,9 @@
   // of the JSON file, that mean the same on macOS, Windows and Linux. So no absolute path, drive or stream (":"), no
   // "\\", no "." or "..", no empty name, nothing Windows reserves or strips. It is taken literally, never decoded.
   // Whoever opens the file still has to follow links first and check that the result is inside the folder.
-  const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+  // Windows takes a device name for the device in any folder and case, whatever follows the first dot, and drops spaces
+  // before that dot: “NUL .wav” is NUL.
+  const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³]) *(\.|$)/i;
   function safeWavPath(file) {
     if (!/\.wav$/i.test(file)) return false;
     return file.split('/').every((name) => name !== '' && !/[\\:<>"|?*\u0000-\u001f\u007f]/.test(name) && !/[. ]$/.test(name) && !/^ /.test(name) && !RESERVED.test(name));
@@ -182,10 +184,12 @@
       return Boolean(spec.whole) && ![raw - 1, raw + 1].some((n) => n >= 0 && n <= 255 && spec.shown(n) !== null && Math.abs(spec.shown(n) - value) < off);
     }
 
+    const empty = (v) => (v.value === undefined || v.value === null) && v.raw === undefined;
+    const noValue = (path, add) => add('value.missing', path, path + ' needs a value, or the pedal’s raw value.');
     // { value, unit, raw }: one of value and raw has to be there; raw is what counts when both are.
     function checkNumber(v, spec, path, add, warn) {
       const hasValue = v.value !== undefined && v.value !== null, hasRaw = v.raw !== undefined;
-      if (!hasValue && !hasRaw) { add('value.missing', path, path + ' needs a value, or the pedal’s raw value.'); return; }
+      if (empty(v)) { noValue(path, add); return; }
       if (hasValue || v.unit !== undefined) {
         const unit = v.unit === undefined ? '' : v.unit;
         if (unit !== spec.unit) add('value.unit', join(path, 'unit'), path + (spec.unit ? ' must have the unit “' + spec.unit + '”.' : ' has no unit.'));
@@ -206,6 +210,7 @@
       const contradicts = Boolean(fx.unread) && fx.params !== undefined;
       if (contradicts) add('effect.unread', join(path, 'params'), path + ' is marked unread, so it can’t have params.');
       if (!byModel && !byNumber) {
+        for (const [name, v] of Object.entries(fx.params || {})) if (empty(v)) noValue(path + '.params.' + name, add);
         if (numbered) warn('effect.newer', path, path + ' holds an effect this table doesn’t know (id ' + fx.id + '), perhaps from newer firmware; an import leaves the slot alone.');
         else add('effect.unknown', join(path, 'model'), 'There is no effect “' + short(fx.model) + '”.' + hint([...byName.keys()], fx.model));
         return;
@@ -268,7 +273,7 @@
         const fx = p.effects[slot];
         if (!fx) return false;
         const effect = byName.get(fx.model) || byId.get(fx.id);
-        return effect ? effect.params.some((x) => !own(fx.params || {}, x.name)) : fx.params === undefined;   // (unread means no params)
+        return effect ? effect.params.some((x) => !own(fx.params || {}, x.name)) : !Object.keys(fx.params || {}).length;   // (unread means no params)
       }).map((slot) => 'values of ' + slot);
       if (p.cab.on && p.cab.source === 'factory' && !(p.cab.mic && p.cab.position)) missing.push('the cab’s mic or position');
       if (!p.expression) missing.push('the expression pedal’s assignments');

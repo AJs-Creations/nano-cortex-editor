@@ -156,6 +156,14 @@ const handText = text('examples/hand-written.nano-preset.json');
     wav.preset.cab.wav.file = name.replace('\u0001', String.fromCharCode(n));
     if (codes(JSON.stringify(wav)) !== 'wav.path') passed.push([n, name]);
   }
+  // Windows reads these as devices in any folder, case and extension, also with spaces or dots after the name.
+  const reserved = ['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$', 'CLOCK$', ...['COM', 'LPT'].flatMap((n) => [...'0123456789¹²³'].map((d) => n + d))], device = [];
+  for (const name of reserved) for (const cased of [name, name.toLowerCase(), name[0] + name.slice(1).toLowerCase()]) for (const end of ['', ' ', '   ', '.', '. ', ' .', '...', ' . .'])
+    for (const file of [cased + end + '.wav', 'a/' + cased + end + '.b.wav', cased + end + '/x.wav', 'a/' + cased + end + '.abc/x.wav', 'a/b/' + cased + end + '.wav']) {
+      wav.preset.cab.wav.file = file;
+      if (codes(JSON.stringify(wav)) !== 'wav.path') device.push(file);
+    }
+  check('no Windows device name is allowed in any part of a WAV path (' + reserved.length + ' names)', !device.length, [device.length, device.slice(0, 8)]);
   check('no control character, NUL included, is allowed anywhere in a WAV name', !passed.length, passed);
 }
 check('text works like bytes', checker.check(text('examples/hand-written.nano-preset.json')).ok === true);

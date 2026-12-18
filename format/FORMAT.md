@@ -66,7 +66,10 @@ real scale has to be measured. Until then a value outside that range is stored a
 - A parameter you leave out gets its default, and the check says so.
 - `"unread": true`: the editor could not read the values. The pedal doesn't report them for an effect that is off. It
   can't have `params`, not even empty ones and not for an effect from newer firmware: that would contradict itself.
-- An effect from newer firmware is kept by its `id`, with `"model": null`. An import leaves that slot alone.
+- An effect from newer firmware is kept by its `id`, with `"model": null`. An import leaves that slot alone. Its
+  parameters need a `value` or a `raw` like any other.
+- `id` is a whole number from 1 to 2147483647 (the largest signed 32-bit number), which every language reads exactly; a
+  larger one could silently turn into its neighbour. The largest one known is 24006.
 
 ### Captures and cabs
 
@@ -93,8 +96,12 @@ real scale has to be measured. Until then a value outside that range is stored a
 
 - `file` is a path from the folder the JSON file is in, with `/` between names. It is **untrusted**: no absolute path, no
   drive, no `\`, no `.` or `..`, no name Windows reserves or changes, and it ends in `.wav`. Nothing in it is decoded
-  (`%2e` is just text). An editor that opens it also has to resolve links and make sure the result is inside the folder,
-  limit the size, and compare the MD5 before using it.
+  (`%2e` is just text).
+- Windows reserves these in every part of a path and any letter case: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+  `CLOCK$`, and `COM` or `LPT` with one digit (0–9, or ¹ ² ³). They stay reserved with spaces, a dot and anything after
+  them: `NUL .wav`, `COM1 .abc/x.wav`.
+- An editor that opens the file also has to resolve links and make sure the result is inside the folder, limit the size,
+  and compare the MD5 before using it.
 - **When sharing a preset, leave the WAV out.** It may be someone else's work. An editor's export for sharing has no `wav`
   unless the user asks for it.
 
@@ -116,7 +123,7 @@ left out) is for the modes `heelToe` and `stop`, `latch` for `switch`.
   so one can be taken out. `status` is `ok`, `empty`, `partial` (something was not read) or `failed` (nothing was).
 - `ok` means nothing is left to a default: every parameter of every effect is there, the `expression` is there (empty
   when nothing is assigned), and a factory cab that is on has its `mic` and `position`. An effect from newer firmware
-  needs its `params`, named as well as the editor can. Anything less is `partial`.
+  needs its `params`, at least one, named as well as the editor can. Anything less is `partial`.
 - `complete` is true only when all 64 are there as `ok` or `empty`.
 - `pedal`: the four footswitch places (preset numbers) and what was in the capture and cab slots, with the same
   references as in a preset.
