@@ -22,6 +22,26 @@
       "meaning": "The same key twice in one object."
     },
     {
+      "code": "file.longKey",
+      "level": "error",
+      "meaning": "A field name longer than 100 characters; the check stops there."
+    },
+    {
+      "code": "file.number",
+      "level": "error",
+      "meaning": "A number too large for a 64-bit floating-point number."
+    },
+    {
+      "code": "file.text",
+      "level": "error",
+      "meaning": "Half of a surrogate pair in a text or a field name."
+    },
+    {
+      "code": "file.tooManyProblems",
+      "level": "error",
+      "meaning": "More than 1000 errors and warnings; the check stops there."
+    },
+    {
       "code": "format.unknown",
       "level": "error",
       "meaning": "format is neither nano-preset nor nano-backup."
@@ -134,7 +154,7 @@
     {
       "code": "value.mismatch",
       "level": "warning",
-      "meaning": "value and raw differ by more than one step: raw counts."
+      "meaning": "value and raw do not say the same number: raw counts."
     },
     {
       "code": "value.rawOnly",

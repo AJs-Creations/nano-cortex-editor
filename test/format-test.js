@@ -77,6 +77,10 @@ for (const c of cases) {
   const got = { errors: r.errors.map(key).sort(), warnings: r.warnings.map(key).sort() };
   const want = { errors: c.errors.map(key).sort(), warnings: c.warnings.map(key).sort() };
   const name = c.file.replace('../', '') + (c.padToBytes ? ' (' + c.padToBytes + ' bytes)' : '');
+  if (c.stops) {   // it stopped at the limit: what else it found first is up to the editor
+    check(name + ': stops', r.errors.some((e) => key(e) === key(c.errors[0])) && r.errors.length + r.warnings.length === F.MAX_FINDINGS + 1, [r.errors.length, r.warnings.length]);
+    continue;
+  }
   check(name + ': ' + (want.errors.length ? [...new Set(c.errors.map((e) => e.code))].join(', ') : 'accepted' + (want.warnings.length ? ' with ' + [...new Set(c.warnings.map((e) => e.code))].join(', ') : '')),
     JSON.stringify(got) === JSON.stringify(want) && r.ok === !want.errors.length && [...r.errors, ...r.warnings].every((e) => e.message.length > 10), { got, want });
 }
@@ -90,8 +94,69 @@ for (const c of cases) {
   check('every code in errors.json has a case, as an error or a warning', [...codes].every(([c, level]) => (level === 'warning' ? asWarning : asError).has(c)),
     [...codes].filter(([c]) => !asError.has(c) && !asWarning.has(c)));
   check('every code the cases use is in errors.json with that level', [...asError].every((c) => codes.get(c) === 'error') && [...asWarning].every((c) => codes.get(c) === 'warning'));
-  const used = new Set(fs.readFileSync(path.join(__dirname, '..', 'pro', 'preset-format.js'), 'utf8').match(/(?:add|warn)\('[a-z]+\.[a-zA-Z]+'/g).map((s) => s.split("'")[1]));
+  const used = new Set(fs.readFileSync(path.join(__dirname, '..', 'pro', 'preset-format.js'), 'utf8').match(/(?:(?:add|warn)\(|code: )'[a-z]+\.[a-zA-Z]+'/g).map((s) => s.split("'")[1]));
   check('the checker and errors.json have the same codes', [...used].every((c) => codes.has(c)) && [...codes.keys()].every((c) => used.has(c)), [[...used].filter((c) => !codes.has(c)), [...codes.keys()].filter((c) => !used.has(c))]);
+}
+// ------------------------------------------------------------------ value against raw
+{
+  // Every raw value of every control and parameter agrees with what an editor shows for it, and not with the next step.
+  const wrong = [];
+  const c = checker.controls, at = (spec, v) => Number((Math.round(v / spec.step) * spec.step).toFixed(6));
+  const specs = [...Object.entries(c), ...effects.effects.flatMap((e) => e.params.filter((p) => !p.options).map((p) => [e.name + ' ' + p.name, { step: p.step, shown: (raw) => checker.shownParam(p, raw) }]))];
+  for (const [name, spec] of specs) for (let i = 0; i <= 255; i++) {
+    const raw = spec.whole ? i : i / 255, shown = spec.shown(raw);
+    if (shown === null) continue;
+    const value = at(spec, shown), far = spec === c.volume ? 2 : 1.01;   // below 0 dB one raw step is 0.19 dB
+    if (!checker.sameNumber(spec, raw, value)) wrong.push([name, raw, value, 'refused']);
+    const ends = spec.whole ? (spec === c.gate ? [0, 100] : [spec.shown(0), spec.shown(255)]) : [-Infinity, Infinity];   // beyond them the schema refuses
+    for (const off of [-far, far]) if (shown + off * spec.step >= ends[0] && shown + off * spec.step <= ends[1] && checker.sameNumber(spec, raw, shown + off * spec.step)) wrong.push([name, raw, shown + off * spec.step, 'accepted']);
+  }
+  // … and the whole number an editor sends for a value agrees with that value.
+  for (let v = 0; v <= 100; v++) { if (!checker.sameNumber(c.knob, Math.round(v / 10 * 25.5), v / 10)) wrong.push(['knob', v]); if (!checker.sameNumber(c.gate, v + 108, v)) wrong.push(['gate', v]); }
+  for (let v = -240; v <= 120; v++) if (!checker.sameNumber(c.volume, v <= 0 ? Math.round((v / 10 + 24) / 24 * 128) : Math.round(128 + v / 120 * 127), v / 10)) wrong.push(['volume', v]);
+  check('value and raw agree within half a step, or when raw is the nearest whole number, for all ' + specs.length + ' controls and parameters', !wrong.length, [wrong.length, wrong.slice(0, 5)]);
+}
+
+// ------------------------------------------------------------------ hostile input
+const handText = text('examples/hand-written.nano-preset.json');
+{
+  const codes = (file) => { try { return checker.check(file).errors.map((e) => e.code).join(); } catch (err) { return 'THROWS ' + err.message; } };
+  const bytes = new TextEncoder().encode(handText), big = 5 * 1024 * 1024;
+  check('bytes as a Buffer, a view into a larger buffer and an ArrayBuffer are read alike', [Buffer.from(bytes), new Uint8Array([0, ...bytes, 0].map(Number)).subarray(1, bytes.length + 1), bytes.slice().buffer, new DataView(bytes.slice().buffer)].every((f) => codes(f) === ''));
+  check('the size limit holds for bytes, an ArrayBuffer and text', [new Uint8Array(big), new ArrayBuffer(big), ' '.repeat(big)].every((f) => codes(f) === 'file.tooLarge'));
+  const notFiles = [undefined, null, 5, true, {}, [], Symbol('x'), () => {}, { length: 3 }, 5n];
+  check('anything that is not a file is refused', notFiles.every((f) => codes(f) === 'file.notJson'), notFiles.map(codes));
+  check('half of a surrogate pair in a text is refused', codes(handText.replace('Hand Written', 'Hand \ud800')) === 'file.text');
+  // Every field of every example with every kind of wrong value: no check may throw or reach the safety net.
+  const bad = [null, true, 0, -1, 1e308, '', 'x', '__proto__', 'constructor', [], [null], {}, { toString: null }, { value: null }, { length: 1e9 }];
+  const thrown = [];
+  let tried = 0;
+  for (const file of fs.readdirSync(path.join(dir, 'examples'))) {
+    const data = json('examples/' + file), presets = data.presets;
+    if (presets) data.presets = presets.slice(0, 3);
+    const visit = (o) => {
+      for (const k of Object.keys(o)) {
+        const kept = o[k];
+        for (const v of [undefined, ...bad]) {
+          o[k] = v; tried++;
+          try { const r = checker.check(JSON.stringify(data)); if (r.errors.some((e) => /could not be checked/.test(e.message))) thrown.push([file, k, v, r.errors]); } catch (err) { thrown.push([file, k, v, err.message]); }
+        }
+        o[k] = kept;
+        if (kept && typeof kept === 'object') visit(kept);
+      }
+    };
+    visit(data);
+  }
+  check('no wrong value in any field makes the check throw (' + tried + ' files)', tried > 1000 && !thrown.length, thrown.slice(0, 3));
+  const manyFields = (n) => handText.replace('{', '{' + Array.from({ length: n }, (_, i) => '"n' + i + '":1,').join(''));
+  const limit = [1000, 1001, 200000].map((n) => { const r = checker.check(n > 2000 ? manyFields(n).slice(0, 0) + JSON.stringify({ ...json('examples/whole-pedal.nano-backup.json'), ...Object.fromEntries(Array.from({ length: n }, (_, i) => ['n' + i, 1])) }) : manyFields(n)); return [r.ok, r.errors.length + r.warnings.length]; });
+  check('1000 problems are listed, the check stops after that', JSON.stringify(limit) === '[[true,1000],[false,1001],[false,1001]]', limit);
+  const wav = json('examples/cloud-references.nano-preset.json'), passed = [];
+  for (const n of [...Array(32).keys(), 127]) for (const name of ['\u0001a.wav', 'a\u0001.wav', 'a/b\u0001/c.wav', 'a.wav\u0001', 'a.\u0001wav']) {
+    wav.preset.cab.wav.file = name.replace('\u0001', String.fromCharCode(n));
+    if (codes(JSON.stringify(wav)) !== 'wav.path') passed.push([n, name]);
+  }
+  check('no control character, NUL included, is allowed anywhere in a WAV name', !passed.length, passed);
 }
 check('text works like bytes', checker.check(text('examples/hand-written.nano-preset.json')).ok === true);
 

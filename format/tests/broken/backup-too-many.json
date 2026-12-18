@@ -736,9 +736,7 @@
       "preset": null
     },
     {
-      "number": 64,
-      "status": "empty",
-      "preset": null
+      "number": "x"
     }
   ]
 }

@@ -25,7 +25,8 @@
       "$ref": "#/$defs/origin"
     },
     "preset": {
-      "$ref": "#/$defs/preset"
+      "$ref": "#/$defs/preset",
+      "type": "object"
     }
   },
   "$defs": {
@@ -386,6 +387,7 @@
             "string",
             "null"
           ],
+          "maxLength": 64,
           "pattern": "^[0-9a-f]{64}$",
           "description": "The pedal's 64-digit id of the capture, in lowercase."
         },
@@ -394,6 +396,7 @@
             "string",
             "null"
           ],
+          "maxLength": 36,
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "description": "The product id on Cortex Cloud, in lowercase."
         },
@@ -449,6 +452,7 @@
             "string",
             "null"
           ],
+          "maxLength": 36,
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "description": "The product id on Cortex Cloud, in lowercase."
         },
@@ -493,7 +497,10 @@
       }
     },
     "preset": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "required": [
         "name",
         "tempo",
@@ -692,6 +699,7 @@
         },
         "md5": {
           "type": "string",
+          "maxLength": 32,
           "pattern": "^[0-9a-f]{32}$"
         }
       }

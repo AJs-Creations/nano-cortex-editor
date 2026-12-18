@@ -103,6 +103,7 @@
                   "string",
                   "null"
                 ],
+                "maxLength": 64,
                 "pattern": "^[0-9a-f]{64}$",
                 "description": "The pedal's 64-digit id of the capture, in lowercase."
               },
@@ -111,6 +112,7 @@
                   "string",
                   "null"
                 ],
+                "maxLength": 36,
                 "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                 "description": "The product id on Cortex Cloud, in lowercase."
               },
@@ -153,6 +155,7 @@
                   "string",
                   "null"
                 ],
+                "maxLength": 36,
                 "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                 "description": "The product id on Cortex Cloud, in lowercase."
               },
@@ -204,19 +207,10 @@
             "description": "partial: some values are marked unread. failed: the preset could not be read."
           },
           "preset": {
-            "$ref": "#/$defs/presetOrNull"
+            "$ref": "preset.schema.json#/$defs/preset"
           }
         }
       }
-    }
-  },
-  "$defs": {
-    "presetOrNull": {
-      "$ref": "preset.schema.json#/$defs/preset",
-      "type": [
-        "object",
-        "null"
-      ]
     }
   }
 }

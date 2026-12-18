@@ -34,6 +34,11 @@ All examples are made up; they are not presets from a pedal.
   can never be read as 2.5 ms.
 - `raw` is the number the pedal stores. Leave it out when you write a file by hand. **When `raw` is there it is what
   counts**: it is exact, while `value` is rounded. After changing a `value`, delete its `raw`.
+- With both there, they have to say the same, else the check warns (`value.mismatch`) and `raw` counts. They do when
+  `value` is at most half a step away from what `raw` stands for (the step the editor shows: 0.1 for the amp and dB
+  values, 1 for % of the gate and Hz of the cab, `step` in `effects.json`; plus 0.01 % of a step for rounding), or, for
+  a `raw` of 0–255, when no neighbouring `raw` is closer to `value`. The second rule is for `capture.volume`, where one
+  `raw` is up to 0.19 dB. So 1 % with `raw` 108, which is 0 %, is a mismatch. A switch has to name the same option.
 - One of `value` and `raw` has to be there. `value` is `null` only when the pedal holds something that can't be shown in
   the unit.
 
@@ -59,8 +64,8 @@ real scale has to be measured. Until then a value outside that range is stored a
 - Parameters go by name, never by position: on the pedal, Graphic 9 and five reverbs have another order than on screen
   (`wireIndex` is the pedal's).
 - A parameter you leave out gets its default, and the check says so.
-- `"unread": true` without `params`: the editor could not read the values. The pedal doesn't report them for an effect
-  that is off.
+- `"unread": true`: the editor could not read the values. The pedal doesn't report them for an effect that is off. It
+  can't have `params`, not even empty ones and not for an effect from newer firmware: that would contradict itself.
 - An effect from newer firmware is kept by its `id`, with `"model": null`. An import leaves that slot alone.
 
 ### Captures and cabs
@@ -108,7 +113,10 @@ left out) is for the modes `heelToe` and `stop`, `latch` for `switch`.
 `<name>.nano-backup.json`, at most 4 MB. `examples/whole-pedal.nano-backup.json` shows one.
 
 - `presets`: one entry per preset, `{ "number", "status", "preset" }`. `preset` is exactly the object of a preset file,
-  so one can be taken out. `status` is `ok`, `empty`, `partial` (some effects are `unread`) or `failed` (not read).
+  so one can be taken out. `status` is `ok`, `empty`, `partial` (something was not read) or `failed` (nothing was).
+- `ok` means nothing is left to a default: every parameter of every effect is there, the `expression` is there (empty
+  when nothing is assigned), and a factory cab that is on has its `mic` and `position`. An effect from newer firmware
+  needs its `params`, named as well as the editor can. Anything less is `partial`.
 - `complete` is true only when all 64 are there as `ok` or `empty`.
 - `pedal`: the four footswitch places (preset numbers) and what was in the capture and cab slots, with the same
   references as in a preset.
@@ -119,17 +127,22 @@ left out) is for the modes `heelToe` and `stop`, `latch` for `switch`.
 A file is checked in this order, and nothing is sent to a pedal before all of it has passed. Nothing is corrected or
 clamped. Each step runs only when the one before found no error.
 
-1. **File:** size, UTF-8 and JSON, depth, no key twice in an object, `format`, `formatVersion`.
-2. **Schema:** types, required fields, limits.
+1. **File:** size and UTF-8; then, before anything parses it, depth: at most 32 brackets open at once, not counting those
+   inside texts. Then JSON, no key twice in an object, no field name over 100 characters, no number too large for a
+   64-bit float (`1e400`; one too small is 0), no half of a surrogate pair (`\ud800` on its own) in any text or name, also
+   in `x-` fields. Then `format` and `formatVersion`.
+2. **Schema:** types, required fields, limits. The entries of a list that is too long are not looked at.
 3. **Meaning:** effects and their slots, parameters, units, ranges, options, `raw` against `value`, references, WAV paths,
-   names,
-   and for a backup its numbers and statuses.
+   names, and for a backup its numbers and statuses.
 4. *(later)* **This pedal:** connected, firmware, captures and IRs found, saved WAVs, shared slots, unsaved edits.
 5. *(later)* **The user** confirms a summary.
 
 A check gives every error and warning it finds, each with a `code` (`errors.json`), a `path`
 (`preset.effects.post3.params.Mix.value`, `presets[3].preset.name`) and a sentence for people. The sentence is each
 editor's own; code and path are part of the format. An error stops an import; warnings are shown before it goes on.
+
+**A file is untrusted.** The check never fails in another way than with a code, whatever is in the file. After 1000 errors
+and warnings it stops with `file.tooManyProblems`. A field called `__proto__` or `constructor` is a field like any other.
 
 **Unknown fields** are a warning, and an editor that saves the file again keeps them. Fields that start with `x-` are for
 your own use and never reported.
@@ -145,13 +158,19 @@ your own use and never reported.
 
 The editors check them with small validators of their own, so they use only these keywords: `type`, `enum`, `minimum`,
 `maximum`, `maxLength`, `pattern`, `maxItems`, `items`, `properties`, `required`, `additionalProperties` (as a schema) and
-`$ref` to a `$defs` entry, also in the other file. Keywords beside a `$ref` win over the definition's. `maxLength` counts
-Unicode code points.
+`$ref` to a `$defs` entry, also in the other file. What stands beside a `$ref` holds as well as the
+definition, as in standard JSON Schema 2020-12: it can narrow it, never widen it (`preset` is `null` only in a backup).
+`maxLength` counts Unicode code points. `$` in a `pattern` is the very end; some engines also let it match before a last
+line break, so every fixed-length text has a `maxLength` too.
+
+`scripts/check-format-schemas.py` in the Electron repo compares them with a standard validator (a development check;
+neither editor needs it).
 
 ## The test cases
 
 `tests/cases.json` lists `{ file, errors, warnings }`, with `file` relative to `tests/`. The check must give exactly these
-codes and paths, in any order. `"padToBytes": n` appends spaces until the file has `n` bytes.
+codes and paths, in any order. `"padToBytes": n` appends spaces until the file has `n` bytes. With `"stops": true` the
+check hits its limit: the one error listed has to be there, with 1000 others of any kind.
 
 ## Not proven on a pedal yet
 
