@@ -1034,6 +1034,74 @@ async function run() {
   await key('Escape');
   check('no overlay left behind by the menus', await js('!document.querySelector(".ctx-bg, .pop, .modal-bg")'), 'left: ' + await js('[...document.querySelectorAll(".ctx-bg, .pop, .modal-bg")].map(e => e.className).join(",")') + ' top@row10: ' + await js('(() => { const r = document.querySelector(\'.preset-row[data-n="10"]\').getBoundingClientRect(); const e = document.elementFromPoint(r.x + 5, r.y + 5); return e ? e.className + "/" + e.tagName : "none"; })()'));
 
+  // ---------------------------------------------------------------- which presets are empty
+  // Only what the pedal lists as empty (its entry is always the same eight bytes) may count as free, never a name. The list
+  // goes through the real parser: 24-31 are in use although nothing readable says so, 32 is empty, 33 is named.
+  const text = (s) => [...Buffer.from(s)], lenField = (n, b) => { const v = (x) => (x > 127 ? [(x & 127) | 128, x >> 7] : [x]); return [...v((n << 3) | 2), ...v(b.length), ...b]; };
+  const listEntry = (name, author = 'demo') => [...lenField(1, text(name)), ...lenField(4, [...lenField(1, text(author)), ...lenField(2, text(author))])];
+  const playing = [0x28, 0x00, 0x30, 0x01, ...lenField(7, text('Demo Capture')), ...lenField(8, text('ab'.repeat(32))), ...lenField(9, text('412 V30')), ...lenField(10, text('412 V30/Dynamic 57/0'))];
+  const EMPTY_ENTRY = [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00];
+  const ODD = {
+    24: [...listEntry('Empty'), ...playing],                       // really called that
+    25: [...lenField(1, [0x41, 0x01, 0x42, 0x43]), ...playing],    // a name that cannot be read
+    26: [0x0A, 0x7F, 0x41],                                        // an entry that cannot be read
+    27: [...listEntry('x'.repeat(130)), ...playing],               // an overlong name
+    28: listEntry('Reborn', ''),                                   // emptied, then given a name: no author, nothing else
+    29: [...EMPTY_ENTRY, 0x80],                                    // empty, but for a byte that says nothing
+    30: [...listEntry('', ''), ...playing],                        // no name and no author, but it plays something
+    31: [0x22, 0x04, 0x0A, 0x00, 0x12, 0x00],                      // the name is missing, not empty
+  };
+  const presetState = await js('JSON.stringify([[...state.presetNames], [...(state.emptyPresets || [])], state.protocol.metadataLoaded, state.selectedPreset])');
+  const listBytes = await js(`(() => { const names = (m, n) => Array.from({ length: n }, (_, i) => m.get(i + 1) || ''); return JSON.stringify([names(state.captureNames, 25), names(state.irNames, 5), names(state.presetNames, 64)]); })()`).then(JSON.parse).then(([caps, irs, names]) => [
+    ...caps.flatMap(c => lenField(17, lenField(2, text(c)))),
+    ...names.flatMap((name, i) => lenField(18, ODD[i + 1] || (i + 1 === 33 ? [...listEntry('Anchor'), ...playing] : i + 1 >= 32 ? EMPTY_ENTRY : [...listEntry(name), ...playing]))),
+    ...irs.flatMap(c => lenField(19, lenField(1, text(c))))]);
+  await js(`state.protocol.metadataLoaded = false; state.feBytes = ${JSON.stringify(listBytes)}; parseBufferedFE(); __ui.sideSig = ''; render()`); await frame();
+  const odd = Object.keys(ODD).map(Number);
+  const rows = await js(`[...document.querySelectorAll('.preset-row')].map(r => [Number(r.dataset.n), r.querySelector('.t').textContent, r.classList.contains('empty')])`);
+  const row = (n) => rows.find(r => r[0] === n);
+  check('only what the pedal lists as empty is shown as empty: not a preset called "Empty", nor one that cannot be read', odd.every(n => row(n) && !row(n)[2]) && row(32)[2] && !row(33)[2] && rows.filter(r => r[2]).length === 32, JSON.stringify(rows.slice(22, 34)));
+  check('… and every entry keeps its place in the list', row(33)[1] === 'Anchor' && row(28)[1] === 'Reborn' && row(24)[1] === 'Empty' && row(25)[1] === 'Preset 25', JSON.stringify(rows.slice(22, 34)));
+  await js('void __nanoAgentUI.doSaveAs()'); await waitFor('!!document.querySelector(\'[data-fk="saveas-24"]\')');
+  const picked = await js(`document.querySelector('.slots.presets .slot.on')?.dataset.fk`), noWarning = await js(`document.querySelector('.modal .warn').textContent`);
+  const warned = [];
+  for (const n of odd) { await js(`document.querySelector('[data-fk="saveas-${n}"]').click()`); warned.push(await js(`document.querySelector('.modal .warn').textContent`)); }
+  await key('Escape'); await waitFor('!document.querySelector(".modal")');
+  check('Save as offers the first preset that is really empty', picked === 'saveas-32' && noWarning === '', JSON.stringify([picked, noWarning]));
+  check('… and warns before it overwrites any of the others', warned.every(w => /will be overwritten/.test(w)), JSON.stringify(warned));
+  const asksToDelete = [];
+  for (const n of [24, 25, 26, 32]) {
+    await rightClick('.preset-row[data-n="' + n + '"]');
+    asksToDelete.push(await js('!' + ctxItem('Delete') + '.disabled') && await js('!!' + ctxItem('Save current sound over this preset')));
+    await key('Escape'); await waitFor('!document.querySelector(".ctx-bg")');
+  }
+  check('Delete and "Save over this preset" are offered for them, not for an empty one', JSON.stringify(asksToDelete) === '[true,true,true,false]', JSON.stringify(asksToDelete));
+  await rightClick('[data-fk="fs-a1"]');
+  await js(ctxItem('Assign…') + '.click()'); await waitFor('document.querySelectorAll(".pop .pop-item").length > 0');
+  const emptyFrom = await js(`(() => { const all = [...document.querySelectorAll('.pop .pop-group, .pop .pop-item')], at = all.findIndex(x => x.textContent === 'Empty slots'); return all.slice(at + 1).map(x => parseInt(x.textContent, 10)); })()`);
+  await js('__closePopover()'); await key('Escape');
+  check('the footswitch picker lists them with the presets', odd.every(n => !emptyFrom.includes(n)) && emptyFrom.includes(32) && !emptyFrom.includes(33), JSON.stringify(emptyFrom));
+  await js('state.presetDirty = false');
+  const scanTotal = await js(`(async () => { const usage = __ui.usage; const run = __nanoAgentUI.scanUsage(); await Promise.resolve(); __ui.scanStop = true; await run; const total = __ui.usage.total; __ui.usage = usage; render(); return total; })()`);
+  check('the slot usage scan goes through them too', scanTotal === 32, String(scanTotal));
+  // A preset saved or named here is in use from then on, also in the pedal's own list; a deleted one is empty.
+  await js(`(() => { const [names, empties, loaded, current] = ${presetState}; state.presetNames = new Map(names); state.emptyPresets = new Set(empties); state.protocol.metadataLoaded = loaded; state.selectedPreset = current; __ui.sideSig = ''; render(); })()`); await settle();
+  const free = (n) => js(`document.querySelector('.preset-row[data-n="${n}"]').classList.contains('empty')`);
+  const reread = async () => { await js('state.protocol.metadataLoaded = false; void refreshLists()'); await waitFor('state.protocol.metadataLoaded && !state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"'); await settle(); await js('__ui.sideSig = ""; render()'); await frame(); };
+  const cameFrom = await js('state.selectedPreset');
+  await js('selectPreset(40).then(() => __demo.load(40))'); await settle(); await frame();
+  const freeBefore = await free(40);
+  await js('state.presetDirty = true; __nanoAgentUI.doSave().then(() => 0)'); await settle(); await frame();
+  const savedOne = [await js('state.presetNames.get(40)'), await free(40)];
+  await reread();
+  check('an empty preset that was saved is in use, though it is still called "Empty"', freeBefore && savedOne[0] === 'Empty' && !savedOne[1] && !(await free(40)) && (await js('state.presetNames.get(40)')) === 'Empty', JSON.stringify([freeBefore, savedOne, await free(40)]));
+  await js('selectPreset(41).then(() => __demo.load(41)).then(() => renamePresetTo(41, "Named Here"))'); await settle(); await reread();
+  check('… and so is one that was given a name', !(await free(41)) && (await js('state.presetNames.get(41)')) === 'Named Here', await js('state.presetNames.get(41)'));
+  for (const n of [40, 41]) { await rightClick('.preset-row[data-n="' + n + '"]'); await js(ctxItem('Delete') + '?.click()'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary'); await waitFor(() => js(`__ui.logs.slice(-40).some(l => /^TX Delete preset ${n}:/.test(l.text))`)); await settle(); }
+  await reread();
+  check('… until it is deleted: then the pedal lists it as empty again', (await free(40)) && (await free(41)), JSON.stringify([await free(40), await free(41)]));
+  await js(`selectPreset(${cameFrom}).then(() => __demo.load(${cameFrom}))`); await settle(); await js('state.presetDirty = false; render()'); await frame();
+
   // ---------------------------------------------------------------- footswitches (4-Preset mode slots IA IB IIA IIB)
   // Assigning = type 29 with field 4 = -1, the slot's field (5-8) = preset index, the rest -1, field 9 = 0
   // (docs/INVESTIGATION.md §8). The expected bytes are built from that pattern; IA = 14 is the trace's frame verbatim.
@@ -5180,6 +5248,11 @@ async function run() {
     const lines = await assistantLines(n0);
     check('Activity: one "Assistant: …" line per call (reads too)', lines.length === 8 && lines[0] === 'Assistant: read the current preset' && lines.includes('Assistant: listed the presets'), JSON.stringify(lines));
     check('reads send nothing that changes the pedal', reads(await txSince(n0)).length === 0, JSON.stringify(await txSince(n0)));
+    const wasNamed = await js('state.presetNames.get(50)');
+    await js('state.presetNames.set(50, "Empty"); state.emptyPresets?.delete(50); state.presetNames.delete(51); state.emptyPresets?.delete(51); 0');
+    const odd = (await mc.call('list_presets')).data.presets;
+    await js(`state.presetNames.set(50, ${JSON.stringify(wasNamed)}); state.presetNames.set(51, 'Empty'); state.emptyPresets?.add(50); state.emptyPresets?.add(51); 0`);
+    check('list_presets: a preset called "Empty", or without a readable name, is not empty', odd[49].empty === false && odd[49].name === 'Empty' && odd[50].empty === false && odd[50].name === 'Preset 51' && odd[51].empty === true, JSON.stringify(odd.slice(48, 53)));
 
     // apply_tone: everything validated first, applied in order, read back; the exact packets, the UI updated.
     const post3 = fx.slots.find(s => s.slot === 'post3');

@@ -76,7 +76,7 @@
   const blockTitle = (key) => (state.blocks[key] ? state.blocks[key].title : key);
   const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : ''));
   const msg = (key, vars = {}) => fill(C.messages[key], vars);
-  const pname = (n) => (/^empty$/i.test(U.presetName(n)) ? null : U.presetName(n));   // an empty preset's name is null
+  const pname = (n) => (U.presetEmpty(n) ? null : U.presetName(n));   // an empty preset's name is null
   const stepRefusal = (what, step) => fill(C.safety.stepRefusal, { what, step });
   const maxRefusal = (what, max) => fill(C.safety.maxRefusal, { what, max });
   class Refusal extends Error {}
@@ -526,7 +526,7 @@
         line: 'listed the presets',
         result: {
           current: state.selectedPreset,
-          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: pname(i + 1) === null })),
+          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: U.presetEmpty(i + 1) })),
           footswitches: Object.fromEntries(U.FOOTSWITCHES.map((f) => [f.label, fsPreset(f.key)])),
         },
       };

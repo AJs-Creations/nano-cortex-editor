@@ -446,6 +446,13 @@ read) and the state. The pedal sent 115 dirty then clean around one move; the ed
 outstanding and takes the dirty state from the state read after it. Observed moves: 5 → 3 and 36 → 6. How footswitch
 assignments and the current preset follow a move is read from the pedal afterwards, not assumed.
 
+**Preset list entries** (field 18 of the metadata reply, always 64, the same form on 2.2.1 and 2.3.0; two real lists,
+2026-12-18). An empty preset is exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. One in use has 1 name,
+4 author, 5 capture slot from 0, 6 cab slot from 1 (−1: straight from the library), 7 capture name, 8 its hash, 9 cab name,
+10 `name/mic/position − 1`; without a capture and a cab 5–10 are left out, so a named preset can be as short as an empty one.
+The editor counts a preset as free only when its entry is those eight bytes (`state.emptyPresets`,
+`editor/patches/0004-empty-presets.patch`), never by its name. An entry that can't be read keeps its place and counts as used.
+
 What the editor checks (from the contributor's spec): a 158 carries the exact index and name type 77 listed, in
 field 3 or 4 by kind, and never comes with a 78, 80 or a save; the stop sends 148 and accepts only a 149 with the same
 transaction and status 1; the keep-alive runs only between an accepted 151/159 and a confirmed 149 (or a disconnect);
