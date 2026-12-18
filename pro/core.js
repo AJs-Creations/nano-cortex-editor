@@ -1016,8 +1016,19 @@ async function requestCurrentPresetState() {
       await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
     }
 
+function forgetPedal() {
+      state.presetNames = new Map();
+      state.emptyPresets = new Set();
+      state.captureNames = new Map();
+      state.irNames = new Map();
+      state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
+      state.selectedPreset = 0;
+      state.library = { factory: [], user: [], irFactory: [], irUser: [], loaded: false, requested: false };
+    }
+
 function onDisconnected() {
       state.connected = false;
+      forgetPedal();
       scheduleAutoConnect(1500);   // Mac app: a lost link is taken up again (not after the user's Disconnect)
       state.viaController = false;
       state.library.requested = false;   // read again on the next connection: Cortex Cloud may have changed it
@@ -2305,11 +2316,12 @@ function parseBufferedFE() {
 
 function parseStructuredFE(bytes) {
       const top = parseProtoFields(bytes);
+      const record = entry => entry.wire === 2 ? entry.raw : [];   // one of the wrong form can't be read, but keeps its place
       // Slot lists keep every record in place: list position = slot number, even if a name cannot be read.
-      const captures = (top[17] || []).filter(entry => entry.wire === 2).map(entry => parseCaptureRecord(entry.raw)).slice(0, 25);
-      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
+      const captures = (top[17] || []).map(entry => parseCaptureRecord(record(entry))).slice(0, 25);
+      const presets = (top[18] || []).map(entry => parsePresetRecord(record(entry))).slice(0, 64);
       while (presets.length < 64) presets.push({ name: '', captureName: '', captureID: '', irShortName: '', irFullName: '' });
-      const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
+      const irs = (top[19] || []).map(entry => parseIRRecord(record(entry))).slice(0, 5);
       const whole = (top[18] || []).length === 64 && captures.length > 0 && irs.length > 0 && bytes.slice(-4).join() === '2,0,0,0';
       return { captures, presets, irs, whole };
     }
@@ -4135,7 +4147,11 @@ async function savePreset() {
       const preset = state.selectedPreset;
       showSaveResult('Saving…', '', 'Saving preset ' + preset);
       try {
-        const name = state.presetNames.get(preset) || ('Preset ' + preset);
+        const name = state.presetNames.get(preset);
+        if (!name) {   // the save carries it: none is made up
+          showSaveResult('Not saved', 'error', 'The name of preset ' + preset + ' could not be read, so it was not saved. Rename the preset, or use Save as.');
+          return;
+        }
         const mic = await storeCabMic();   // a mic that was tried out goes into the cab slot first
         if (!state.connected) return;
         if (!await writeC304('save preset ' + preset, savePresetFrame(preset, name))) {

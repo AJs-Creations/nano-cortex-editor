@@ -378,6 +378,14 @@
   const PRESET_READ_MS = 5000;
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
+  // Every other tool needs the pedal, and nothing is known about it before its lists and state were read on this connection.
+  const WITHOUT_PEDAL = new Set(['get_status', 'cloud_search', 'cloud_open']);
+  async function pedalRead() {
+    const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad;
+    if (U.pedalUnread()) await waitUntil(() => !state.connected || !U.pedalUnread() || !coming(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.pedalUnread()) refuseWith(coming() ? C.errors.busy : U.pedalUnread());
+  }
   async function presetRead({ cab }) {
     // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
     const failed = () => NanoLive.edits.failed().length > 0;
@@ -515,14 +523,13 @@
           editor: { edition: 'electron', version: (window.NANO_LINKS && window.NANO_LINKS.version) || '' },
           connected,
           pedal: connected ? { name: (state.device && state.device.name) || 'Nano Cortex', firmware: state.firmware || null } : null,
-          preset: connected ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
+          preset: connected && !U.pedalUnread() ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
           audition, cloud: { signedIn }, assistants: { clients: [...(lastStatus.clients || [])] },
         },
       };
     },
     async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
-      if (!U.listsRead()) refuseWith(U.LISTS_UNREAD);
       return {
         line: 'listed the presets',
         result: {
@@ -748,8 +755,7 @@
     async assign_footswitch(a, ctx) {
       const f = U.FOOTSWITCHES.find((x) => x.label === a.footswitch);
       const n = a.preset;
-      if (!U.listsRead()) refuseWith(U.LISTS_UNREAD);
-      const now = fsPreset(f.key);
+      const link = U.ui.links, now = fsPreset(f.key);
       if (now === n) return { line: 'footswitch ' + f.label + ' already loads preset ' + n, result: { assigned: true, footswitch: f.label, preset: n } };
       const ok = await confirmDialog(ctx, {
         title: 'Assign preset ' + n + ' ' + quote(U.presetName(n)) + ' to footswitch ' + f.label + '?',
@@ -757,10 +763,10 @@
         ok: 'Assign',
       });
       if (!ok) cancelled();
-      let saidNo = false;
-      const done = await U.assignFootswitch(f.key, n - 1, { onCancel: () => { saidNo = true; } });
+      let saidNo = false, problem = '';
+      const done = await U.assignFootswitch(f.key, n - 1, { link, onCancel: () => { saidNo = true; }, onProblem: (why) => { problem = why; } });
       if (saidNo) cancelled();
-      if (!done) refuseWith('The pedal did not confirm the footswitch assignment.');
+      if (!done) refuseWith(problem || 'The footswitch was not assigned.');
       return { line: 'assigned preset ' + n + ' to footswitch ' + f.label, result: { assigned: true, footswitch: f.label, preset: n } };
     },
 
@@ -875,6 +881,7 @@
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
+      if (!WITHOUT_PEDAL.has(tool)) await pedalRead();
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
         await presetRead({ cab: tool === 'set_cab_mic' });   // the mic comes with the cab's level

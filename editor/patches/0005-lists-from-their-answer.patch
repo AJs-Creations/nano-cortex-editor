@@ -3,11 +3,14 @@ the same type, so one that was still to come was taken for the lists: all names 
 - An answer without the 64 preset entries, the captures and the cabs, or cut short: the lists stay and are still waited
   for. When they don't come the user is told, and Refresh asks for them again.
 - The lists coming while a state is waited for are taken as the lists, not as the state.
+- An entry of the wrong form keeps its place (it was left out, so every later one moved up).
+- A disconnect forgets the names, the free presets, the footswitches, the library and the current preset, so that nothing of one Nano is
+  taken for the next one's. A save without a known name is refused; before it made one up.
 Applies on top of 0004.
 
 --- a/editor/index.html
 +++ b/editor/index.html
-@@ -3820,6 +3820,7 @@
+@@ -3832,6 +3832,7 @@
            setTimeout(next, 100);
            return;
          }
@@ -15,7 +18,29 @@ Applies on top of 0004.
          renderPresetSelect();
          beginPresetLoad();
        };
-@@ -3942,6 +3943,13 @@
+@@ -3865,8 +3866,21 @@
+       await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
+     }
+ 
++    // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
++    // footswitches and the current preset come with the first lists and state.
++    function forgetPedal() {
++      state.presetNames = new Map();
++      state.emptyPresets = new Set();
++      state.captureNames = new Map();
++      state.irNames = new Map();
++      state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
++      state.selectedPreset = 0;
++      state.library = { factory: [], user: [], irFactory: [], irUser: [], loaded: false, requested: false };
++    }
++
+     function onDisconnected() {
+       state.connected = false;
++      forgetPedal();
+       scheduleAutoConnect(1500);   // Mac app: a lost link is taken up again (not after the user's Disconnect)
+       state.viaController = false;
+       state.library.requested = false;   // read again on the next connection: Cortex Cloud may have changed it
+@@ -3954,6 +3968,13 @@
            appendCurrentStatePayload(data);
            if (last) {
              if (state.stateTimer) clearTimeout(state.stateTimer);
@@ -29,7 +54,7 @@ Applies on top of 0004.
              parseBufferedCurrentState();
            } else {
              scheduleCurrentStateParse();
-@@ -5121,6 +5129,13 @@
+@@ -5133,6 +5154,13 @@
        const bytes = state.feBytes.slice();
        log('Parsing FE payload buffer: ' + bytes.length + ' bytes');
        const parsed = parseStructuredFE(bytes);
@@ -43,13 +68,35 @@ Applies on top of 0004.
  
        state.captureNames = new Map();
        parsed.captures.forEach((capture, idx) => {
-@@ -5170,7 +5185,8 @@
-       const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
+@@ -5177,12 +5205,14 @@
+ 
+     function parseStructuredFE(bytes) {
+       const top = parseProtoFields(bytes);
++      const record = entry => entry.wire === 2 ? entry.raw : [];   // one of the wrong form can't be read, but keeps its place
+       // Slot lists keep every record in place: list position = slot number, even if a name cannot be read.
+-      const captures = (top[17] || []).filter(entry => entry.wire === 2).map(entry => parseCaptureRecord(entry.raw)).slice(0, 25);
+-      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
++      const captures = (top[17] || []).map(entry => parseCaptureRecord(record(entry))).slice(0, 25);
++      const presets = (top[18] || []).map(entry => parsePresetRecord(record(entry))).slice(0, 64);
        while (presets.length < 64) presets.push({ name: '', captureName: '', captureID: '', irShortName: '', irFullName: '' });
-       const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
+-      const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
 -      return { captures, presets, irs };
++      const irs = (top[19] || []).map(entry => parseIRRecord(record(entry))).slice(0, 5);
 +      const whole = (top[18] || []).length === 64 && captures.length > 0 && irs.length > 0 && bytes.slice(-4).join() === '2,0,0,0';
 +      return { captures, presets, irs, whole };
      }
  
      function parseCaptureRecord(payload) {
+@@ -7844,7 +7874,11 @@
+       const preset = state.selectedPreset;
+       showSaveResult('Saving…', '', 'Saving preset ' + preset);
+       try {
+-        const name = state.presetNames.get(preset) || ('Preset ' + preset);
++        const name = state.presetNames.get(preset);
++        if (!name) {   // the save carries it: none is made up
++          showSaveResult('Not saved', 'error', 'The name of preset ' + preset + ' could not be read, so it was not saved. Rename the preset, or use Save as.');
++          return;
++        }
+         const mic = await storeCabMic();   // a mic that was tried out goes into the cab slot first
+         if (!state.connected) return;
+         if (!await writeC304('save preset ' + preset, savePresetFrame(preset, name))) {

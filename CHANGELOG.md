@@ -8,7 +8,7 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 
 - **Effect values:** the editor no longer asks the pedal for the values of an effect that is switched off. Such a request
   has crashed a pedal. It could happen when the request was still waiting while you changed presets with a footswitch, or
-  switched the effect off. A late answer is no longer taken for another effect's values.
+  switched the effect off, and after assigning a footswitch with unsaved changes. A late answer is no longer taken for another effect's values.
 - **Gate:** when a preset's gate amount is outside the range the editor knows, the Reduction knob no longer keeps
   showing the previous preset's percentage. It shows the pedal's own value (for example "raw 82") with a note, and
   nothing changes on the pedal until you set a new amount. AI assistants get `null` for such an amount.
@@ -46,8 +46,13 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   the footswitch picker and AI assistants follow the same rule.
 - **Preset list:** another answer from the pedal that came while the editor was reading the lists could replace all preset,
   capture and cab names with nothing. The lists are replaced only by a whole list now. Otherwise the old ones stay, and a
-  message says that they could not be read. Save as, Delete, Rename, reordering and footswitch assignment wait until the list
-  was read on this connection, and Save as checks the chosen preset again before it writes.
+  message says that they could not be read. Save as checks the chosen preset again before it writes.
+- **Reconnecting:** nothing of the last connection is used on the next one, which may be another pedal or hold edits made on
+  it meanwhile. Until the current preset has been read, the editor changes nothing on the pedal, also no preset. Save, Save
+  as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
+  Save makes up no name for a preset whose name can't be read; before, it could write the last pedal's.
+- **Footswitches:** when the pedal doesn't answer an assignment, the editor says that it could not be confirmed, reads the
+  pedal again and tells which preset the footswitch loads.
 
 ## 1.3.0 — 2026-11-24
 

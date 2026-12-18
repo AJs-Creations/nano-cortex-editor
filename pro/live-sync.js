@@ -25,6 +25,7 @@
     expressionMoved: () => {},                     // the pedal moved: local edits of expression targets give way
     afterExpression: () => false,                  // re-apply local edits after a position was applied; true = changed
     stateRead: () => {},                           // a current-state read completed
+    unread: () => {},                              // a preset was chosen before the first state of this connection was read
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
     beforeSave: async (_sound) => '',              // right before a save goes out: '' or why it must not
@@ -207,9 +208,17 @@
 
   // Nothing that changes or saves the sound goes out while the pedal's preset has not been read: what is on screen is
   // still the last one's. Covers every path, also one that began before the change and writes only now.
+  // And until the first state of a connection was read, nothing is known about the pedal: it may be another one, or hold edits
+  // made on it meanwhile. The editor is read-only then: only what asks for something goes out (and 30, the answer to a preset
+  // change on the pedal). Types from 60000 go to a controller, not to the pedal.
+  const ASKS = new Set([1, 17, 30, 46, 60, 65, 76, 91, 95, 137]);
   const coreWrite = window.writeC304;
   window.writeC304 = function (label, payload) {
     const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    if (state.connected && !known && !ASKS.has(type) && !(type >= 60000)) {
+      log('Not sent, the pedal has not been read yet: ' + label);
+      return Promise.resolve(false);
+    }
     if (state.connected && !presetSettled() && forThisPreset(payload)) {
       log('Not sent, this preset has not been read yet: ' + label);
       return Promise.resolve(false);
@@ -242,6 +251,7 @@
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
+    if (!known) { hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
     noteLoadStarted();   // the core begins the load only once the pedal has taken the write
     selecting++;
     const done = coreSelectPreset.apply(this, arguments);
