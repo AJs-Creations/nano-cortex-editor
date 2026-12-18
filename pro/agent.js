@@ -691,10 +691,8 @@
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();
       // The pedal may have switched presets (a footswitch) while the dialog was open: never save over another one.
       if (!U.stillOn(sound) || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
-      const t0 = Date.now();
-      await U.doSave(sound);
-      const r = U.ui.lastSave;
-      if (!r || r.at < t0 || r.kind !== 'ok') refuseWith(r && r.at >= t0 && r.kind === 'error' ? r.text : 'The pedal did not confirm the save.');
+      const r = await U.doSave(sound);
+      if (!r.ok) refuseWith(r.text);
       return { line: 'saved preset ' + n + ' ' + quote(U.presetName(n)), result: { saved: true, number: n, name: U.presetName(n) } };
     },
     async save_as(a, ctx) {

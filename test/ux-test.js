@@ -1804,6 +1804,59 @@ async function run() {
   check('… also when they try to save', /Press Refresh/.test(await toastText()), await toastText());
   await js('__demo.hooks.dropStateReads = false; NanoLive.hooks.readLateMs = 7000; void refreshLists(); 0'); await loaded(); await settle();
   check('… and Refresh reads it', await js('NanoLive.presetSettled()'));
+  // "Save and …" goes on only when this save was confirmed: a switch or an assignment would drop the live sound.
+  await js('window.__wait = window.waitForPresetState; 0');
+  for (const [how, arrange, why] of [
+    ['could not be sent', '__demo.hooks.refuseWrite = "save preset"', /Bluetooth write failed/],
+    ['was not confirmed in time', 'window.waitForPresetState = async () => false; 0', /did not answer the check/],
+    ['was refused because one is already running', 'state.saveBusy = true', /already running/],
+  ]) for (const [what, run, told] of [
+    ['switch', 'void __nanoAgentUI.goToPreset(12)', /Preset 12 was not loaded/],
+    ['assign', 'void __assignFootswitch(__nanoAgentUI.FOOTSWITCHES[0].key, 11)', /Preset 12 was not assigned/],
+    ['reorder', 'void __movePresetOrder(20, 21)', /presets were not reordered/],
+  ]) {
+    await dirtyHome();
+    n0 = await mark();
+    await js(run); await waitFor('!!document.querySelector(".modal-bg .btn.primary")');
+    await js(arrange);
+    await js(primary); await settle({ quiet: 600 });
+    const toldText = await toastText(), kept = await js(`state.connected && state.selectedPreset === ${homePreset}${/confirmed/.test(how) ? '' : ' && state.presetDirty'}`);   // (unconfirmed: the demo pedal did take it)
+    check('Save and ' + what + ' stops when the save ' + how + ': the live sound stays and the user is told', (await actionWrites(n0)).every(t => /^TX save preset/.test(t)) && kept === true && why.test(toldText) && told.test(toldText) && /edits are still there/.test(toldText), JSON.stringify([await actionWrites(n0), kept, toldText]));
+    await js('__demo.hooks.refuseWrite = ""; state.saveBusy = false; window.waitForPresetState = window.__wait; 0');
+  }
+  await dirtyHome();
+  n0 = await mark();
+  await js('void __nanoAgentUI.goToPreset(12)'); await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); await js(primary);
+  await checkSoon('… and goes on when it was confirmed', async () => { const t = await actionWrites(n0); return t.length === 2 && /^TX save preset/.test(t[0]) && /^TX Preset change 12/.test(t[1]); }, async () => JSON.stringify(await actionWrites(n0)));
+  // The edits on screen are on the pedal before it saves. The second switch waits for the read-back of the first.
+  const order = async (n) => (await txSince(n)).map(t => /^TX Post FX 3 (ON|OFF)/.test(t) ? 'fx' : /^TX Gate (ON|OFF)/.test(t) ? 'gate' : /^TX save preset/.test(t) ? 'save' : /^TX Preset change/.test(t) ? 'switch' : '').filter(Boolean).join();
+  for (const [what, run, want] of [['Save', 'void __nanoAgentUI.doSave()', 'fx,gate,save'], ['Save as', '', 'fx,gate,save,switch']]) {
+    await home();
+    if (!run) { await js(`void __nanoAgentUI.doSaveAs(40, { name: 'Order Copy' }); 0`); await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); }
+    n0 = await mark();
+    await js(`(() => { window.__held = []; __ui.demo = false; window.waitForPresetState = () => new Promise(r => window.__held.push(r)); __nanoAgentUI.setStageOn('post3', !state.blocks.post3.on); })()`);
+    await waitFor('window.__held.length === 1');
+    await js(`void __nanoAgentUI.setStageOn('gate', !state.gate.on); 0`);
+    await js(run || primary); await settle({ quiet: 500 });
+    const held = await order(n0);
+    await js('window.waitForPresetState = async () => true; window.__held.forEach(r => r(true))');
+    await waitFor(async () => /save/.test(await order(n0))); await settle();
+    check(what + ' waits for a switch that is on screen but still waiting for the one before it', held === 'fx' && (await order(n0)) === want, JSON.stringify([held, await order(n0)]));
+    await js('__ui.demo = true; window.waitForPresetState = window.__wait; 0');
+  }
+  for (const [what, run] of [['Save', 'void __nanoAgentUI.doSave()'], ['Save as', '']]) {
+    await dirtyHome();
+    if (!run) { await js(`void __nanoAgentUI.doSaveAs(40, { name: 'Order Copy' }); 0`); await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); }
+    n0 = await mark();
+    await js(`__demo.hooks.refuseWrite = 'Gate reduction'; __demo.hooks.writeDelay = 200; void writeC304('Tempo screen close', buildFrame([0x18, 0x00], 145)); void setGateReduction(33); ${run || primary}`);
+    await settle({ quiet: 600 });
+    check(what + ' does not save when an edit on screen did not reach the pedal, and says so', (await actionWrites(n0)).length === 0 && /edit did not reach the pedal, so nothing was saved/.test(await toastText()), JSON.stringify([await actionWrites(n0), await toastText()]));
+    await js('__demo.hooks.refuseWrite = ""; __demo.hooks.writeDelay = 0');
+  }
+  n0 = await mark();
+  await js('void __nanoAgentUI.doSave(); 0');
+  await checkSoon('… and the next Save works', async () => /^TX save preset/.test((await actionWrites(n0))[0] || ''), async () => JSON.stringify([await actionWrites(n0), await toastText()]));
+  await settle();
   // The cab's level and filters come after the state, and only for a cab that is on and in a slot. Until then they are
   // another cab's: shown as "?" and never a starting point.
   await home();
@@ -2690,6 +2743,11 @@ async function run() {
   await key('e');
   await waitFor(async () => (await expReads(n0)).length > 0); await settle();
   check('E opens the Expression panel and reads the set', (await js('document.querySelector(".insp-head h1").textContent')) === 'Expression pedal' && (await expReads(n0)).length === 1, JSON.stringify(await expReads(n0)));
+  n0 = await mark();
+  await js(`document.querySelector('[data-fk="exp-toe-gain"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true })); void __nanoAgentUI.doSave(); 0`);
+  await waitFor(async () => (await txSince(n0)).some(t => /^TX save preset/.test(t))); await settle();
+  const expSave = (await txSince(n0)).map(t => /^TX Save expression/.test(t) ? 'expression' : /^TX save preset/.test(t) ? 'save' : '').filter(Boolean).join();
+  check('Save right after a knob was turned: the expression assignment goes out first', expSave === 'expression,save', expSave);
   await key('4');
   // ---------------------------------------------------------------- Settings → Device, capture info
   // Bodies from the phone-app trace 2026-10-09 (docs/INVESTIGATION.md §11).
