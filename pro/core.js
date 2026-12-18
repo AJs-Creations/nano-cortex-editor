@@ -691,10 +691,11 @@ const fxReads = {
       change: 0, asked: 0, known: -1,   // counts preset changes: up to now, when a state was asked for, the one last read
       off: {}, at: {},                  // the effects that are off, and when that was last switched or reported
       tick: 0, askedAt: 0,              // the order of things: `at`, and when a state was last asked for
-      // State answers (type 2) the Nano still owes. They don't say which request they are for, so one that comes late
-      // looks like the newest one's. Nothing is read, and no answer counts, until all have come or the link is new.
-      owed: 0, tail: [], missed: false, turning: null,
-      connected() { Object.assign(fxReads, { known: -1, owed: 0, tail: [], missed: false, turning: null }); fxReads.change++; },
+      // State answers (type 2) the Nano still owes. They don't say which request they are for, so a late one and a newer
+      // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
+      // for once more, and only that answer, or a new link, allows reads.
+      owed: 0, again: false, tail: [], turning: null,
+      connected() { Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null }); fxReads.change++; },
       switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
       readable(key) {
         const block = state.blocks[key];
@@ -708,20 +709,18 @@ const fxReads = {
         if (last && tail.join() === '2,0,0,0') fxReads.answered();
       },
       answered() {
-        if (fxReads.owed && --fxReads.owed === 0 && fxReads.missed) setTimeout(fxReads.askAgain, 50);
+        if (fxReads.owed && --fxReads.owed === 0 && fxReads.again) setTimeout(fxReads.askAgain, 50);
       },
-      // A state answer was taken over: it counts only as the newest request's, with no other one to come.
+      // A state answer was taken over.
       taken() {
-        fxReads.missed = fxReads.owed > 0;
-        fxReads.known = fxReads.missed ? -1 : fxReads.asked;
-        if (fxReads.missed) log('Effect values wait: ' + fxReads.owed + ' more state answer(s) to come.');
+        if (fxReads.owed) fxReads.again = true;   // (not whole, or not the only one)
+        fxReads.known = fxReads.again ? -1 : fxReads.asked;
+        if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
       },
-      // All have come, but an earlier answer was taken in place of the newest: asked once more.
       askAgain() {
-        if (!state.connected || !fxReads.missed || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
+        if (!state.connected || !fxReads.again || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
         if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
-        fxReads.missed = false;
-        state.feBytes = [];   // (the newest answer ended up here)
+        state.feBytes = [];   // (an answer nobody waited for ended up here)
         requestCurrentPresetState();
       },
       // What must not have changed while a switch-on is being written, for it to count.
@@ -736,7 +735,7 @@ const fxReads = {
       mayGo(payload) {
         const type = frameType(payload);
         if (type === 1) {   // the state, or the lists (the state is in there too)
-          fxReads.owed++;
+          fxReads.again = fxReads.owed++ > 0;
           fxReads.asked = fxReads.change;
           fxReads.askedAt = ++fxReads.tick;
         }

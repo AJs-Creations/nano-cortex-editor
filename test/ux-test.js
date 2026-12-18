@@ -2132,16 +2132,28 @@ async function run() {
       const ask = async () => { const n = __ui.logSeq; void requestCurrentPresetState(); await until(() => __ui.logs.some(l => l.seq > n && /TX Current preset state request/.test(l.text))); await pause(20); };
       const pedalHas = (on) => { for (const k of FX_BLOCK_KEYS) fx.on[k] = on.includes(k); };
       const read = async (key) => { cancelFXParamRefresh(); await until(() => !state.paramRefreshDiscardPending); const n = fx.reads.length; state.blocks[key].on = true; NanoLive.queueFXParamReads([key]); await pause(60); const went = fx.reads.length > n; cancelFXParamRefresh(); return went; };
-      const states = async (name, run) => {
+      const states = async (name, run, last = true) => {
         await go(1); hooks.dropStateReads = true; const r = await run(); r.bad = fx.bad.slice();
-        const seq = __ui.logSeq; hooks.dropStateReads = false; pedalHas(['pre1', 'post1']); answer(['pre1', 'post1']);   // the newest request's
-        await until(() => fxReads.owed === 0 && !fxReads.missed, 2000); await quiet(); await until(() => !state.paramRefreshDiscardPending);
+        hooks.dropStateReads = false; if (last) { pedalHas(['pre1', 'post1']); answer(['pre1', 'post1']); }   // the newest request's
+        await until(() => fxReads.owed === 0 && !fxReads.again, 2000); await quiet(); await until(() => !state.paramRefreshDiscardPending);
         r.after = await read('post1'); out[name] = r; await quiet();
       };
-      await states('late state: same preset loaded again', async () => {
-        const gaveUp = !(await NanoLive.readCurrentState(150));                          // asked, no answer in time
-        pedalHas(['post1']); const n = __ui.logSeq; pedalPreset(1);                       // loaded again, Pre FX 1 off now
+      // Asked, no answer in time; then the pedal loads the preset again, with Pre FX 1 off now, and the state is asked for.
+      const loadedAgain = async () => {
+        const gaveUp = !(await NanoLive.readCurrentState(150));
+        pedalHas(['post1']); const n = __ui.logSeq; pedalPreset(1);
         await until(() => __ui.logs.some(l => l.seq > n && /TX Current preset state request/.test(l.text))); await pause(20);
+        return gaveUp;
+      };
+      // Both answers come while the editor waits for one, in either order.
+      for (const [name, first, second] of [['in order', ['pre1', 'post1'], ['post1']], ['swapped', ['post1'], ['pre1', 'post1']]]) {
+        await states('late state: both, ' + name, async () => {
+          await loadedAgain(); hooks.dropStateReads = false; answer(first, true); answer(second, true);
+          return { early: await read('pre1') };
+        }, false);
+      }
+      await states('late state: same preset loaded again', async () => {
+        const gaveUp = await loadedAgain();
         answer(['pre1', 'post1'], true); await pause(60);                                 // the first one's answer
         return { gaveUp, early: await read('pre1') };
       });
@@ -2151,6 +2163,10 @@ async function run() {
         return { early: await read('pre1') };
       });
       await states('late state: still to come', async () => { const before = await read('post1'); await pause(1300); await ask(); return { before, early: await read('post1') }; });
+      // One answer never comes: nothing is read, also not after newer answers, until the link is new.
+      await go(1); hooks.dropStateReads = true; await ask();
+      const never = []; for (let i = 0; i < 3; i++) { await ask(); answer(['pre1', 'post1'], true); never.push(await read('post1')); }
+      hooks.dropStateReads = false; __demo.stop(); __demo.start(); await quiet(); await go(1); out.never = { never, after: await read('post1') };
       // A switch-on still being written when the pedal reports the effect off: the report is newer.
       await go(1); pedalSwitch('pre1', false); await quiet(); await pause(50); hooks.writeDelay = 300;
       void writeC304('Pre FX 1 ON', buildFrame([0x08, 0x03, 0x18, 0x04, 0x20, 0x00], MSG.BypassControl)); await until(() => fx.on.pre1); pedalSwitch('pre1', false); await pause(400); hooks.writeDelay = 0;
@@ -2171,9 +2187,11 @@ async function run() {
     check('… nor one that comes before the next read was sent', !reads['reply before the next read was sent'].taken, all('reply before the next read was sent'));
     check('… nor for a model chosen while another effect was read', reads.model === true, JSON.stringify(reads.model));
     { const s = reads['late state: same preset loaded again']; check('a late answer to an earlier state request does not count for the same preset loaded again', s.gaveUp && !s.early && s.bad.length === 0, JSON.stringify(s)); }
+    for (const name of ['in order', 'swapped']) { const s = reads['late state: both, ' + name]; check('… nor does either of two answers that came together, ' + name, !s.early && s.bad.length === 0, JSON.stringify(s)); }
     { const s = reads['late state: switched off since']; check('… nor for an effect switched off since', !s.early && s.bad.length === 0, JSON.stringify(s)); }
     { const s = reads['late state: still to come']; check('… and no values are read while one is still to come', s.before && !s.early, JSON.stringify(s)); }
     check('… once all have come, they are read again', Object.keys(reads).filter(k => k.startsWith('late state')).every(k => reads[k].after === true), JSON.stringify(Object.keys(reads).filter(k => k.startsWith('late state')).map(k => reads[k].after)));
+    check('… and when one never comes, not before the connection is made again', reads.never.never.length === 3 && !reads.never.never.includes(true) && reads.never.after, JSON.stringify(reads.never));
     check('a switch-on that ends after the pedal reported the effect off does not count as on', !reads.lateOn.read && reads.lateOn.bad.length === 0, JSON.stringify(reads.lateOn));
     await home();
   }

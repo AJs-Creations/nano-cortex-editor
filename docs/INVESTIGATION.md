@@ -466,8 +466,9 @@ write, and waits another 1.2 s before the next request; a reply later than that 
 
 A state answer (type 2) does not say which request it is for either, so one that comes late could be taken for the newest
 request's, also when the same preset was loaded again with other effects on. The editor counts the type-1 requests it has
-written and the type-2 answers that came. While one is still to come it sends no 137; a new connection starts at zero. The
-pedal answered every one of 66 requests in the trace (`TRACE-2026-10-09.md` §2.2). If one answer never came, the values
+written and the type-2 answers that came. While one is still to come it sends no 137. Once two were to come at the same
+time, none of them counts, whatever their order: when all are in, the state is asked for once more, and only that answer
+allows reads again. A new connection starts at zero. The pedal answered every one of 66 requests in the trace (`TRACE-2026-10-09.md` §2.2). If one answer never came, the values
 would stay unread until the next connection.
 
 The editor caches complete readbacks (and imported parameter values) locally by device, preset, slot and model. This
