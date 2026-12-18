@@ -4582,7 +4582,7 @@
       fmt: (v) => paramDisplayValue({ ...p, value: v }),
       live: (v) => { p.value = v; noteExpressionLocalOverride(key, 'param', p); },
       send: (v) => { p.value = v; setFXParam(key, p); },
-      commit: (v) => { p.value = v; render(); },
+      commit: () => render(),
     });
   }
 
@@ -4600,7 +4600,7 @@
         parse: (str) => (parseFloat(str) / 100) * 255,
         live: (v) => { state.amp[k] = v; noteExpressionLocalOverride(k, 'range', v); },
         send: (v) => { state.amp[k] = Math.round(v); setAmpKnob(k, state.amp[k]); },
-        commit: (v) => { state.amp[k] = Math.round(v); render(); },
+        commit: () => render(),
       }));
     });
     amp.append(knobControl({
@@ -4610,7 +4610,7 @@
       fmt: (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB',
       live: (v) => { state.captureVolumeDb = v; noteExpressionLocalOverride('level', 'range', v); },
       send: (v) => { state.captureVolumeDb = v; setCaptureVolumeDb(v); },
-      commit: (v) => { state.captureVolumeDb = v; render(); },
+      commit: () => render(),
     }));
     out.push(el('div', { class: 'section' }, el('h3', { text: 'Amp' }), amp));
 
@@ -4782,7 +4782,7 @@
           fmt: (v) => unknown() ? (gate.raw === null ? '?' : 'raw ' + gate.raw) : Math.round(v) + '%',
           live: (v) => { gate.setPercent(v); noteExpressionLocalOverride('gate', 'range', v); },
           send: (v) => { gate.setPercent(Math.round(v)); setGateReduction(Math.round(v)); },
-          commit: (v) => { gate.setPercent(Math.round(v)); render(); },
+          commit: () => render(),
         }))),
     ];
   }
@@ -5008,6 +5008,10 @@
     let val = el('div', { class: 'val' });
     root.append(label, svg, val);
 
+    // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it.
+    const preset = NanoLive.presetToken();
+    const late = () => NanoLive.presetToken() !== preset;
+
     let current = snap(o.get());
     const draw = () => {
       const n = toNorm(current);
@@ -5028,9 +5032,11 @@
 
     // `send` is deliberately separate from `commit`: live controls can write every
     // snapped value through the coalescing BLE queue without rebuilding the inspector
-    // during a drag. Expression-assignment knobs omit `send` because their type-62
+    // during a drag. `commit` runs a moment later, so it must not set the value again: the pedal may have reported a
+    // newer one by then. Expression-assignment knobs omit `send` because their type-62
     // message replaces the whole assignment set and should still be committed once.
     const setLive = (v, force = false) => {
+      if (late()) { render(); return false; }
       const next = snap(v);
       // `unknown`: the knob only rests here, its value isn't the pedal's, so choosing this very value is a change too.
       if (!force && next === current && !(o.unknown && o.unknown())) return false;
@@ -5047,6 +5053,7 @@
       pendingCommit = null;
       if (!changedSinceCommit) return;
       changedSinceCommit = false;
+      if (late()) { render(); return; }
       o.commit(current);
     };
     const commitSoon = () => {
@@ -5130,12 +5137,14 @@
       val = input;
       input.focus();
       input.select();
-      let done = false;
+      let done = false, typed = false;
+      input.addEventListener('input', () => { typed = true; });
       const finish = (apply) => {
         if (done) return;
         done = true;
         ui.editing = false;
-        if (apply) {
+        if (!late()) current = snap(o.get());   // what the pedal reported while the field was open
+        if (apply && typed) {
           const parsed = o.parse ? o.parse(input.value) : parseFloat(input.value);
           if (Number.isFinite(parsed)) { if (setLive(parsed)) changedSinceCommit = true; commitNow(); }
         }
@@ -6737,6 +6746,7 @@
       window.waitForPresetState = async () => true; // no state read-back without a pedal
       state.connected = true;
       state.selectedPreset = 2;
+      NanoLive.presetKnown();
       fromPreset(2);
       reportFxModels();
       applyStateDump();

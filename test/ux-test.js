@@ -1563,6 +1563,70 @@ async function run() {
   tx = await txWait(n0);
   g = await gateSeen();
   check('typing 0 % sends one write and the amount is known', tx.length === 1 && /^TX Gate reduction 0%/.test(tx[0]) && g.percent === 0 && g.knob === '0%' && g.note === '', JSON.stringify([tx, g]));
+  // A field nobody typed into sends nothing, whatever the pedal reports while it is open.
+  const gateWrites = async (n) => (await txSince(n)).filter(t => /^TX Gate reduction/.test(t));
+  const gateInput = 'document.querySelector("[data-fk=gate-red] input")';
+  for (const how of ['leaving it', 'Return']) {
+    await gateDump(178);
+    n0 = await mark();
+    await click('[data-fk="gate-red"] .val');
+    const opened = await js(gateInput + '.value');
+    await rxLiveParameter(0x0B, 82);
+    if (how === 'Return') await key('Return'); else await js(gateInput + '.blur()');
+    await settle(); await frame();
+    g = await gateSeen();
+    check('the value field opened at 70 %, then the pedal reports 82: ' + how + ' sends nothing and 82 stays', opened === '70' && (await gateWrites(n0)).length === 0 && g.raw === 82 && g.percent === null, JSON.stringify([opened, await gateWrites(n0), g]));
+  }
+  await gateDump(178);
+  n0 = await mark();
+  await click('[data-fk="gate-red"] .val');
+  await rxLiveParameter(0x0B, 158);
+  await type('70'); await key('Return');
+  tx = await txWait(n0);
+  check('typing the old value after the pedal reported another one does send it', tx.length === 1 && /^TX Gate reduction 70%/.test(tx[0]), JSON.stringify(tx));
+  // A knob settles 160 ms after the last step; by then the pedal may have reported something newer.
+  const wheelGate = (then) => js(`(() => {
+    const before = NanoLive.gate.percent;
+    document.querySelector('[data-fk="gate-red"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true, cancelable: true }));
+    ${then}
+    return before;
+  })()`);
+  const deviceReport = (raw) => `window.onC305({ target: { value: { buffer: buildFrame([0x08, 0x01, 0x18, 0x0B, 0x20, ...encodeVarint(${raw}), 0x30, 0x01], 26).buffer } } });`;
+  await gateDump(178);
+  n0 = await mark();
+  await wheelGate(deviceReport(82));
+  await sleep(300); await settle(); await frame();
+  g = await gateSeen();
+  check('a knob that settles after a newer report does not put its own value back', (await gateWrites(n0)).length === 1 && g.raw === 82 && g.percent === null, JSON.stringify([await gateWrites(n0), g]));
+  // Another preset loads while an edit is under way: the edit must not reach it.
+  const homePreset = await js('state.selectedPreset');
+  const awayPreset = homePreset === 5 ? 6 : 5;
+  const devicePreset = (n) => `window.onC305({ target: { value: { buffer: buildFrame([0x08, 0x01, 0x20, ${n - 1}, 0x28, state.presetSlots.a1, 0x30, state.presetSlots.b1, 0x38, state.presetSlots.a2, 0x40, state.presetSlots.b2], MSG.SetPresetSlotsRequest).buffer } } });`;
+  const loaded = () => waitFor(() => js('!state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"'));
+  await gateDump(178);
+  await wheelGate(devicePreset(awayPreset) + ' NanoLive.gate.setRaw(120);');
+  await sleep(300);
+  check('a knob that settles after the pedal changed presets leaves the new preset’s amount alone', (await js('[state.selectedPreset, NanoLive.gate.raw].join()')) === awayPreset + ',120', await js('[state.selectedPreset, NanoLive.gate.raw].join()'));
+  await loaded(); await js(devicePreset(homePreset)); await loaded(); await settle();
+  await gateDump(178); await js('render()'); await frame();
+  await js(`state.selectedPreset = ${homePreset}; render()`); await frame();
+  n0 = await mark();
+  await click('[data-fk="gate-red"] .val');
+  await type('33');
+  await js(devicePreset(awayPreset));
+  await key('Return');
+  await loaded(); await settle(); await frame();
+  check('a typed value is dropped when the pedal changed presets before Return', (await gateWrites(n0)).length === 0 && (await js('state.gate.params[0].value')) !== 33, JSON.stringify(await gateWrites(n0)));
+  await js(devicePreset(homePreset)); await loaded(); await settle();
+  await gateDump(178); await js(`state.selectedPreset = ${homePreset}; render()`); await frame();
+  n0 = await mark();
+  await js('__demo.hooks.writeDelay = 120');
+  await wheelGate(`state.gate.on = true; setGateReduction(72); setGateReduction(73); ${devicePreset(awayPreset)}`);
+  await loaded(); await settle(); await js('__demo.hooks.writeDelay = 0');
+  tx = await gateWrites(n0);
+  check('a knob write still waiting to be sent is dropped when the pedal changes presets', tx.length === 1 && !/73%/.test(tx[0]), JSON.stringify(tx));
+  await js(devicePreset(homePreset)); await loaded(); await settle();
+  await js(`state.selectedPreset = ${homePreset}; clearLocalEdit(); render()`); await frame();
   await gateDump(178);
   await js(`__ui.selected = ${JSON.stringify(selectedBeforeGate)}; render()`); await frame();
   await js('state.stateBytes = Array.from(bytesFromHex("08 01 18 7F 20 7F 28 7F 30 7F 38 7F 40 36 48 03 C2 01 05 32 2E 33 2E 30 AD 03 B3 B2 32 3F")); parseBufferedCurrentState()'); await frame();
@@ -4203,6 +4267,30 @@ async function run() {
     check('… and clicking it does nothing (no Settings)', await js('!document.querySelector(".settings-modal")'));
     await shot('ai-02-connected');
     await closeSettings();
+
+    // While another preset loads, the editor still holds the old one's amounts: wait for the read, or say busy.
+    {
+      const home = await js('state.selectedPreset'), away = home === 5 ? 6 : 5;
+      await js('NanoLive.gate.setPercent(70); __demo.hooks.dropStateReads = true');
+      await js(`void selectPreset(${away})`);
+      const asked = mc.call('get_current_preset');
+      const edit = mc.call('set_gate', { reduction: 30 });
+      await waitFor(() => js(`state.selectedPreset === ${away} && state.protocol.presetLoad && !state.presetLoadTimer`));   // the state is asked for
+      await sleep(400);
+      const n1 = await mark();
+      const early = (await txSince(n0)).filter(t => /Gate reduction/.test(t));
+      await js(`(() => { state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 3, 0x68, ${away - 1}, 0xAD, 0x03, ...float32LE(158 / 255), 0xC5, 0x03, ...float32LE(120)]; parseBufferedCurrentState(); })()`);
+      const a = await asked, e = await edit;
+      check('get_current_preset while a preset loads waits for its values (not the last preset’s 70 %)', !a.isError && a.data.number === away && a.data.gate.reduction === 50, JSON.stringify(a.data && [a.data.number, a.data.gate]));
+      check('… and an edit asked for meanwhile is sent only after that read', !e.isError && early.length === 0 && (await txSince(n1)).some(t => /Gate reduction 30%/.test(t)), JSON.stringify([early, await txSince(n1)]));
+      await js(`void selectPreset(${home})`);
+      const none = await mc.call('get_current_preset');
+      check('… when the pedal never answers, it refuses as busy', none.isError && none.text === CONTRACT.errors.busy, JSON.stringify(none.text || none.data));
+      await js('__demo.hooks.dropStateReads = false');
+      await js(`selectPreset(${home}).then(() => __demo.load(${home}))`);
+      await waitFor(() => js('!state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"')); await settle();
+      await js('state.presetDirty = false; clearLocalEdit(); render()'); await frame();
+    }
 
     // Read tools.
     n0 = await mark();

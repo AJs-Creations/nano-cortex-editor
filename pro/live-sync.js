@@ -90,6 +90,30 @@
     },
   };
 
+  // ------------------------------------------------------------------ which preset the values belong to
+  // From the moment a preset change starts (here or on the pedal) until its state has been read, the amounts in `state`
+  // are the old preset's. `presetToken` changes with every load, so an edit begun before one can tell that it is late;
+  // `presetSettled` is false until a read that was asked for after the change has completed.
+  let presetLoads = 0;
+  let awaited = { load: true, asked: false };   // nothing is known before the first read of a connection
+  const presetToken = () => presetLoads + '/' + state.selectedPreset;
+  const presetSettled = () => state.connected && !awaited.load && state.stateMode !== 'metadata';
+  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; };
+  // Queued knob writes (the ones with a coalescing key) were made for the preset that is gone.
+  function dropQueuedEdits() {
+    for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
+      if (!gattWriteQueue[i].key) continue;
+      const [job] = gattWriteQueue.splice(i, 1);
+      log('Not sent, the preset changed: ' + job.label);
+      job.waiters.forEach(resolve => resolve(false));
+    }
+  }
+  const coreSelectPreset = window.selectPreset;
+  window.selectPreset = function () {
+    if (state.connected) noteLoadStarted();   // the core begins the load only once the pedal has taken the write
+    return coreSelectPreset.apply(this, arguments);
+  };
+
   // ------------------------------------------------------------------ state reads
   // The core reads the current preset with one request and a streamed reply (parseBufferedCurrentState). Count the
   // reads that complete, so a caller can wait for "a read that started after X" instead of guessing from timers.
@@ -103,6 +127,7 @@
   };
   function noteStateRead() {
     stateReads++;
+    if (awaited.asked) awaited.load = false;
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
   }
 
@@ -151,6 +176,7 @@
   const coreRequestState = window.requestCurrentPresetState;
   window.requestCurrentPresetState = function () {
     cancelStateRefresh();   // this read covers it
+    awaited.asked = true;
     return coreRequestState.apply(this, arguments);
   };
 
@@ -279,6 +305,8 @@
   window.beginPresetLoad = function () {
     cancelExpression();
     cancelStateRefresh();
+    noteLoadStarted();
+    dropQueuedEdits();
     return coreBeginPresetLoad.apply(this, arguments);
   };
   // The assignments arrive after the state: show the position the pedal already reported.
@@ -397,10 +425,12 @@
     cancelStateRefresh();
     cancelExpression();
     recentFXParam = null;
+    noteLoadStarted();
   }
 
   window.NanoLive = {
-    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes, gate,
+    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
+    presetKnown() { awaited.load = false; },   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,

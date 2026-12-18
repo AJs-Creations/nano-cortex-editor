@@ -359,8 +359,29 @@
     }
     return { lines, ops };
   }
-  // In order, each one finished (its write sent, a switch's queued write included) before the next.
-  async function runOps(ops) { for (const op of ops) await op(); U.render(); }
+  // While a preset loads, the state still holds the last one's amounts: wait for the read, else the editor is busy.
+  // Edits are checked against those amounts (loudness steps), so they wait as well.
+  const PRESET_READ_MS = 5000;
+  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot']);
+  async function presetRead({ cab }) {
+    const read = () => NanoLive.presetSettled() && (!cab || cabLevelKnown());
+    if (!(await waitUntil(() => !state.connected || read(), PRESET_READ_MS))) {
+      // The cab's level comes after the state; ask once more when only that is missing.
+      if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
+    }
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (!read()) refuseWith(C.errors.busy);
+  }
+  // In order, each one finished (its write sent, a switch's queued write included) before the next. They were checked
+  // against one preset, so they stop when the pedal goes to another.
+  async function runOps(ops) {
+    const preset = NanoLive.presetToken();
+    for (const op of ops) {
+      if (NanoLive.presetToken() !== preset) refuseWith('The pedal went to another preset, so the rest of the change was not sent.');
+      await op();
+    }
+    U.render();
+  }
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   // After a batch of edits: the writes have left, the slot changes' own confirmatory reads are done, then the pedal
   // reports its state back (≤ ~3 s). That read must check the effect models: a slot change marks the next read as a
@@ -458,7 +479,7 @@
         },
       };
     },
-    async get_current_preset() { return { line: 'read the current preset', result: currentPreset() }; },
+    async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
       return {
         line: 'listed the presets',
@@ -809,6 +830,7 @@
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
+      if (EDITS.has(tool)) await presetRead({ cab: false });
       const r = await TOOLS[tool](args, ctx);
       say(r.line);
       return { ok: true, result: r.result };
