@@ -2,6 +2,14 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.3.1 — unreleased
+
+### Fixed
+
+- **Gate:** when a preset's gate amount is outside the range the editor knows, the Reduction knob no longer keeps
+  showing the previous preset's percentage. It shows the pedal's own value (for example "raw 82") with a note, and
+  nothing changes on the pedal until you set a new amount. AI assistants get `null` for such an amount.
+
 ## 1.3.0 — 2026-11-24
 
 ### Added

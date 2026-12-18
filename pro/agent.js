@@ -66,6 +66,7 @@
   const EPS = 1e-9;
   const round1 = (v) => Math.round(Number(v) * 10) / 10;
   const ampOf = (raw) => round1(Number(raw) / 25.5);
+  const gateReduction = () => (NanoLive.gate.percent === null ? null : Math.round(NanoLive.gate.percent));   // null: outside the range the editor knows
   const rawOfAmp = (v) => clamp(Math.round(Number(v) * 25.5), 0, 255);
   const fmtDb = (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB';
   const fmtNum = (v) => String(Math.round(Number(v) * 100) / 100);
@@ -206,7 +207,7 @@
         level_db: round1(state.cabIR.levelDb), high_pass_hz: Math.round(state.cabIR.highPassHz), low_pass_hz: Math.round(state.cabIR.lowPassHz),
         fromLibrary: Boolean(state.cabIR.fromLibrary),
       },
-      gate: { on: U.stageEnabled('gate'), reduction: Math.round(Number(state.gate.params[0].value)) },
+      gate: { on: U.stageEnabled('gate'), reduction: gateReduction() },
       effects: SLOTS.map(effectOut),
       tempo: { bpm: Number(state.presetTempo) > 0 ? Number(state.presetTempo) : null },
     };
@@ -244,7 +245,7 @@
     if (g.reduction !== undefined) {
       const r = Math.round(g.reduction);
       parts.push('reduction ' + r + ' %');
-      ops.push(() => { const p = state.gate.params[0]; p.value = r; U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); });
+      ops.push(() => { NanoLive.gate.setPercent(r); U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); });
     }
     return { lines: parts.length ? ['gate ' + parts.join(', ')] : [], ops };
   }
@@ -557,7 +558,7 @@
       const plan = planGate(a);
       if (!plan.ops.length) refuseWith('Give on, reduction, or both.');
       await runOps(plan.ops);
-      return { line: plan.lines.join('; '), result: live(plan.lines, { gate: { on: U.stageEnabled('gate'), reduction: Math.round(Number(state.gate.params[0].value)) } }) };
+      return { line: plan.lines.join('; '), result: live(plan.lines, { gate: { on: U.stageEnabled('gate'), reduction: gateReduction() } }) };
     },
     async set_cab_tone(a) {
       const plan = planCabTone(a);

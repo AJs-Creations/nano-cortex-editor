@@ -227,7 +227,9 @@ straight away; **Save** keeps it.
 - **Double-click** to reset it to its default.
 - **Click the value** below it to type an exact number, then press Enter.
 
-**Gate.** The adaptive noise gate at the input. One knob, **Reduction**, plus the On switch.
+**Gate.** The adaptive noise gate at the input. One knob, **Reduction**, plus the On switch. A preset set up in the
+official app can hold a gate amount outside the range this editor knows. The knob then shows the pedal's own value, such
+as "raw 82", with a note, and the preset keeps its amount until you set a new one here.
 
 ![The gate inspector with the Reduction knob](images/inspector-gate.png)
 

@@ -1502,6 +1502,69 @@ async function run() {
   await frame();
   check('gate reduction is read from the state dump (field 53)', (await js('state.gate.params[0].value')) === 70, String(await js('state.gate.params[0].value')));
   check('gate on is read from the state dump (field 54 absent)', await js('state.gate.on === true'));
+  // A gate amount outside the 0–100 % this editor knows (device values 108–208). The official app writes such values
+  // (docs/TRACE-2026-10-09.md §2.12: 53–82), so the last preset's percentage must not stay on screen or be reported.
+  // raw null leaves field 53 out, as protobuf does for 0; field 56 (tempo) after it shows the dump is whole.
+  const gateDump = async (raw, { later = true } = {}) => {
+    await js(`(() => {
+      const raw = ${JSON.stringify(raw)};
+      state.stateBytes = [0x08, 1, 0x18, 0x7F, 0x48, 3, ...(raw === null ? [] : [0xAD, 0x03, ...float32LE(raw / 255)]), ...(${later} ? [0xC5, 0x03, ...float32LE(120)] : [])];
+      parseBufferedCurrentState();
+    })()`);
+    await frame();
+  };
+  const gateSeen = () => js(`({ percent: NanoLive.gate?.percent, raw: NanoLive.gate?.raw, knob: document.querySelector('[data-fk="gate-red"] .val').textContent,
+    note: (document.querySelector('[data-fk="gate-unknown"]') || {}).textContent || '', chain: document.querySelector('[data-fk="node-gate"]').textContent,
+    fits: (s => s.scrollWidth <= s.clientWidth)(document.querySelector('[data-fk="node-gate"] .sub')) })`);
+  const selectedBeforeGate = await js('__ui.selected');
+  await js('__ui.selected = "gate"; render()'); await frame();
+  await gateDump(178);
+  let g = await gateSeen();
+  check('gate 178 on the pedal is 70 %', g.percent === 70 && g.raw === 178 && g.knob === '70%' && g.note === '' && /Reduction 70%/.test(g.chain), JSON.stringify(g));
+  await gateDump(82);
+  g = await gateSeen();
+  check('a gate value below the known range replaces the last preset’s percentage and keeps the device value', g.percent === null && g.raw === 82, JSON.stringify(g));
+  check('… and is shown as outside the known range, not as a percentage', g.knob === 'raw 82' && /outside/.test(g.note) && /82/.test(g.note) && /Reduction \?/.test(g.chain) && g.fits && !/%/.test(g.knob), JSON.stringify(g));
+  await shot('08b-gate-unknown');
+  await gateDump(230);
+  g = await gateSeen();
+  check('a gate value above the known range does the same', g.percent === null && g.raw === 230 && g.knob === 'raw 230', JSON.stringify(g));
+  await gateDump(178); await gateDump(null);
+  g = await gateSeen();
+  check('a left-out gate field is device value 0, not the last preset’s percentage', g.percent === null && g.raw === 0, JSON.stringify(g));
+  await gateDump(178); await gateDump(null, { later: false });
+  g = await gateSeen();
+  check('a dump that ends before the gate field leaves the amount unknown', g.percent === null && g.raw === null && /did not report/.test(g.note), JSON.stringify(g));
+  await gateDump(108);
+  g = await gateSeen();
+  check('the ends of the known range are percentages: 108 is 0 %', g.percent === 0 && g.raw === 108 && g.knob === '0%' && g.note === '', JSON.stringify(g));
+  await gateDump(208);
+  g = await gateSeen();
+  check('… and 208 is 100 %', g.percent === 100 && g.raw === 208 && g.knob === '100%', JSON.stringify(g));
+  await gateDump(178); await rxLiveParameter(0x0B, 82); await frame();
+  g = await gateSeen();
+  check('a gate knob report outside the known range is kept as it is, not shown as 0 %', g.percent === null && g.raw === 82 && g.knob === 'raw 82', JSON.stringify(g));
+  await rxLiveParameter(0x0B, 158); await frame();
+  g = await gateSeen();
+  check('… and a report inside it is a percentage again', g.percent === 50 && g.raw === 158 && g.knob === '50%' && g.note === '', JSON.stringify(g));
+  // The knob rests at an end while the amount is unknown: opening and leaving its field must send nothing, and picking
+  // that very end must still send.
+  if (!(await js('state.gate.on'))) { await js('state.gate.on = true; render()'); await frame(); }
+  await gateDump(82);
+  n0 = await mark();
+  await click('[data-fk="gate-red"] .val');
+  check('the value field opens empty for an unknown gate amount', (await js('document.querySelector("[data-fk=gate-red] input").value')) === '');
+  await js('document.querySelector("[data-fk=gate-red] input").blur()'); await settle(); await frame();
+  g = await gateSeen();
+  check('leaving it sends nothing and keeps the device value', (await txSince(n0)).length === 0 && g.raw === 82, JSON.stringify([await txSince(n0), g]));
+  n0 = await mark();
+  await click('[data-fk="gate-red"] .val');
+  await type('0'); await key('Return');
+  tx = await txWait(n0);
+  g = await gateSeen();
+  check('typing 0 % sends one write and the amount is known', tx.length === 1 && /^TX Gate reduction 0%/.test(tx[0]) && g.percent === 0 && g.knob === '0%' && g.note === '', JSON.stringify([tx, g]));
+  await gateDump(178);
+  await js(`__ui.selected = ${JSON.stringify(selectedBeforeGate)}; render()`); await frame();
   await js('state.stateBytes = Array.from(bytesFromHex("08 01 18 7F 20 7F 28 7F 30 7F 38 7F 40 36 48 03 C2 01 05 32 2E 33 2E 30 AD 03 B3 B2 32 3F")); parseBufferedCurrentState()'); await frame();
   check('firmware is read from the state dump (field 24)', (await js('state.firmware')) === '2.3.0', String(await js('state.firmware')));
   await js('state.firmware = "2.2.1"; render()');
@@ -4225,6 +4288,12 @@ async function run() {
     check('set_amp volume_db -3 → the capture volume packet', s.tx.length === 1 && s.tx[0] === 'TX Capture volume -3.0 dB: ' + hexOf([0x0A, 0xC0, 0x18, 0x0A, 0x20, ...varint(112), 0x28, 0x00, 0x1A, 0, 0, 0]), JSON.stringify(s.tx));
     s = await single('set_gate', { reduction: 55 });
     check('set_gate reduction 55 → one packet (55 + 108)', s.tx.length === 1 && s.tx[0] === 'TX Gate reduction 55%: ' + hexOf([0x0B, 0xC0, 0x18, 0x0B, 0x20, ...varint(163), 0x28, 0x00, 0x1A, 0, 0, 0]) && s.res.data.gate.reduction === 55, JSON.stringify(s.tx));
+    // The pedal's gate knob leaves the range this editor knows: unknown for the assistant, never a percentage.
+    await rxLiveParameter(0x0B, 82); await frame();
+    const oddGate = (await mc.call('get_current_preset')).data.gate;
+    check('get_current_preset: a gate amount outside the known range is null', oddGate.reduction === null && typeof oddGate.on === 'boolean', JSON.stringify(oddGate));
+    await rxLiveParameter(0x0B, 163); await frame();
+    check('… and a number again once it is known', (await mc.call('get_current_preset')).data.gate.reduction === 55);
     s = await single('set_effect_param', { slot: 'post3', param: mixSpec.name, value: mixValue + (mixSpec.max - mixSpec.min) / 10 });
     check('set_effect_param → one parameter packet for that slot and index', s.tx.length === 1 && new RegExp('^TX Post FX 3 param ' + mixSpec.name + '=.*: 0F C0 08 01 18 04 20 ' + hexOf([mixIndex]) + ' 2D ([0-9A-F]{2} ){4}63 00 00 00$').test(s.tx[0]) && s.res.data.param === mixSpec.name, JSON.stringify(s));
     s = await single('set_effect', { slot: 'post3', on: false });

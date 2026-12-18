@@ -54,6 +54,42 @@
     };
   }
 
+  // ------------------------------------------------------------------ gate amount
+  // The pedal holds the gate's Reduction as one byte. This editor knows 108–208 as 0–100 %, but the official app has
+  // written lower values (docs/TRACE-2026-10-09.md §2.12: 53–82), so the true scale is open until it is measured on a
+  // pedal. A byte outside the known range is kept as it is and is never turned into a percentage: `percent` is null
+  // then, `raw` the byte, and the knob only rests at the nearer end. Every write to the amount goes through here, so
+  // the percentage of an earlier preset can't stay behind.
+  const GATE_RAW_MIN = 108, GATE_RAW_MAX = 208;
+  const gate = {
+    get percent() { return state.gate.outside ? null : Number(state.gate.params[0].value); },
+    get raw() { return state.gate.outside ? state.gate.outside.raw : Math.round(Number(state.gate.params[0].value)) + GATE_RAW_MIN; },
+    // What the pedal reported: a byte, or null when it could not be read. True when the amount changed.
+    setRaw(raw) {
+      const known = raw !== null && raw >= GATE_RAW_MIN && raw <= GATE_RAW_MAX;
+      if (known) return gate.setPercent(raw - GATE_RAW_MIN);
+      if (state.gate.outside && state.gate.outside.raw === raw) return false;
+      state.gate.outside = { raw };
+      state.gate.params[0].value = raw !== null && raw > GATE_RAW_MAX ? 100 : 0;
+      return true;
+    },
+    // An amount this editor chose (or the expression pedal's position in its assigned range), 0–100 %.
+    setPercent(value) {
+      if (!state.gate.outside && state.gate.params[0].value === value) return false;
+      state.gate.outside = null;
+      state.gate.params[0].value = value;
+      return true;
+    },
+    // Field 53 of a state dump, a float holding raw / 255. Protobuf leaves a zero out and writes fields in order, so a
+    // missing field 53 is 0 when a later field is there; otherwise the dump ended early and the amount is unknown.
+    setFromDump(fields) {
+      const entry = field(fields, 53);
+      if (!entry) return gate.setRaw(Object.keys(fields).some(n => Number(n) > 53) ? 0 : null);
+      const v = fixed32(entry);
+      return gate.setRaw(v === null ? null : Math.round(v * 255));
+    },
+  };
+
   // ------------------------------------------------------------------ state reads
   // The core reads the current preset with one request and a streamed reply (parseBufferedCurrentState). Count the
   // reads that complete, so a caller can wait for "a read that started after X" instead of guessing from timers.
@@ -178,7 +214,7 @@
       } else if (target.key === 'level') {
         set(() => state.captureVolumeDb, (v) => { state.captureVolumeDb = v; }, captureRawToDb(Math.round(n * 255)));
       } else if (target.key === 'gate' && state.gate.params[0]) {
-        set(() => state.gate.params[0].value, (v) => { state.gate.params[0].value = v; }, Math.round(n * 100));
+        if (gate.setPercent(Math.round(n * 100))) changed = true;
       }
     }
     for (const target of EXP_BYPASS) {
@@ -279,7 +315,7 @@
     let changed = false;
     if (kind === 'amp') { if (state.amp[key] !== raw) { state.amp[key] = raw; changed = true; } }
     else if (kind === 'capture') { const db = captureRawToDb(raw); if (state.captureVolumeDb !== db) { state.captureVolumeDb = db; changed = true; } }
-    else { const r = clamp(raw - 108, 0, 100); if (state.gate.params[0].value !== r) { state.gate.params[0].value = r; changed = true; } }   // gate: see the reduction read-back in ui.js
+    else if (gate.setRaw(raw)) changed = true;
     if (changed) render();
     return true;
   }
@@ -364,7 +400,7 @@
   }
 
   window.NanoLive = {
-    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes,
+    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes, gate,
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,
