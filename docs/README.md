@@ -13,6 +13,8 @@
 - [TRACE-2026-10-09.md](TRACE-2026-10-09.md): a message-by-message write-up of one recorded phone-app session.
 - [OFFICIAL-APP-GAP.md](OFFICIAL-APP-GAP.md): what the official app can do that the editors can't yet, and how to
   trace the rest.
+- [`../format/FORMAT.md`](../format/FORMAT.md): the preset file format both editors share (draft): the schemas, the
+  effect table, examples and the test cases.
 - [`../editor/README.md`](../editor/README.md): the vendored upstream community editor and how to update it.
 - [`../CONTRIBUTING.md`](../CONTRIBUTING.md): branches, tests and the hardware rules.
 
