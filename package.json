@@ -20,9 +20,11 @@
     "start": "npm run build:core && node scripts/run-electron.js .",
     "dist": "npm run build:core && npm run build:icon && electron-builder --mac --arm64 --x64",
     "dist:linux": "npm run build:core && electron-builder --linux --x64 --arm64",
+    "build:effects": "node scripts/build-effects.js",
     "build:preview": "node scripts/build-core.js && node scripts/build-preview.js",
     "test:ux": "npm run build:core && node scripts/run-electron.js test/ux-test.js",
     "test:mcp": "node mcp/conformance.js",
+    "test:format": "node scripts/build-effects.js --check && node test/format-test.js",
     "build:icon": "node scripts/run-electron.js scripts/build-icon.js",
     "docs:screenshots": "npm run build:core && node scripts/run-electron.js scripts/docs-screenshots.js && python3 scripts/docs-images.py"
   },
