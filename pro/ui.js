@@ -318,8 +318,8 @@
 
   function stageInfo(key) {
     if (key === 'gate') {
-      const r = state.gate.params[0];
-      return { on: stageEnabled(key), model: 'Noise gate', sub: 'Reduction ' + Math.round(r.value) + '%', canToggle: true };
+      const pct = NanoLive.gate.percent;
+      return { on: stageEnabled(key), model: 'Noise gate', sub: 'Reduction ' + (pct === null ? '?' : Math.round(pct) + '%'), canToggle: true };
     }
     if (key === 'capture') {
       const slot = activeCaptureSlot();
@@ -1749,21 +1749,25 @@
   // Edits on their way to the pedal. Its dirty report (115) comes after an edit lands, so a prompt right after an
   // edit would see a clean preset: an edit write queued or in flight, or sent less than 300 ms ago with no 115 since,
   // counts as unsaved for the "Save changes to …?" prompts (isDirtyNow). The mark in the header stays the pedal's.
-  const EDIT_WRITE_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);   // knobs, slots, bypass, expression, cab, FX, models
   const editWrites = { inFlight: 0, lastSentAt: 0, lastReportAt: 0 };
   const isEditWrite = (p) => {
     const type = p && p.length >= 6 ? frameType(p) : null;
-    return EDIT_WRITE_TYPES.has(type) || (type === TEMPO_MSG && p[2] === 0x18 && p[3] === 0);   // tempo: the preset's, not the live one
+    return NanoLive.EDIT_TYPES.has(type) || (type === TEMPO_MSG && p[2] === 0x18 && p[3] === 0);   // tempo: the preset's, not the live one
   };
+  // While an assistant's edit runs: the outcome of every edit write it makes (true = the pedal took it).
+  let trackedWrites = null;
+  function trackEditWrites() { const list = trackedWrites = []; return () => { trackedWrites = null; return Promise.all(list); }; }
   const coreWriteC304 = window.writeC304;
   window.writeC304 = function (label, payload) {
     if (!isEditWrite(payload)) return coreWriteC304.apply(this, arguments);
     editWrites.inFlight++;
-    return coreWriteC304.apply(this, arguments).then((ok) => {
+    const written = coreWriteC304.apply(this, arguments).then((ok) => {
       editWrites.inFlight--;
       if (ok) editWrites.lastSentAt = Date.now();
       return ok;
     });
+    if (trackedWrites) trackedWrites.push(written);
+    return written;
   };
   const coreTypedForDirty = window.handleTypedMessage;
   window.handleTypedMessage = function (data) {
@@ -3424,7 +3428,8 @@
   };
 
   // Gate reduction read-back (verified on the pedal 2026-10-08): the state dump's
-  // field 53 is a float32 holding (percent + 108) / 255. Upstream doesn't read it.
+  // field 53 is a float32 holding (percent + 108) / 255. Upstream doesn't read it. Values outside that range are kept
+  // as they are (NanoLive.gate).
   //
   // Library-referenced capture/cab (hardware, 2026-10-08): field 11 (capture position) or field 12 (cab slot)
   // reads 6, one past the range, when the preset plays the item straight from the library. Upstream turns that
@@ -3464,8 +3469,8 @@
         if (state.captureVolumeDb !== entry.value) { state.captureVolumeDb = entry.value; changed = true; }
       } else if (['gain', 'bass', 'mid', 'treble'].includes(entry.key)) {
         if (state.amp[entry.key] !== entry.value) { state.amp[entry.key] = entry.value; changed = true; }
-      } else if (entry.key === 'gate' && state.gate.params[0] && state.gate.params[0].value !== entry.value) {
-        state.gate.params[0].value = entry.value; changed = true;
+      } else if (entry.key === 'gate') {
+        if (NanoLive.gate.setPercent(entry.value)) changed = true;
       } else if (state.blocks[entry.key]) {
         const param = NanoLive.expressionAmountParam(state.blocks[entry.key]);
         if (param && param.value !== entry.value) { param.value = entry.value; changed = true; }
@@ -3533,14 +3538,8 @@
       const all = parseProtoFields(bytes);
       const fw = all[24] && all[24][0] && all[24][0].wire === 2 ? new TextDecoder().decode(Uint8Array.from(all[24][0].raw)).trim() : '';
       if (/^\d+\.\d+/.test(fw)) state.firmware = fw; // field 24: firmware version string
-      const f = all[53];
-      const raw = f && f[0] && f[0].wire === 5 ? f[0].raw : null;
-      if (raw) {
-        const v = new DataView(Uint8Array.from(raw).buffer).getFloat32(0, true);
-        const pct = Math.round(v * 255) - 108;
-        if (pct >= 0 && pct <= 100) { state.gate.params[0].value = pct; render(); }
-      }
-    } catch { /* leave the gate knob as it was */ }
+      if (bytes.length && NanoLive.gate.setFromDump(all)) render();
+    } catch { if (bytes.length && NanoLive.gate.setRaw(null)) render(); }   // unreadable: not the last preset's amount
     try { tempoFromDump(parseProtoFields(bytes)); } catch { /* keep the tempo shown */ }
     followExp();   // a new preset (app, footswitch) or a fresh connection: read its expression assignments
     // After a preset load or a save the dump is the new reference: local edits of expression targets are in it.
@@ -4587,7 +4586,7 @@
       fmt: (v) => paramDisplayValue({ ...p, value: v }),
       live: (v) => { p.value = v; noteExpressionLocalOverride(key, 'param', p); },
       send: (v) => { p.value = v; setFXParam(key, p); },
-      commit: (v) => { p.value = v; render(); },
+      commit: () => render(),
     });
   }
 
@@ -4605,7 +4604,7 @@
         parse: (str) => (parseFloat(str) / 100) * 255,
         live: (v) => { state.amp[k] = v; noteExpressionLocalOverride(k, 'range', v); },
         send: (v) => { state.amp[k] = Math.round(v); setAmpKnob(k, state.amp[k]); },
-        commit: (v) => { state.amp[k] = Math.round(v); render(); },
+        commit: () => render(),
       }));
     });
     amp.append(knobControl({
@@ -4615,7 +4614,7 @@
       fmt: (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB',
       live: (v) => { state.captureVolumeDb = v; noteExpressionLocalOverride('level', 'range', v); },
       send: (v) => { state.captureVolumeDb = v; setCaptureVolumeDb(v); },
-      commit: (v) => { state.captureVolumeDb = v; render(); },
+      commit: () => render(),
     }));
     out.push(el('div', { class: 'section' }, el('h3', { text: 'Amp' }), amp));
 
@@ -4770,19 +4769,24 @@
   }
 
   function inspGate(s) {
-    const p = state.gate.params[0];
+    const gate = NanoLive.gate, raw = gate.raw;
+    const unknown = () => gate.percent === null;
     return [
       head(s, [], bypassSwitch('gate', state.gate.on)),
       el('div', { class: 'section' },
         el('p', { class: 'note', text: 'The adaptive gate sits at the input, before everything else in the chain.' }),
+        unknown() ? el('p', { class: 'note', dataset: { fk: 'gate-unknown' }, text: raw === null
+          ? 'The pedal did not report this preset\u2019s gate amount. The preset keeps it until you set a new one here.'
+          : 'This preset\u2019s gate amount (' + raw + ' on the pedal) is outside the range this editor knows (108\u2013208 for 0\u2013100%), so it can\u2019t be shown as a percentage. The preset keeps it until you set a new one here.' }) : null,
         el('div', { class: 'params' }, knobControl({
           fk: 'gate-red', label: 'Reduction', color: s.color, locked: !state.gate.on, lockedTip: 'Gate is off',
           min: 0, max: 100, step: 1, defaultValue: 50,
-          get: () => Number(p.value),
-          fmt: (v) => Math.round(v) + '%',
-          live: (v) => { p.value = v; noteExpressionLocalOverride('gate', 'range', v); },
-          send: (v) => { p.value = Math.round(v); setGateReduction(p.value); },
-          commit: (v) => { p.value = Math.round(v); render(); },
+          get: () => Number(state.gate.params[0].value),
+          unknown,
+          fmt: (v) => unknown() ? (gate.raw === null ? '?' : 'raw ' + gate.raw) : Math.round(v) + '%',
+          live: (v) => { gate.setPercent(v); noteExpressionLocalOverride('gate', 'range', v); },
+          send: (v) => { gate.setPercent(Math.round(v)); setGateReduction(Math.round(v)); },
+          commit: () => render(),
         }))),
     ];
   }
@@ -5008,6 +5012,11 @@
     let val = el('div', { class: 'val' });
     root.append(label, svg, val);
 
+    // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it. One
+    // drawn while a preset loads still shows the last one's value, so nothing may start from it: the read redraws it.
+    const preset = NanoLive.presetToken(), read = NanoLive.presetSettled();
+    const late = () => !read || NanoLive.presetToken() !== preset;
+
     let current = snap(o.get());
     const draw = () => {
       const n = toNorm(current);
@@ -5028,11 +5037,14 @@
 
     // `send` is deliberately separate from `commit`: live controls can write every
     // snapped value through the coalescing BLE queue without rebuilding the inspector
-    // during a drag. Expression-assignment knobs omit `send` because their type-62
+    // during a drag. `commit` runs a moment later, so it must not set the value again: the pedal may have reported a
+    // newer one by then. Expression-assignment knobs omit `send` because their type-62
     // message replaces the whole assignment set and should still be committed once.
     const setLive = (v, force = false) => {
+      if (late()) { if (!read) toast('This preset is still being read from the pedal.'); render(); return false; }
       const next = snap(v);
-      if (!force && next === current) return false;
+      // `unknown`: the knob only rests here, its value isn't the pedal's, so choosing this very value is a change too.
+      if (!force && next === current && !(o.unknown && o.unknown())) return false;
       current = next;
       o.live && o.live(current);
       draw();
@@ -5046,6 +5058,7 @@
       pendingCommit = null;
       if (!changedSinceCommit) return;
       changedSinceCommit = false;
+      if (late()) { render(); return; }
       o.commit(current);
     };
     const commitSoon = () => {
@@ -5124,17 +5137,19 @@
     function startEdit() {
       if (val.tagName === 'INPUT') return;
       ui.editing = true;
-      const input = el('input', { class: 'val', value: o.fmt(current).replace(/[^0-9.+\-k]/gi, ''), 'aria-label': o.label + ' value' });
+      const input = el('input', { class: 'val', value: o.unknown && o.unknown() ? '' : o.fmt(current).replace(/[^0-9.+\-k]/gi, ''), 'aria-label': o.label + ' value' });
       val.replaceWith(input);
       val = input;
       input.focus();
       input.select();
-      let done = false;
+      let done = false, typed = false;
+      input.addEventListener('input', () => { typed = true; });
       const finish = (apply) => {
         if (done) return;
         done = true;
         ui.editing = false;
-        if (apply) {
+        if (!late()) current = snap(o.get());   // what the pedal reported while the field was open
+        if (apply && typed) {
           const parsed = o.parse ? o.parse(input.value) : parseFloat(input.value);
           if (Number.isFinite(parsed)) { if (setLive(parsed)) changedSinceCommit = true; commitNow(); }
         }
@@ -6389,7 +6404,7 @@
     const reply = (frame) => setTimeout(() => handleTypedMessage(frame), 30);
     const notify = (frame) => setTimeout(() => window.onC305({ target: { value: { buffer: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) } } }), 30);
     const reassemble = NanoTransfer.makeReassembler();
-    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, dropStateReads, quiet115, writeDelay
+    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, dropStateReads, quiet115, writeDelay, refuseWrite
     // A capture audition on the (demo) pedal. While it plays, a state read reports the previewed capture as the current
     // one, as the pedal does; after the stop the next read reports the preset's own capture again.
     const audition = { capture: '', presetCapture: null };
@@ -6641,7 +6656,7 @@
         cab: { on: state.cabIR.on, slot: activeIRSlot() || state.cabIR.lastActiveSlot || 1, lib: state.cabIR.fromLibrary ? state.currentIR.shortName : '', mic: state.cabIR.mic, pos: state.cabIR.position,
           level: state.cabIR.levelDb, hp: state.cabIR.highPassHz, lp: state.cabIR.lowPassHz },
         amp: { ...state.amp },
-        gate: { on: state.gate.on, r: state.gate.params[0].value },
+        gate: { on: state.gate.on, raw: NanoLive.gate.raw },
         tempo: tempoBuf,
       });
     }
@@ -6653,7 +6668,7 @@
       if (s.cab.lib) pickLibraryIR(s.cab.lib); else pickIR(s.cab.slot);
       Object.assign(state.cabIR, { on: s.cab.on, mic: s.cab.mic, position: s.cab.pos, levelDb: s.cab.level, highPassHz: s.cab.hp, lowPassHz: s.cab.lp });
       Object.assign(state.amp, s.amp);
-      state.gate.on = s.gate.on; state.gate.params[0].value = s.gate.r;
+      state.gate.on = s.gate.on; NanoLive.gate.setRaw(s.gate.raw);
       tempoBuf = s.tempo || 120;
     }
     function fromPreset(n) {
@@ -6681,7 +6696,7 @@
       state.captureVolumeDb = n % 3 === 0 ? -2.5 : 0;
       if (p.libCab) pickLibraryIR(p.libCab); else pickIR(p.ir);
       Object.assign(state.cabIR, { mic: p.libCab ? 'Dynamic 57' : IRS[p.ir - 1].split('/')[1], position: (n % 6) + 1, levelDb: 0, highPassHz: 80, lowPassHz: 9000 });
-      state.gate.on = p.gate[0]; state.gate.params[0].value = p.gate[1];
+      state.gate.on = p.gate[0]; NanoLive.gate.setPercent(p.gate[1]);
       tempoBuf = TEMPOS[(n - 1) % TEMPOS.length];
     }
     function pickCapture(i) {
@@ -6730,12 +6745,14 @@
       CAPTURES.forEach((c, i) => state.captureNames.set(i + 1, c));
       IRS.forEach((_, i) => state.irNames.set(i + 1, IR_NAME(i + 1)));
       // Test hook: hooks.writeDelay (ms) keeps each write in flight that long.
-      state.c304 = { writeValueWithResponse: async (bytes) => { onWrite(bytes); if (hooks.writeDelay) await new Promise(r => setTimeout(r, hooks.writeDelay)); } };
+      // hooks.refuseWrite: a write whose label starts with it fails.
+      state.c304 = { writeValueWithResponse: async (bytes) => { if (hooks.refuseWrite && (window.__ui.logs.at(-1) || { text: '' }).text.startsWith('TX ' + hooks.refuseWrite)) throw new Error('refused by the test'); onWrite(bytes); if (hooks.writeDelay) await new Promise(r => setTimeout(r, hooks.writeDelay)); } };
       state.firmware = DEMO_FW;
       origWait = window.waitForPresetState;
       window.waitForPresetState = async () => true; // no state read-back without a pedal
       state.connected = true;
       state.selectedPreset = 2;
+      NanoLive.presetKnown();
       fromPreset(2);
       reportFxModels();
       applyStateDump();
@@ -6778,7 +6795,7 @@
   // through the real packet builders (and demo mode answers them). Nothing here runs code or sends raw packets.
   function setStageOn(key, on) {   // the bypass switch, set to a value instead of toggled (toggleStage)
     on = Boolean(on);
-    if (stageEnabled(key) === on) return Promise.resolve(false);
+    if (stageEnabled(key) === on) return Promise.resolve(true);   // nothing to send
     setStageEnabled(key, on);
     noteExpressionLocalOverride(key, 'bypass', on);
     queueStageEnabled(key, on);
@@ -6798,7 +6815,7 @@
     ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, PRESET_UNKNOWN,
     presetName, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
     isDirtyNow, stageEnabled, sameName, auditioning, irAuditioning, fwAtLeast23, clampTempo,
-    setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
+    trackEditWrites, setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
     setTempo: (bpm) => tempoCommit(bpm),
     // The pedal's tempo range (NanOS 2.3+: 40–240 with decimals; before: 30–300 whole BPM), and whether an external
     // MIDI clock sets the tempo (then the pedal ignores tempo writes).

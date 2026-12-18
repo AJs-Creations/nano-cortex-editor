@@ -2,6 +2,22 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.3.1 — unreleased
+
+### Fixed
+
+- **Gate:** when a preset's gate amount is outside the range the editor knows, the Reduction knob no longer keeps
+  showing the previous preset's percentage. It shows the pedal's own value (for example "raw 82") with a note, and
+  nothing changes on the pedal until you set a new amount. AI assistants get `null` for such an amount.
+- **Knobs:** opening a value field and leaving it without typing never sends anything, whatever the pedal reports
+  meanwhile. A knob that settles no longer puts its value back over a newer one from the pedal, and an edit still under
+  way when another preset loads is dropped instead of landing on that preset. Until the new preset has been read, a
+  knob doesn't move: it would start from the last preset's value. **Refresh** reads the same preset again and
+  drops nothing.
+- **AI assistants:** `get_current_preset` and edits wait until a preset that is loading has been read, instead of using
+  the last preset's amounts. An edit only goes to the preset the pedal was on when it was asked for, and when the pedal
+  changes presets halfway, the assistant is told what was and was not sent.
+
 ## 1.3.0 — 2026-11-24
 
 ### Added

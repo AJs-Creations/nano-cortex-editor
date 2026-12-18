@@ -54,6 +54,75 @@
     };
   }
 
+  // ------------------------------------------------------------------ gate amount
+  // The pedal holds the gate's Reduction as one byte. This editor knows 108–208 as 0–100 %, but the official app has
+  // written lower values (docs/TRACE-2026-10-09.md §2.12: 53–82), so the true scale is open until it is measured on a
+  // pedal. A byte outside the known range is kept as it is and is never turned into a percentage: `percent` is null
+  // then, `raw` the byte, and the knob only rests at the nearer end. Every write to the amount goes through here, so
+  // the percentage of an earlier preset can't stay behind.
+  const GATE_RAW_MIN = 108, GATE_RAW_MAX = 208;
+  const gate = {
+    get percent() { return state.gate.outside ? null : Number(state.gate.params[0].value); },
+    get raw() { return state.gate.outside ? state.gate.outside.raw : Math.round(Number(state.gate.params[0].value)) + GATE_RAW_MIN; },
+    // What the pedal reported: a byte, or null when it could not be read. True when the amount changed.
+    setRaw(raw) {
+      const known = raw !== null && raw >= GATE_RAW_MIN && raw <= GATE_RAW_MAX;
+      if (known) return gate.setPercent(raw - GATE_RAW_MIN);
+      if (state.gate.outside && state.gate.outside.raw === raw) return false;
+      state.gate.outside = { raw };
+      state.gate.params[0].value = raw !== null && raw > GATE_RAW_MAX ? 100 : 0;
+      return true;
+    },
+    // An amount this editor chose (or the expression pedal's position in its assigned range), 0–100 %.
+    setPercent(value) {
+      if (!state.gate.outside && state.gate.params[0].value === value) return false;
+      state.gate.outside = null;
+      state.gate.params[0].value = value;
+      return true;
+    },
+    // Field 53 of a state dump, a float holding raw / 255. Protobuf leaves a zero out and writes fields in order, so a
+    // missing field 53 is 0 when a later field is there; otherwise the dump ended early and the amount is unknown.
+    setFromDump(fields) {
+      const entry = field(fields, 53);
+      if (!entry) return gate.setRaw(Object.keys(fields).some(n => Number(n) > 53) ? 0 : null);
+      const v = fixed32(entry);
+      return gate.setRaw(v === null ? null : Math.round(v * 255));
+    },
+  };
+
+  // ------------------------------------------------------------------ which preset the values belong to
+  // From the moment a preset change starts (here or on the pedal) until its state has been read, the amounts in `state`
+  // are the old preset's. `presetToken` is a number that grows with every load, so an edit begun before one can tell that
+  // it is late; null before the first read of a connection, when nothing is known. `presetSettled` is false until a read
+  // that was asked for after the change has completed.
+  let presetLoads = 1, known = false, loadedPreset = 0, selecting = 0, pedalChanged = false;
+  let awaited = { load: true, asked: false };
+  const presetToken = () => (known ? presetLoads : null);
+  const presetSettled = () => state.connected && !awaited.load && !(state.stateMode === 'metadata' && !state.protocol.metadataLoaded);
+  const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; };
+  const presetKnown = () => { awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
+  // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models.
+  const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 95, 99, 136]);
+  // Queued knob writes (edits with a coalescing key) were made for the preset that is gone. Others with a key stay, such
+  // as the one that closes the pedal's tempo screen.
+  function dropQueuedEdits() {
+    for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
+      if (!gattWriteQueue[i].key || !EDIT_TYPES.has(frameType(gattWriteQueue[i].payload))) continue;
+      const [job] = gattWriteQueue.splice(i, 1);
+      log('Not sent, the preset changed: ' + job.label);
+      job.waiters.forEach(resolve => resolve(false));
+    }
+  }
+  const coreSelectPreset = window.selectPreset;
+  window.selectPreset = function () {
+    if (!state.connected) return coreSelectPreset.apply(this, arguments);
+    noteLoadStarted();   // the core begins the load only once the pedal has taken the write
+    selecting++;
+    const done = coreSelectPreset.apply(this, arguments);
+    loadedPreset = state.selectedPreset;   // the core has set it by now
+    return Promise.resolve(done).finally(() => { selecting--; });
+  };
+
   // ------------------------------------------------------------------ state reads
   // The core reads the current preset with one request and a streamed reply (parseBufferedCurrentState). Count the
   // reads that complete, so a caller can wait for "a read that started after X" instead of guessing from timers.
@@ -67,6 +136,11 @@
   };
   function noteStateRead() {
     stateReads++;
+    if (awaited.asked) awaited.load = false;
+    if (!awaited.load) {
+      if (known && state.selectedPreset !== loadedPreset) { presetLoads++; dropQueuedEdits(); }   // the pedal is on another one than it last said
+      presetKnown();
+    }
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
   }
 
@@ -115,6 +189,7 @@
   const coreRequestState = window.requestCurrentPresetState;
   window.requestCurrentPresetState = function () {
     cancelStateRefresh();   // this read covers it
+    awaited.asked = true;
     return coreRequestState.apply(this, arguments);
   };
 
@@ -178,7 +253,7 @@
       } else if (target.key === 'level') {
         set(() => state.captureVolumeDb, (v) => { state.captureVolumeDb = v; }, captureRawToDb(Math.round(n * 255)));
       } else if (target.key === 'gate' && state.gate.params[0]) {
-        set(() => state.gate.params[0].value, (v) => { state.gate.params[0].value = v; }, Math.round(n * 100));
+        if (gate.setPercent(Math.round(n * 100))) changed = true;
       }
     }
     for (const target of EXP_BYPASS) {
@@ -243,6 +318,11 @@
   window.beginPresetLoad = function () {
     cancelExpression();
     cancelStateRefresh();
+    // A change: the one selectPreset announced, or one the pedal reported. Anything else (Refresh, reading the list again)
+    // reads the same preset once more: its edits stay, and noteStateRead sees it if the pedal is on another one after all.
+    if (selecting && state.selectedPreset === loadedPreset) { awaited = { load: true, asked: false }; dropQueuedEdits(); }
+    else if (selecting || pedalChanged) { noteLoadStarted(); dropQueuedEdits(); }
+    else if (awaited.load) awaited.asked = false;
     return coreBeginPresetLoad.apply(this, arguments);
   };
   // The assignments arrive after the state: show the position the pedal already reported.
@@ -279,7 +359,7 @@
     let changed = false;
     if (kind === 'amp') { if (state.amp[key] !== raw) { state.amp[key] = raw; changed = true; } }
     else if (kind === 'capture') { const db = captureRawToDb(raw); if (state.captureVolumeDb !== db) { state.captureVolumeDb = db; changed = true; } }
-    else { const r = clamp(raw - 108, 0, 100); if (state.gate.params[0].value !== r) { state.gate.params[0].value = r; changed = true; } }   // gate: see the reduction read-back in ui.js
+    else if (gate.setRaw(raw)) changed = true;
     if (changed) render();
     return true;
   }
@@ -353,7 +433,8 @@
         return true;
       }
     } catch (err) { log('ERROR: live report ' + type + ': ' + err.message); return true; }
-    return coreTyped.apply(this, arguments);
+    pedalChanged = type === MSG.SetPresetSlotsRequest;
+    try { return coreTyped.apply(this, arguments); } finally { pedalChanged = false; }
   };
 
   // Disconnect (or demo stop): drop every timer and what the pedal last reported.
@@ -361,10 +442,13 @@
     cancelStateRefresh();
     cancelExpression();
     recentFXParam = null;
+    noteLoadStarted();
+    known = false;
   }
 
   window.NanoLive = {
-    MSG: LIVE_MSG, hooks, exactBytes, withExactBytes,
+    MSG: LIVE_MSG, EDIT_TYPES, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
+    presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,
