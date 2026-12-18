@@ -1857,6 +1857,174 @@ async function run() {
   await js('void __nanoAgentUI.doSave(); 0');
   await checkSoon('… and the next Save works', async () => /^TX save preset/.test((await actionWrites(n0))[0] || ''), async () => JSON.stringify([await actionWrites(n0), await toastText()]));
   await settle();
+  // Every kind of edit, at every point while a save waits: it is either sent before the save, or what follows the save (which
+  // would drop it) does not happen. And it is never lost. `tx`: the edit's own write in the log.
+  const LATE_KINDS = [
+    ['an amp knob', `setAmpKnob('gain', 99)`, '^Amp gain'],
+    ['the capture volume', `setCaptureVolumeDb(-7)`, '^Capture volume'],
+    ['the gate amount', `setGateReduction(44)`, '^Gate reduction'],
+    ['a capture slot', `__nanoAgentUI.pickCaptureSlot(state.capture.selectedSlot === 3 ? 4 : 3)`, 'capture change'],
+    ['a cab slot', `__nanoAgentUI.pickCabSlot(state.cabIR.selectedSlot === 3 ? 4 : 3)`, 'slot select'],
+    ['an effect switch', `__nanoAgentUI.setStageOn('post3', !state.blocks.post3.on)`, '^Post FX 3 (ON|OFF)'],
+    ['the gate switch', `__nanoAgentUI.setStageOn('gate', !state.gate.on)`, '^Gate (ON|OFF)'],
+    ['the cab switch', `__nanoAgentUI.setStageOn('cab', false)`, '^Cab/IR bypass'],
+    ['an effect model', `__nanoAgentUI.chooseModel('post3', state.blocks.post3.models.find(m => m.id && m.name !== state.blocks.post3.model).name)`, 'model select'],
+    ['an effect parameter', `setFXParam('post3', state.blocks.post3.params.find(p => p.meta && p.meta.kind === 'range'))`, '^Post FX 3 param [^r]'],
+    ['the cab level', `setCabIRLevelDb(-9)`, '^Cab/IR level'],
+    ['the cab mic', `setCabIRMicPosition(state.cabIR.mic, state.cabIR.position === 1 ? 2 : 1)`, '^Cab mic'],
+    ['an expression knob', `document.querySelector('[data-fk="exp-toe-gain"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true }))`, '^Save expression'],
+    ['a tempo step before NanOS 2.3', `document.querySelector('[data-fk="tempo-up"]').click()`, '^Preset tempo', '2.2.1'],
+    ['a tapped tempo before NanOS 2.3', `(__tempo.tap(), new Promise(r => setTimeout(r, 280)).then(() => __tempo.tap()))`, '^Preset tempo', '2.2.1'],
+    ['a tempo step', `document.querySelector('[data-fk="tempo-up"]').click()`, '^Tempo [\\d.]+ BPM', '2.3.0'],
+    ['a pedal metronome setting', `__pedalMetro.set({ volume: -3 })`, '^Tempo [\\d.]+ BPM', '2.3.0'],
+  ];
+  await js(`window.__late = (() => {
+    const kinds = { ${LATE_KINDS.map(([name, edit]) => JSON.stringify(name) + ': () => ' + edit).join(', ')} };
+    const pause = (ms) => new Promise(r => setTimeout(r, ms));
+    const until = async (test, ms = 6000) => { const t = Date.now(); while (!test()) { if (Date.now() - t > ms) return false; await pause(10); } return true; };
+    const quiet = () => until(() => gattWriteQueue.length === 0 && !gattWritePumpRunning && !state.presetLoadTimer && !state.protocol.presetLoad && state.stateMode === 'idle');
+    const tx = (from) => __ui.logs.filter(l => l.cls === 'tx' && l.seq > from).map(l => l.text.replace(/^TX /, ''));
+    const real = { wait: window.waitForPresetState, mic: window.storeCabMic };
+    const hooks = __demo.hooks, metronome = JSON.stringify(__pedalMetro.settings);
+    // Back on the home preset, with a Gain sweep on the expression pedal and an unsaved edit; panel: the one with the knob.
+    const ready = async (firmware, panel = 'exp') => {
+      Object.assign(hooks, { writeDelay: 0, stopDelay: 0, refuseWrite: '', dropStateReads: false });
+      window.waitForPresetState = real.wait; window.storeCabMic = real.mic; __ui.demo = true;
+      await quiet(); await until(() => !state.saveBusy);
+      state.firmware = firmware || '2.3.0';
+      __demo.forget?.(${homePreset}); Object.assign(__pedalMetro.settings, JSON.parse(metronome)); localStorage.setItem('pedalMetronome', metronome);   // earlier rounds changed and saved both
+      await selectPreset(${homePreset}); __demo.load(${homePreset}); await quiet(); await until(() => !state.exp.pending && state.exp.loaded);
+      state.exp.ranges.gain = Object.assign(defaultExpRange(), { on: true });
+      for (const b of Object.values(state.blocks)) b.paramsLoaded = b.model !== 'None';
+      state.presetDirty = true; __ui.selected = panel; render();
+      await until(() => document.querySelector(panel === 'exp' ? '[data-fk="exp-toe-gain"] svg' : '[data-fk="tempo-up"]'));
+    };
+    const primary = async () => { await until(() => document.querySelector('.modal-bg .btn.primary')); document.querySelector('.modal-bg .btn.primary').click(); };
+    const start = { 'Save and switch': () => void __nanoAgentUI.goToPreset(12), 'Save as': () => void __nanoAgentUI.doSaveAs(40, { name: 'Late Copy' }) };
+    const follow = { 'Save and switch': /^Preset change 12/, 'Save as': /^Preset change 40/ };
+    const holder = () => ['post2', 'post1', 'pre2', 'pre1'].find(k => state.blocks[k].model !== 'None');
+    // How to hold the save at each point; resolves once it is held, with what releases it.
+    const points = {
+      'while a preview is stopped first': async (go) => { hooks.stopDelay = 350; __nanoAgentUI.irAudition.active = { name: 'Test IR', kind: 'user' }; await go(); await until(() => __nanoAgentUI.irAudition.stopping); return () => {}; },
+      'while it waits for another switch': async (go) => {
+        const held = []; __ui.demo = false; window.waitForPresetState = () => new Promise(r => held.push(r));
+        __nanoAgentUI.setStageOn(holder(), !state.blocks[holder()].on); await until(() => held.length);
+        __nanoAgentUI.setStageOn(holder(), !state.blocks[holder()].on);   // waits for the read-back of the first
+        await go(); await pause(120);
+        return () => { window.waitForPresetState = async () => true; held.forEach(r => r(true)); };
+      },
+      'right before its write': async (go, what) => {
+        if (what === 'Save as') { hooks.writeDelay = 250; void writeC304('Read device info', buildFrame([0x08, 0x03, 0x18, 0x01], 21)); void setAmpKnob('bass', 80); await go(); await pause(60); return () => { hooks.writeDelay = 0; }; }
+        let release; window.storeCabMic = () => new Promise(r => { release = () => r(null); }); await go(); await until(() => release); return release;
+      },
+      'after its write, before it is confirmed': async (go, what) => {
+        const m = __ui.logSeq;
+        if (what === 'Save as') { hooks.writeDelay = 400; await go(); await until(() => tx(m).some(t => /^save preset/.test(t))); return () => { hooks.writeDelay = 0; }; }
+        let release; window.waitForPresetState = () => new Promise(r => { release = () => r(true); }); await go(); await until(() => release); return release;
+      },
+    };
+    const panelFor = (kind) => /expression/.test(kind) ? 'exp' : 'gate';
+    async function run(what, point, kind, label, firmware) {
+      await ready(firmware, panelFor(kind));
+      const go = async () => { start[what](); await primary(); };
+      const release = await points[point](go, what);
+      const m = __ui.logSeq, all = __ui.logSeq - 400;
+      const mic = () => state.cabIR.mic + state.cabIR.position, shown = mic();
+      const made = kinds[kind]();
+      if (/tapped/.test(kind)) await made;
+      const refused = /mic$/.test(kind) && mic() === shown;   // (not during a cab preview: nothing changes on screen either)
+      release();
+      await until(() => !state.saveBusy && !window.__saving?.() && !NanoLive.edits?.pending(), 9000); await pause(60); await until(() => tx(m).some(t => new RegExp(label).test(t)), 3500); await quiet();
+      const sent = tx(m), edited = sent.findIndex(t => new RegExp(label).test(t)), after = tx(all);
+      const saveAt = sent.findIndex(t => /^save preset/.test(t));   // -1: went out before the edit was made, or not at all
+      return { what, point, refused, edited: edited >= 0, before: edited >= 0 && saveAt > edited, followed: sent.some(t => follow[what].test(t)), toast: document.getElementById('toast').textContent, sent: sent.map(t => t.split(':')[0].slice(0, 40)) };
+    }
+    // A write the pedal does not take, three tries to save: at once, again before the pedal was read, and after that.
+    async function failed(kind, label, firmware, refuse) {
+      await ready(firmware, panelFor(kind));
+      const saves = async () => { const m = __ui.logSeq; const r = await __nanoAgentUI.doSave(); return [tx(m).some(t => /^save preset/.test(t)), document.getElementById('toast').textContent, r && r.ok]; };
+      const m = __ui.logSeq;
+      hooks.dropStateReads = true; hooks.refuseWrite = refuse === 'Tempo ' ? refuse + String(state.presetTempo)[0] : refuse;   // (not the opening of the tempo screen)
+      const made = kinds[kind]();
+      if (/tapped/.test(kind)) await made;
+      const first = await saves();
+      const tried = tx(m).filter(t => new RegExp(label).test(t)).length;
+      hooks.refuseWrite = '';
+      const second = await saves(); const asked = tx(m).filter(t => /^Current preset state request/.test(t)).length;
+      const dirty = __isDirtyForPrompt();
+      state.presetDirty = false; const dirtyByItself = __isDirtyForPrompt();
+      return { tried, first, second, asked, dirty, dirtyByItself };
+    }
+    return { run, failed, ready, quiet, until, tx, pause, names: Object.keys(points), hooks, real };
+  })(); 0`);
+  for (const what of ['Save and switch', 'Save as']) for (const point of await js('__late.names')) {
+    const bad = [];
+    for (const [kind, , label, firmware] of LATE_KINDS) {
+      const r = await js(`__late.run(${JSON.stringify(what)}, ${JSON.stringify(point)}, ${JSON.stringify(kind)}, ${JSON.stringify(label)}, ${JSON.stringify(firmware || '')})`);
+      if (r.refused ? r.edited || !/preview/.test(point) : !r.edited || (r.followed && !r.before)) bad.push([kind, r]);
+    }
+    check(what + ', an edit made ' + point + ': every kind is in the save, or keeps the preset', bad.length === 0, bad.length + ' of ' + LATE_KINDS.length + ' ' + JSON.stringify(bad).slice(0, 1500));
+  }
+  // An edit the pedal did not take: nothing is saved, at once or on a second try, until the pedal has been read again.
+  {
+    const bad = [];
+    for (const [kind, , label, firmware] of LATE_KINDS) {
+      const refuse = { '^Post FX 3 (ON|OFF)': 'Post FX 3 O', '^Gate (ON|OFF)': 'Gate O', 'capture change': '08C0', 'slot select': 'Cab/IR slot', 'model select': 'Post FX 3 model', '^Post FX 3 param [^r]': 'Post FX 3 param', '^Tempo [\\d.]+ BPM': 'Tempo ' }[label] || label.slice(1);
+      const r = await js(`__late.failed(${JSON.stringify(kind)}, ${JSON.stringify(label)}, ${JSON.stringify(firmware || '')}, ${JSON.stringify(refuse)})`);
+      if (!(r.tried >= 1 && !r.first[0] && /did not reach the pedal/.test(r.first[1]) && !r.second[0] && r.asked >= 1 && r.dirtyByItself)) bad.push([kind, r]);
+    }
+    check('an edit the pedal did not take keeps Save from saving, also the second time before the pedal was read (every kind)', bad.length === 0, bad.length + ' ' + JSON.stringify(bad).slice(0, 1800));
+    // Read again: the state, then what comes in replies of its own.
+    await js(`__late.ready('')`);
+    const after = await js(`(async () => {
+      const out = {}, hooks = __demo.hooks, save = async () => { const m = __ui.logSeq; await __nanoAgentUI.doSave(); return __late.tx(m).some(t => /^save preset/.test(t)); };
+      for (const [name, edit, refuse, answer] of [
+        ['gate', () => setGateReduction(33), 'Gate reduction', null],
+        ['tempo', () => __tempo.commit(133), 'Tempo 133', null],
+        ['opening the tempo screen', () => __tempo.commit(134), 'Tempo screen open', null],
+        ['expression', () => __exp.commit(), 'Save expression', null],
+        ['parameter', () => setFXParam('post3', state.blocks.post3.params[0]), 'Post FX 3 param ' + state.blocks.post3.params[0].name, () => {
+          state.paramRefreshQueue = ['post3']; state.pendingParamBlock = null; requestNextFXParamRefresh();
+          const n = state.blocks.post3.params.length; const body = Array.from({ length: n }, () => float32LE(0.5)).flat();
+          handleFXParamRefreshResponse(new Uint8Array([body.length + 8, 0xC0, 0x08, 0x06, 0x22, body.length, ...body, 0x8A, 0, 0, 0]));
+        }],
+      ]) {
+        await __late.ready('');
+        hooks.dropStateReads = true; hooks.refuseWrite = refuse; void edit(); const first = await save();
+        hooks.refuseWrite = ''; hooks.dropStateReads = false;
+        NanoLive.edits && state.stateMode === 'current' && (state.stateMode = 'idle');
+        await NanoLive.readCurrentState(); if (answer) answer(); await __late.quiet(); await __late.until(() => !state.exp.pending);
+        out[name] = [first, await save()];
+      }
+      return out;
+    })()`);
+    check('… and once the pedal was read, it saves', Object.values(after).every(([first, then]) => !first && then), JSON.stringify(after));
+  }
+  // A switch that waits its turn and an expression knob that still settles are unsaved edits too.
+  const unsaved = await js(`(async () => {
+    await __late.ready(''); state.presetDirty = false; const clean = __isDirtyForPrompt();
+    document.querySelector('[data-fk="exp-toe-gain"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true }));
+    const knob = __isDirtyForPrompt();
+    await __late.ready(''); state.presetDirty = false;
+    const held = []; __ui.demo = false; window.waitForPresetState = () => new Promise(r => held.push(r));
+    __nanoAgentUI.setStageOn('post3', !state.blocks.post3.on); await __late.until(() => held.length); await __late.pause(400);
+    state.presetDirty = false; const between = __isDirtyForPrompt(); __nanoAgentUI.setStageOn('gate', !state.gate.on); const waiting = __isDirtyForPrompt();
+    window.waitForPresetState = async () => true; held.forEach(r => r(true)); await __late.quiet();
+    return { clean, knob, between, waiting };
+  })()`);
+  check('a knob that still settles and a switch that waits its turn count as unsaved', !unsaved.clean && unsaved.knob && !unsaved.between && unsaved.waiting, JSON.stringify(unsaved));
+  // Save and Save as never run at the same time.
+  const overlap = await js(`(async () => {
+    await __late.ready(''); let release; window.waitForPresetState = () => new Promise(r => { release = () => r(true); });
+    const m = __ui.logSeq;
+    const as = __nanoAgentUI.doSaveAs(40, { name: 'Overlap' }); await __late.until(() => document.querySelector('.modal-bg .btn.primary'));
+    const save = __nanoAgentUI.doSave(); await __late.until(() => release);
+    document.querySelector('.modal-bg .btn.primary').click();
+    const second = await as; release(); const first = await save; await __late.quiet();
+    return { first: first && first.ok, second, saves: __late.tx(m).filter(t => /^save preset/.test(t)).map(t => t.split(':')[0]) };
+  })()`);
+  check('Save as while a Save runs is refused, and says why', overlap.first === true && /already running/.test((overlap.second || {}).error || '') && overlap.saves.length === 1 && overlap.saves[0] === 'save preset ' + homePreset, JSON.stringify(overlap));
+  await js(`__late.ready('').then(() => { __ui.selected = 'gate'; state.presetDirty = false; render(); })`); await settle();
   // The cab's level and filters come after the state, and only for a cab that is on and in a slot. Until then they are
   // another cab's: shown as "?" and never a starting point.
   await home();
@@ -4960,7 +5128,7 @@ async function run() {
     c = await confirmFlow('save_as', { name: 'Agent Tone', number: empty }, { cancelWith: 'escape' });
     check('save_as: the Save as dialog, prefilled with the name and the destination, "Asked by …" first', c.title === 'Save as a new preset' && c.asked === 'Asked by Claude Code.', c.title);
     check('save_as: Escape → errors.cancelled, nothing sent', c.cancel.isError && c.cancel.text === ERR.cancelled && c.afterCancel.length === 0, JSON.stringify(c.afterCancel));
-    check('save_as: the click saves into preset ' + empty + ' as "Agent Tone" and switches to it', !c.ok.isError && c.ok.data.saved && c.ok.data.number === empty && c.ok.data.name === 'Agent Tone' && c.tx.some(t => new RegExp('^TX save preset ' + empty + ': ').test(t)) && (await js('state.selectedPreset')) === empty, JSON.stringify(c.ok.data) + JSON.stringify(c.tx));
+    check('save_as: the click saves into preset ' + empty + ' as "Agent Tone", says it was sent (not saved) and switches to it', !c.ok.isError && c.ok.data.sent === true && !('saved' in c.ok.data) && c.ok.data.number === empty && c.ok.data.name === 'Agent Tone' && c.tx.some(t => new RegExp('^TX save preset ' + empty + ': ').test(t)) && (await js('state.selectedPreset')) === empty, JSON.stringify(c.ok.data) + JSON.stringify(c.tx));
     // rename
     c = await confirmFlow('rename', { name: 'Agent Tone Two' });
     check('rename: the Rename dialog with the name filled in; Cancel → cancelled; Rename → type 111', c.title === 'Rename preset ' + empty && c.asked === 'Asked by Claude Code.' && c.cancel.text === ERR.cancelled && c.afterCancel.length === 0 && !c.ok.isError && c.ok.data.name === 'Agent Tone Two' && c.tx.some(t => new RegExp('^TX Rename preset ' + empty + ' to "Agent Tone Two": .*6F 00 00 00$').test(t)), JSON.stringify(c).slice(0, 400));

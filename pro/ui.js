@@ -402,9 +402,11 @@
     // Bound to this load of the preset, not to its number: the pedal may go away and come back before the write's turn.
     const job = { key, on: Boolean(on), preset: Number(state.selectedPreset), token: NanoLive.presetToken(), generation: ++ui.bypassWriteGeneration };
     ui.pendingBypassTargets.set(key, job);
+    const edit = NanoLive.edits.begin('stage:' + key);   // on screen; its write may wait for the read-back of the one before
     ui.bypassWriteChain = ui.bypassWriteChain
       .catch(() => {})
       .then(() => job.token === NanoLive.presetToken() ? writeStageEnabled(key, job.on) : false)
+      .finally(() => NanoLive.edits.done('stage:' + key, edit))
       .then(() => refreshAfterBypassWrites(job))
       .catch(err => log('ERROR: bypass write: ' + err.message));
   }
@@ -451,7 +453,7 @@
   // What a save (or a switch, an assignment, a reorder that asks about unsaved edits) is for: the preset as it was loaded
   // when the user asked. Taken before any question or preview stop and checked after each one, because the pedal can go to
   // another preset meanwhile, or away and back, which drops the edits too.
-  const currentSound = () => ({ n: state.selectedPreset, token: NanoLive.presetToken(), at: Date.now() });
+  const currentSound = () => ({ n: state.selectedPreset, token: NanoLive.presetToken(), failures: NanoLive.edits.failures, at: Date.now() });
   const stillOn = (sound) => NanoLive.presetToken() === sound.token && state.selectedPreset === sound.n;
   // True (and the user is told) when it did, so what was asked for must stop: `what` did not happen.
   function movedAway(sound, what) {
@@ -463,66 +465,103 @@
     return true;
   }
 
-  // What is on screen is what gets saved, so the edits made before a save have to be on the pedal first: a knob or tempo
-  // that still settles, a switch waiting for the one before it, a write in the queue. '' when they are, else why not.
+  // What is on screen is what gets saved, so every edit has to be on the pedal first (NanoLive.edits), also one made while
+  // this waits. '' when they are, else why nothing can be saved.
   const EDITS_MS = 10000;
   async function editsDone(sound) {
-    if (stillOn(sound)) {
-      for (const commit of [...knobCommits]) commit();
-      await flushTempo();
-    }
-    const until = Date.now() + EDITS_MS;
-    const left = () => Math.max(0, until - Date.now());
-    let chain;
-    do {
-      chain = ui.bypassWriteChain;
-      let switched = false;
-      void chain.then(() => { switched = true; });
-      await waitUntil(() => !state.connected || !stillOn(sound) || (switched && editWrites.inFlight === 0 && !cabMicLiveActive()), left());
+    const edits = NanoLive.edits, until = Date.now() + EDITS_MS;
+    if (stillOn(sound)) void flushTempo();   // also closes the pedal's tempo screen
+    for (;;) {
       if (!state.connected) return 'The connection to the pedal was lost, so nothing was saved.';
       if (!stillOn(sound)) return 'The pedal went to another preset, so preset ' + sound.n + ' was not saved.';
-      if (!left()) return 'An edit is still on its way to the pedal, so nothing was saved. Try again in a moment.';
-    } while (chain !== ui.bypassWriteChain || editWrites.inFlight);
-    if (!editWrites.failed || editWrites.failed.token !== sound.token) return '';
-    editWrites.failed = null;
-    void NanoLive.readCurrentState();   // the screen shows what the pedal has again
-    return 'An edit did not reach the pedal, so nothing was saved. The editor reads the pedal again: check the sound, then save.';
+      if (edits.failures !== sound.failures || edits.failed().length) {
+        recoverEdits();
+        return 'An edit did not reach the pedal, so nothing was saved. The editor reads the pedal again: check the sound, then save.';
+      }
+      edits.flush();
+      if (!edits.pending()) return '';
+      if (Date.now() > until) return 'An edit is still on its way to the pedal, so nothing was saved. Try again in a moment.';
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
+  NanoLive.hooks.beforeSave = editsDone;
+  NanoLive.hooks.editFailed = (key) => {
+    const [what, slot] = key.split(':');
+    const part = { captureSlot: 'capture', cabSlot: 'cab' }[what] || (what !== 'switch' ? null
+      : FX_BLOCK_KEYS.find(k => blockSlotConfig[k].enableSlot === Number(slot)) || 'gate');
+    if (part) ui.pendingBypassTargets.delete(part);
+    if (part === 'cab') clearPendingIRSlotTarget();
+    if (what === 'switch') delete fxSwitch.switched[part];
+    if (what === 'cab') cabTone.values.delete(slot);
+    if (what === 'tempo') scr.pedalBpm = null;
+    ui.expressionLocalOverrides.clear();
+    render();
+  };
+  // After a failed edit the screen shows what the pedal doesn't have: read it again. The records close when the replies are
+  // in (NanoLive.edits.seen), so until then nothing is saved; every further try asks again. What the pedal can't report (a
+  // parameter of a bypassed effect, the tone of a cab that is off or from the library) is shown as not read instead.
+  let recovering = null;   // the preset (its token) that is being read again
+  function recoverEdits() {
+    const edits = NanoLive.edits, failed = edits.failed();
+    const unreadable = new Set();
+    for (const key of failed) {
+      const slot = /^param:(\d+):/.exec(key), block = slot && FX_BLOCK_KEYS.find(k => blockSlotConfig[k].modelSlot === Number(slot[1]));
+      const b = block && state.blocks[block];
+      if (b && (!b.on || b.model === 'None' || b.unknownId)) { b.paramsFromCache = true; unreadable.add(key); }
+      if (/^cab:/.test(key) && (!state.cabIR.on || state.cabIR.fromLibrary)) unreadable.add(key);   // (shows "?" since it failed)
+    }
+    const token = NanoLive.presetToken();
+    if (!failed.length || recovering === token) return;
+    if (failed.some(key => /^(model|mic)/.test(key))) state.protocol.skipFXModelApply = false;
+    recovering = token;
+    if (failed.includes('expression')) requestExpAssignments();
+    void NanoLive.readCurrentState().then((read) => {
+      if (recovering === token) recovering = null;
+      if (read) edits.seen(key => unreadable.has(key));
+      render();
+    });
   }
 
   // Resolves { ok, text }: ok only when the pedal has confirmed this very save, text says why not.
-  let saveRunning = false;
+  let saveRunning = false;   // Save or Save as, from the click (or the dialog's) to the result
+  window.__saving = () => saveRunning;   // for the test
+  const SAVE_RUNNING = 'A save is already running. Try again when it is done.';
   async function doSave(sound = currentSound()) {
     const no = (text) => { toast(text); render(); return { ok: false, text }; };
     if (!state.connected) return no('Connect your Nano Cortex to save');
     if (ui.presetUnknown) return no(PRESET_UNKNOWN);
     if (!NanoLive.presetSettled()) return no(presetUnread());
-    if (saveRunning || state.saveBusy) return no('A save is already running. Try again when it is done.');
+    if (saveRunning || state.saveBusy) return no(SAVE_RUNNING);
     saveRunning = true;
     try {
       if (!(await stopAnyAudition('Save'))) return { ok: false, text: 'The pedal did not confirm stopping the preview, so nothing was saved.' };
       const open = await editsDone(sound);
       if (open) { window.showSaveResult('Not saved', 'error', open); return { ok: false, text: open }; }
       ui.lastSave = null;
-      const sent = await NanoLive.saveFor(sound.token, savePreset); // the outcome arrives through showSaveResult()
+      const { sent, why, covers } = await NanoLive.saveFor(sound, savePreset); // the outcome arrives through showSaveResult()
       const told = ui.lastSave;
-      if (told && told.kind === 'ok' && told.token === sound.token) return { ok: true, text: told.text };
-      const text = !state.connected ? 'The connection to the pedal was lost, so the editor could not confirm the save of preset ' + sound.n + '.'
+      if (told && told.kind === 'ok' && told.token === sound.token) return { ok: true, text: told.text, covers };
+      const text = why ? why : !state.connected ? 'The connection to the pedal was lost, so the editor could not confirm the save of preset ' + sound.n + '.'
         : !stillOn(sound) ? 'The pedal went to another preset, so ' + (sent ? 'the editor could not confirm the save of preset ' + sound.n + '.' : 'preset ' + sound.n + ' was not saved.')
           : told && told.kind === 'error' ? told.text : 'The pedal did not confirm the save.';
       if (!told || told.text !== text) window.showSaveResult(sent ? 'Not confirmed' : 'Not saved', 'error', text);
       return { ok: false, text };
     } finally { saveRunning = false; }
   }
-  // "Save and …": true when the save was confirmed, so that what follows may drop the live sound. Otherwise the sound
-  // stays as it is and the user is told that `what` did not happen.
+  // "Save and …": when the save was confirmed, a function that says whether what follows may still drop the live sound (no
+  // edit was made since). Otherwise false. In both cases the user is told that `what` did not happen, and the sound stays.
   async function savedFirst(sound, what) {
     const saved = await doSave(sound);
     if (movedAway(sound, what)) return false;
-    if (saved.ok) return true;
-    toast(saved.text.replace(/[^.]$/, '$&.') + ' ' + what[0].toUpperCase() + what.slice(1) + '; your edits are still there.');
-    ui.sideSig = '';
-    render();
-    return false;
+    const stopped = (why) => {
+      toast(why + ' ' + what[0].toUpperCase() + what.slice(1) + '; your edits are still there.');
+      ui.sideSig = '';
+      render();
+      return false;
+    };
+    if (!saved.ok) return stopped(saved.text.replace(/[^.]$/, '$&.'));
+    const covered = () => saved.covers() || stopped('Preset ' + sound.n + ' is saved, but without what you changed after that.');
+    return covered() && covered;
   }
 
   // Throw away the live edits: re-selecting the current slot makes the pedal reload the preset as saved
@@ -562,7 +601,7 @@
   async function doSaveAs(preselect, opts = {}) {
     if (!state.connected) { toast('Connect your Nano Cortex to save'); return { error: 'Not connected.' }; }
     if (presetUnknownRefuses()) return { error: PRESET_UNKNOWN };
-    const from = state.selectedPreset, token = NanoLive.presetToken();
+    const sound = currentSound(), from = sound.n;
     let target = Number.isInteger(preselect) && preselect !== from ? preselect : 0;
     for (let i = 1; !target && i <= 64; i++) if (i !== from && presetName(i) === 'Empty') { target = i; break; }
     if (!target) target = from % 64 + 1;
@@ -587,18 +626,19 @@
     const name = input.value.trim();
     if (name.length < 4) { toast('Preset name must have at least 4 characters.'); return { error: 'Preset name must have at least 4 characters.' }; }
     if (new TextEncoder().encode(name).length > 64) { toast('Preset name is too long.'); return { error: 'Preset name is too long.' }; }
-    if (!(await stopAnyAudition('Save as'))) return { error: 'The pedal did not confirm stopping the preview, so nothing was saved.' };
-    // "The current sound" is the one the dialog was opened for.
-    if (NanoLive.presetToken() !== token || !NanoLive.presetSettled()) {
-      const error = 'The pedal went to another preset, so nothing was saved.';
-      toast(error); render();
-      return { error };
-    }
-    const open = await editsDone({ n: from, token });
-    if (open) { toast(open); render(); return { error: open }; }
-    return (await savePresetAs(target, name)) ? { number: target, name } : { error: 'Save failed: the Bluetooth write did not go through.' };
+    const no = (error) => { toast(error); render(); return { error }; };
+    if (saveRunning || state.saveBusy) return no(SAVE_RUNNING);
+    saveRunning = true;
+    try {
+      if (!(await stopAnyAudition('Save as'))) return { error: 'The pedal did not confirm stopping the preview, so nothing was saved.' };
+      // "The current sound" is the one the dialog was opened for.
+      if (!stillOn(sound) || !NanoLive.presetSettled()) return no('The pedal went to another preset, so nothing was saved.');
+      const error = await savePresetAs(target, name, sound);
+      return error ? no(error) : { number: target, name };
+    } finally { saveRunning = false; }
   }
-  async function savePresetAs(n, name) {
+  // '' when the pedal has taken the write, else why not. Nothing more is known: the pedal doesn't answer it.
+  async function savePresetAs(n, name, sound) {
     const nameBytes = new TextEncoder().encode(name);
     const packet = new Uint8Array(12 + nameBytes.length);
     let i = 0;
@@ -606,17 +646,22 @@
     packet[i++] = 0x2A; packet[i++] = nameBytes.length; packet.set(nameBytes, i); i += nameBytes.length;
     packet[i++] = 0x03; packet[i++] = 0x00; packet[i++] = 0x00; packet[i++] = 0x00;
     ui.lastAction = 'Saving as preset ' + n + '\u2026'; renderStatus();
-    if (!await writeC304('save preset ' + n, packet)) { toast('Save failed: the Bluetooth write did not go through.'); ui.lastAction = ''; render(); return false; }
+    const { sent, why, covers } = await NanoLive.saveFor(sound, () => writeC304('save preset ' + n, packet));
+    ui.lastAction = '';
+    if (!sent) return why || 'Save failed: the Bluetooth write did not go through.';
     state.presetNames.set(n, name);
     if (ui.demo) demo.store(n);
     ui.sideSig = '';
+    const saved = 'Saved as preset ' + n + ', ' + name;
+    const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
+      : !covers() ? 'Your later edits are not in it, so the editor stays on preset ' + sound.n + '.' : '';
+    if (stay) { toast(saved + '. ' + stay); render(); return ''; }
     await selectPreset(n);
     if (ui.demo) demo.load(n);
-    ui.lastAction = '';
-    toast('Saved as preset ' + n + ', ' + name);
+    toast(saved);
     render();
     scrollPresetIntoView();
-    return true;
+    return '';
   }
 
   // Delete a preset: type 50 {1: 2, 3: index}, acked by type 51 {1: 6, 3: index, 4: 1}; decoded from the phone app
@@ -686,7 +731,8 @@
     }
     if (!(await stopAnyAudition('the footswitch assignment'))) return false;
     if (dirty && movedAway(sound, undone)) return false;
-    if (dirty && choice === 'save' && !(await savedFirst(sound, undone))) return false;
+    const covered = dirty && choice === 'save' ? await savedFirst(sound, undone) : () => true;
+    if (!covered) return false;
     const f = await writeAndAwait('Assign preset ' + n + ' to footswitch ' + fs.label, footswitchFrame(slotKey, presetIndex), MSG.SetPresetSlotsResponse);
     if (fieldValue(f, 4) !== 1) {
       window.log('Footswitch assignment FAILED: ' + (f ? 'the pedal refused it' : 'no reply'));
@@ -1532,13 +1578,15 @@
   function tempoLink() { if (scr.link !== state.c304) { resetScreen(); scr.link = state.c304; } }
   function resetScreen() {
     for (const t of ['openTimer', 'sendTimer', 'closeTimer', 'readTimer']) { clearTimeout(scr[t]); scr[t] = null; }
-    scr.state = 'closed'; scr.want = null; scr.closeWhenOpen = false;
+    scr.state = 'closed'; scr.want = null; scr.closeWhenOpen = false; scr.openWrite = null;
+    NanoLive.edits.done('tempo');
     const r = scr.openResolve; scr.openResolve = null; scr.opened = null; if (r) r();
   }
   function tempoSend() {
     if (!tempo23()) return;
     tempoLink();
     scr.want = true;
+    NanoLive.edits.begin('tempo', flushTempo);   // open until writeTempoNow() has written it
     clearTimeout(scr.closeTimer); scr.closeTimer = null;
     clearTimeout(scr.readTimer); scr.readTimer = null;
     if (scr.state === 'closed') openScreen();
@@ -1549,7 +1597,7 @@
     const bpm = Number(scr.pedalBpm) > 0 ? scr.pedalBpm : (Number(state.presetTempo) > 0 ? state.presetTempo : 120);
     scr.state = 'opening'; scr.closeWhenOpen = false;
     scr.opened = new Promise((r) => { scr.openResolve = r; });
-    writeC304('Tempo screen open (' + fmtTempo(bpm) + ' BPM, ' + modeName(scr.pedalGlobal) + ', ' + metroLabel() + ')', tempoWholeFrame(bpm, scr.pedalGlobal, pm), 'tempo23-open');
+    scr.openWrite = writeC304('Tempo screen open (' + fmtTempo(bpm) + ' BPM, ' + modeName(scr.pedalGlobal) + ', ' + metroLabel() + ')', tempoWholeFrame(bpm, scr.pedalGlobal, pm), 'tempo23-open');
     scr.openTimer = setTimeout(() => screenOpened('no answer in ' + TEMPO_OPEN_WAIT + ' ms'), TEMPO_OPEN_WAIT);
   }
   function screenOpened(why) {
@@ -1565,12 +1613,13 @@
   }
   function writeTempoNow() {
     const w = scr.want; scr.want = null;
-    if (!w || !state.connected) return;
     const bpm = Number(state.presetTempo) > 0 ? state.presetTempo : scr.pedalBpm;
-    if (!(Number(bpm) > 0)) return;
+    if (!w || !state.connected || !(Number(bpm) > 0)) { NanoLive.edits.done('tempo'); return; }
     scr.lastSentAt = Date.now();
     scr.pedalBpm = bpm; scr.pedalGlobal = scr.global;
-    writeC304('Tempo ' + fmtTempo(bpm) + ' BPM (' + modeName(scr.global) + '), ' + metroLabel(), tempoWholeFrame(bpm, scr.global, pm), 'tempo23');
+    const opened = scr.openWrite;
+    void writeC304('Tempo ' + fmtTempo(bpm) + ' BPM (' + modeName(scr.global) + '), ' + metroLabel(), tempoWholeFrame(bpm, scr.global, pm), 'tempo23')
+      .then(async (ok) => { if (ok && opened && !(await opened)) NanoLive.edits.fail('tempo'); });   // the pedal took this one for the opening and ignored its tempo
   }
   function pumpTempo() {
     if (scr.state !== 'open' || !scr.want || scr.sendTimer) return;
@@ -1591,7 +1640,7 @@
     if (scr.state === 'opening') { scr.closeWhenOpen = true; return; }
     clearTimeout(scr.sendTimer); scr.sendTimer = null;
     writeTempoNow();
-    scr.state = 'closed';
+    scr.state = 'closed'; scr.openWrite = null;
     if (!state.connected) return;
     writeC304('Tempo screen close', tempoCloseFrame(), 'tempo23-close');
     if (reread) scr.readTimer = setTimeout(() => { scr.readTimer = null; if (state.connected && scr.state === 'closed') requestCurrentPresetState(); }, TEMPO_REREAD);
@@ -1601,6 +1650,7 @@
   function abandonTempo() {
     if (!fwAtLeast23()) return;
     scr.want = null;
+    NanoLive.edits.done('tempo');
     clearTimeout(scr.sendTimer); scr.sendTimer = null;
     clearTimeout(scr.readTimer); scr.readTimer = null;
     if (scr.state === 'open') closeScreen({ reread: false });
@@ -1637,6 +1687,7 @@
     const bpm = clampTempo(v);
     if (!keepCommit) cancelTempoCommit();
     state.presetTempo = bpm; tempo.lastLive = bpm;
+    if (!keepCommit) NanoLive.edits.begin('tempo', flushTempo);   // open until tempoCommit() writes it into the preset
     writeC304('Live tempo ' + bpm + ' BPM', tempoFrame(1, bpm), 'tempo-live');
     tempoChanged();
   }
@@ -1649,7 +1700,7 @@
       if (scr.extClock || !Number.isFinite(bpm)) { tempoChanged(); return; }
       tempoLink();
       const pending = scr.state !== 'closed' || scr.want;
-      if (bpm === state.presetTempo && !pending) { tempoChanged(); return; }   // nothing changed
+      if (bpm === state.presetTempo && !pending && !NanoLive.edits.open('tempo')) { tempoChanged(); return; }   // nothing changed
       state.presetTempo = bpm;
       if (bpm !== scr.pedalBpm || scr.want || scr.state === 'closed') tempoSend();
       if (!scr.held) closeScreen();
@@ -1659,7 +1710,7 @@
     const bpm = clampTempo(v);
     const pending = tempo.commitTimer !== null || tempo.lastLive !== null;
     cancelTempoCommit();
-    if (bpm === state.presetTempo && !pending) { tempoChanged(); return; }   // nothing changed
+    if (bpm === state.presetTempo && !pending && !NanoLive.edits.open('tempo')) { tempoChanged(); return; }   // nothing changed
     if (tempo.lastLive !== bpm) writeC304('Live tempo ' + bpm + ' BPM', tempoFrame(1, bpm), 'tempo-live');
     tempo.lastLive = null;
     state.presetTempo = bpm;
@@ -1689,7 +1740,7 @@
   // Save right after a step: commit first so the saved preset carries the tempo (the official app does the same).
   // ≥ 2.3: the pending write goes out and the screen closes before the save frame (waiting for the open if needed).
   async function flushTempo() {
-    if (!tempo23()) { if (tempo.commitTimer !== null) tempoCommit(state.presetTempo); return; }
+    if (!tempo23()) { if (NanoLive.edits.waiting('tempo')) tempoCommit(state.presetTempo); return; }
     tempoLink();
     if (scr.state === 'opening') { scr.closeWhenOpen = true; const p = scr.opened; if (p) await p; }
     else closeScreen();
@@ -1713,7 +1764,7 @@
       }
       if (e && e.wire === 5 && !busy) {
         const v = f32(e.raw);
-        if (v >= 20 && v <= 400) { state.presetTempo = clampTempo(v); scr.pedalBpm = state.presetTempo; }
+        if (v >= 20 && v <= 400) { state.presetTempo = clampTempo(v); scr.pedalBpm = state.presetTempo; NanoLive.edits.seen(key => key === 'tempo', state.stateAskedAt); }
       }
       tempoChanged();
       return;
@@ -1722,7 +1773,8 @@
     if (!e || e.wire !== 5) return;
     const v = f32(e.raw);
     if (!(v >= 20 && v <= 400)) return;
-    cancelTempoCommit(); tempo.lastLive = null;
+    cancelTempoCommit(); tempo.lastLive = null; NanoLive.edits.done('tempo');
+    NanoLive.edits.seen(key => key === 'tempo', state.stateAskedAt);
     state.presetTempo = clampTempo(v);
     tempoChanged();
   }
@@ -1773,7 +1825,7 @@
     return !!pending && pending.token === NanoLive.presetToken() && pending.on !== enabled;
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
-  NanoLive.hooks.stateRead = () => { if (editWrites.failed && state.stateAskedAt > editWrites.failed.at) editWrites.failed = null; if (ui.presetUnknown) { ui.presetUnknown = false; ui.sideSig = ''; render(); } };
+  NanoLive.hooks.stateRead = () => { if (ui.presetUnknown) { ui.presetUnknown = false; ui.sideSig = ''; render(); } };
   NanoLive.hooks.afterExpression = () => restoreExpressionLocalOverrides();
 
   function clearPendingIRSlotTarget(target = ui.pendingIRSlotTarget) {
@@ -1839,28 +1891,18 @@
   // Edits on their way to the pedal. Its dirty report (115) comes after an edit lands, so a prompt right after an
   // edit would see a clean preset: an edit write queued or in flight, or sent less than 300 ms ago with no 115 since,
   // counts as unsaved for the "Save changes to …?" prompts (isDirtyNow). The mark in the header stays the pedal's.
-  // `failed`: one the pedal did not take, so the screen shows what the pedal doesn't have until its state is read again.
-  const editWrites = { inFlight: 0, lastSentAt: 0, lastReportAt: 0, failed: null };
-  const isEditWrite = (p) => {
-    const type = p && p.length >= 6 ? frameType(p) : null;
-    return NanoLive.EDIT_TYPES.has(type) || (type === TEMPO_MSG && p[2] === 0x18 && p[3] === 0);   // tempo: the preset's, not the live one
-  };
+  // An edit that is not on the pedal yet, or did not reach it, counts for the same reason (NanoLive.edits).
+  const editWrites = { lastSentAt: 0, lastReportAt: 0 };
   // While an assistant's edit runs: the outcome of every edit write it makes (true = the pedal took it).
   let trackedWrites = null;
   function trackEditWrites() { const list = trackedWrites = []; return () => { trackedWrites = null; return Promise.all(list); }; }
   const coreWriteC304 = window.writeC304;
   window.writeC304 = function (label, payload) {
-    if (!isEditWrite(payload)) return coreWriteC304.apply(this, arguments);
-    editWrites.inFlight++;
-    // A cab value set here is known from now on, unless the pedal doesn't take it.
+    if (!NanoLive.editKey(payload, arguments[2])) return coreWriteC304.apply(this, arguments);
+    // A cab value set here is known from now on; unless the pedal doesn't take it: what it has then isn't known either.
     const cabValue = frameType(payload) === 94 ? CAB_PARAMS[payload[2]] : null;
-    const setHere = cabValue && !cabTone.known(cabValue) ? NanoLive.presetToken() : null;
     if (cabValue) cabTone.note([cabValue]);
-    const token = NanoLive.presetToken();
     const written = coreWriteC304.apply(this, arguments).then((ok) => {
-      editWrites.inFlight--;
-      if (!ok && state.connected) editWrites.failed = { token, at: Date.now() };
-      if (!ok && setHere !== null && cabTone.token === setHere) { cabTone.values.delete(cabValue); render(); }
       if (ok) editWrites.lastSentAt = Date.now();
       return ok;
     });
@@ -1872,7 +1914,7 @@
     if (frameType(data) === MSG.PresetDirtyStateChanged) editWrites.lastReportAt = Date.now();
     return coreTypedForDirty.apply(this, arguments);
   };
-  const editPending = () => editWrites.inFlight > 0 || (editWrites.lastSentAt > editWrites.lastReportAt && Date.now() - editWrites.lastSentAt < 300);
+  const editPending = () => NanoLive.edits.open() || (editWrites.lastSentAt > editWrites.lastReportAt && Date.now() - editWrites.lastSentAt < 300);
 
   // A preset switch drops unsaved edits on the pedal, a pending tempo commit included.
   const coreSelectPreset = window.selectPreset;
@@ -2525,6 +2567,7 @@
     if (n === state.selectedPreset && state.connected && !ui.presetUnknown) { render(); return; }
     const dirty = isDirtyNow() && state.connected, sound = currentSound();
     const undone = 'preset ' + n + ' was not loaded';
+    let covered = () => true;
     if (dirty) {
       const choice = await modal({
         title: 'Save changes to ' + presetName(state.selectedPreset) + '?',
@@ -2537,10 +2580,11 @@
       });
       if (choice === 'cancel' || !choice) { render(); return; }
       if (movedAway(sound, undone)) return;
-      if (choice === 'save' && !(await savedFirst(sound, undone))) return;
+      if (choice === 'save') covered = await savedFirst(sound, undone);
+      if (!covered) return;
     }
     if (!(await stopAnyAudition('the preset switch'))) { ui.sideSig = ''; render(); return; }
-    if (dirty && movedAway(sound, undone)) return;
+    if (dirty && movedAway(sound, undone) || !covered()) return;
     await selectPreset(n);
     if (ui.demo) demo.load(n);
     render();
@@ -3708,7 +3752,7 @@
     const { levelDb, highPassHz, lowPassHz } = state.cabIR;
     if (asked && asked.place === cabTone.place()) {
       const result = coreCabReply.apply(this, arguments);
-      if (state.cabIR.paramsLoaded) { cabTone.note(Object.values(CAB_PARAMS)); render(); }
+      if (state.cabIR.paramsLoaded) { cabTone.note(Object.values(CAB_PARAMS)); NanoLive.edits.seen(key => /^cab:/.test(key), asked.at); render(); }
       return result;
     }
     const result = coreCabReply.apply(this, arguments);   // another cab's: only its list of mics is of use
@@ -5136,7 +5180,6 @@
     return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${R} ${R} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
   };
 
-  const knobCommits = new Set();   // knobs turned by wheel or keys that have not settled yet
   function knobControl(o) {
     const { min, max } = o;
     const step = o.step || 0.1;
@@ -5218,24 +5261,24 @@
       if (!force && next === current && !blank() && !(o.unknown && o.unknown())) return false;
       current = next;
       o.live && o.live(current);
-      o.send && o.send(current);
+      if (o.send) o.send(current);
+      else edit = NanoLive.edits.begin('knob:' + o.fk, commitNow);   // written when it settles
       draw();
       return true;
     };
     let pendingCommit = null;
-    let changedSinceCommit = false;
+    let changedSinceCommit = false, edit;
     const commitNow = () => {
       clearTimeout(pendingCommit);
       pendingCommit = null;
-      knobCommits.delete(commitNow);
       if (!changedSinceCommit) return;
       changedSinceCommit = false;
       if (late()) { render(); return; }
       o.commit(current);
+      if (!o.send) NanoLive.edits.done('knob:' + o.fk, edit);
     };
     const commitSoon = () => {
       clearTimeout(pendingCommit);
-      knobCommits.add(commitNow);
       pendingCommit = setTimeout(commitNow, 160);
     };
 
@@ -6965,7 +7008,8 @@
     }
     const store = (n) => { saved.set(n, snapshot()); expSaved.set(n, expOf(state.selectedPreset)); expLive.delete(n); };
     const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); state.presetNames.set(n, 'Empty'); };
-    return { start, stop, load, store, erase, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
+    const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
+    return { start, stop, load, store, erase, forget, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
       reportTempo, setScreen: (open) => { screenOpen = Boolean(open); }, get pedalTempo() { return { open: screenOpen, global: Boolean(hooks.globalTempo), globalTempo, clock: Boolean(hooks.midiClock), now: tempoNow(), metro: pedalMetro }; } };
   })();
   window.__demo = demo;
@@ -7003,7 +7047,7 @@
     tempoRange: () => (tempo23() ? { min: METRO_BPM[0], max: METRO_BPM[1], decimals: true } : { min: 30, max: 300, decimals: false }),
     tempoLocked: () => Boolean(tempo23() && scr.extClock),
     presetUnknownRefuses,
-    cabTone, currentSound, stillOn,
+    cabTone, currentSound, stillOn, recoverEdits,
     goToPreset, discardNow, doSave, doSaveAs, doRename, assignFootswitch,
     ensureLibrary, loadFromLibrary, scanUsage, startIRPreview, stopIRPreview, stopCapturePreview,
     receivePreview, receiveCapture,
