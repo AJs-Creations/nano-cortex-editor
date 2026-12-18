@@ -741,8 +741,12 @@ const fxReads = {
           fxReads.askedAt = ++fxReads.tick;
         }
         if (type === MSG.SetPresetSlotsRequest) {
+          fxReads.change++;
           const preset = framePayloadFields(payload)[4];
-          if (!(preset && preset[0] && preset[0].value > 63)) fxReads.change++;   // (-1: only a footswitch is assigned)
+          if (preset && preset[0] && preset[0].value > 63) {   // (-1) only a footswitch is assigned
+            fxReads.again = true;   // the Nano goes back to the stored preset all the same, and it may not answer
+            setTimeout(fxReads.askAgain, 500);
+          }
         }
         const turned = fxReads.switchOf(payload);
         if (turned && !turned.on) fxReads.switched(turned.key, false);
@@ -751,6 +755,13 @@ const fxReads = {
         const read = fxReads.current;
         if (!read || read.payload !== payload || state.pendingParamBlock !== read.key || !fxReads.readable(read.key)) return false;
         return read.sent = true;
+      },
+      // The link refused it: it never went out, so no answer will come.
+      refused(payload) {
+        if (frameType(payload) !== 1 || !fxReads.owed) return;
+        fxReads.owed--;
+        fxReads.asked = -1;
+        if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
       },
       // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
       went(payload) {
@@ -805,6 +816,7 @@ async function pumpGattWriteQueue() {
         } catch (err) {
           log('ERROR: BLE write failed for "' + job.label + '": ' + err);
         }
+        if (!ok) fxReads.refused(job.payload);
         job.waiters.forEach(resolve => resolve(ok));
       }
 

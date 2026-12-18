@@ -2299,6 +2299,20 @@ async function run() {
       await go(1); hooks.dropStateReads = true; await ask();
       const never = []; for (let i = 0; i < 3; i++) { await ask(); answer(['pre1', 'post1'], true); never.push(await read('post1')); }
       hooks.dropStateReads = false; __demo.stop(); __demo.start(); await quiet(); await go(1); out.never = { never, after: await read('post1') };
+      // A footswitch is assigned: the pedal goes back to the stored preset (Pre FX 1 off), also the editor's unsaved switch-on.
+      // No answer comes, so the editor has to ask for the state itself.
+      await go(1); state.blocks.pre1.on = false; __demo.store(1); await go(1); pedalSwitch('pre1', true); await quiet(); await until(() => !state.paramRefreshDiscardPending);
+      const stored = await read('pre1'); await go(1); pedalSwitch('pre1', true); await quiet(); await until(() => !state.paramRefreshDiscardPending); fx.reads.length = 0;
+      hooks.dropAssignReplies = true; const assigned = __ui.logSeq; slow(300);
+      void writeC304('Assign preset 9 to footswitch IA', __footswitchFrame('a1', 8)); NanoLive.queueFXParamReads(['pre1']);
+      await until(() => __ui.logs.some(l => l.seq > assigned && /TX Assign/.test(l.text))); hooks.writeDelay = 0; await pause(350);
+      const behind = fx.reads.includes('pre1'), soon = await read('pre1');
+      const askedItself = await until(() => __ui.logs.some(l => l.seq > assigned && /TX Current preset state request/.test(l.text)), 1500); await quiet();
+      out.assigned = { stored, behind, soon, askedItself, later: await read('pre1'), other: await read('post1'), bad: fx.bad.slice() };
+      hooks.dropAssignReplies = false; __demo.forget(1);
+      // A state request the link refused never went out: nothing is still to come.
+      await go(1); hooks.refuseWrite = 'Current preset state request'; void requestCurrentPresetState(); await pause(60); hooks.refuseWrite = '';
+      out.refused = { read: await read('post1') };
       // A switch-on still being written when the pedal reports the effect off: the report is newer.
       await go(1); pedalSwitch('pre1', false); await quiet(); await pause(50); hooks.writeDelay = 300;
       void writeC304('Pre FX 1 ON', buildFrame([0x08, 0x03, 0x18, 0x04, 0x20, 0x00], MSG.BypassControl)); await until(() => fx.on.pre1); pedalSwitch('pre1', false); await pause(400); hooks.writeDelay = 0;
@@ -2324,6 +2338,8 @@ async function run() {
     { const s = reads['late state: still to come']; check('… and no values are read while one is still to come', s.before && !s.early, JSON.stringify(s)); }
     check('… once all have come, they are read again', Object.keys(reads).filter(k => k.startsWith('late state')).every(k => reads[k].after === true), JSON.stringify(Object.keys(reads).filter(k => k.startsWith('late state')).map(k => reads[k].after)));
     check('… and when one never comes, not before the connection is made again', reads.never.never.length === 3 && !reads.never.never.includes(true) && reads.never.after, JSON.stringify(reads.never));
+    check('assigning a footswitch puts the stored preset back: no read of an effect that is off there, and the state is asked for without an answer', reads.assigned.stored && !reads.assigned.behind && !reads.assigned.soon && reads.assigned.askedItself && !reads.assigned.later && reads.assigned.other && reads.assigned.bad.length === 0, JSON.stringify(reads.assigned));
+    check('a state request the link refused is not waited for', reads.refused.read === true, JSON.stringify(reads.refused));
     check('a switch-on that ends after the pedal reported the effect off does not count as on', !reads.lateOn.read && reads.lateOn.bad.length === 0, JSON.stringify(reads.lateOn));
     await home();
   }

@@ -6843,7 +6843,9 @@
         const v = (n) => (f[n] && f[n][0] ? f[n][0].value : -1);
         if (v(4) > 63) {
           FS_FIELDS.forEach(([key, n]) => { if (v(n) >= 0 && v(n) < 64) fsSlots[key] = v(n); });
-          notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse));
+          // The pedal drops the unsaved edits and is back on the stored preset. Test hook: hooks.dropAssignReplies.
+          for (const k of FX_BLOCK_KEYS) fx.on[k] = storedOn(state.selectedPreset, k);
+          if (!hooks.dropAssignReplies) { notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); }
         } else { reply(buildFrame([0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
       }
       else if (type === 3) {
@@ -7028,6 +7030,11 @@
       Object.assign(state.amp, s.amp);
       state.gate.on = s.gate.on; NanoLive.gate.setRaw(s.gate.raw);
       tempoBuf = s.tempo || 120;
+    }
+    function storedOn(n, key) {   // whether the preset was stored with that effect on
+      if (saved.has(n)) return JSON.parse(saved.get(n)).blocks[key].on;
+      const p = origin[n - 1] <= 24 ? PRESETS[(origin[n - 1] - 1) % PRESETS.length].fx[key] : null;
+      return Boolean(p && p[1]);
     }
     function fromPreset(n) {
       const p = PRESETS[(n - 1) % PRESETS.length];

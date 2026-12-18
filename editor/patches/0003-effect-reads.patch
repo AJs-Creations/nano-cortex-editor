@@ -8,12 +8,14 @@ after a cancel or a time-out. Reading an effect that is off has crashed a Nano. 
   reply before the read under way was sent is not its reply; a model change cancels the read under way properly.
 - Late state answers (they don't say which request they are for either): the answers still to come are counted, and
   nothing is read while one is. Once two were to come, none of them counts: when all are in, the state is asked for once
-  more, and only that answer, or a new link, allows reads.
+  more, and only that answer, or a new link, allows reads. A request the link refused is not counted.
+- Assigning a footswitch makes the Nano go back to the stored preset: it counts as a preset change here, and the state is
+  asked for also when the Nano doesn't answer.
 Applies on top of 0001 and 0002, and on its own to 1.3.0.
 
 --- a/editor/index.html
 +++ b/editor/index.html
-@@ -3494,6 +3494,81 @@
+@@ -3494,6 +3494,92 @@
      // never build up a backlog: the device always gets the latest value next.
      const gattWriteQueue = [];
      let gattWritePumpRunning = false;
@@ -75,8 +77,12 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
 +          fxReads.askedAt = ++fxReads.tick;
 +        }
 +        if (type === MSG.SetPresetSlotsRequest) {
++          fxReads.change++;
 +          const preset = framePayloadFields(payload)[4];
-+          if (!(preset && preset[0] && preset[0].value > 63)) fxReads.change++;   // (-1: only a footswitch is assigned)
++          if (preset && preset[0] && preset[0].value > 63) {   // (-1) only a footswitch is assigned
++            fxReads.again = true;   // the Nano goes back to the stored preset all the same, and it may not answer
++            setTimeout(fxReads.askAgain, 500);
++          }
 +        }
 +        const turned = fxReads.switchOf(payload);
 +        if (turned && !turned.on) fxReads.switched(turned.key, false);
@@ -85,6 +91,13 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
 +        const read = fxReads.current;
 +        if (!read || read.payload !== payload || state.pendingParamBlock !== read.key || !fxReads.readable(read.key)) return false;
 +        return read.sent = true;
++      },
++      // The link refused it: it never went out, so no answer will come.
++      refused(payload) {
++        if (frameType(payload) !== 1 || !fxReads.owed) return;
++        fxReads.owed--;
++        fxReads.asked = -1;
++        if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
 +      },
 +      // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
 +      went(payload) {
@@ -95,7 +108,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
  
      // Resolves true once the BLE write went through, false if it failed or there was no connection.
      function writeC304(label, payload, coalesceKey = null) {
-@@ -3524,6 +3599,11 @@
+@@ -3524,6 +3610,11 @@
        while (gattWriteQueue.length > 0) {
          const job = gattWriteQueue.shift();
          let ok = false;
@@ -107,7 +120,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          try {
            if (!state.c304) {
              log('ERROR: not connected - C304 characteristic not available');
-@@ -3532,6 +3612,7 @@
+@@ -3532,10 +3623,12 @@
              if (state.c304.writeValueWithResponse) await state.c304.writeValueWithResponse(job.payload);
              else await state.c304.writeValue(job.payload);   // older Web Bluetooth implementations (Bluefy)
              ok = true;
@@ -115,7 +128,12 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
            }
          } catch (err) {
            log('ERROR: BLE write failed for "' + job.label + '": ' + err);
-@@ -3681,6 +3762,7 @@
+         }
++        if (!ok) fxReads.refused(job.payload);
+         job.waiters.forEach(resolve => resolve(ok));
+       }
+ 
+@@ -3681,6 +3774,7 @@
          autoLink.boardAlone = false;
          state.c305.addEventListener('characteristicvaluechanged', onC305);
  
@@ -123,7 +141,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          state.connected = true;
          try { localStorage.setItem('nanoLastDevice', device.id); } catch (err) { /* no storage */ }
          // "Nano Cortex Controller": the hardware controller passes everything on to the Nano.
-@@ -3750,6 +3832,7 @@
+@@ -3750,6 +3844,7 @@
        resetMidiPickup();
        state.protocol.presetLoad = true;
        state.protocol.skipFXModelApply = false;
@@ -131,7 +149,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
        cancelFXParamRefresh();
  
        if (state.presetLoadTimer) clearTimeout(state.presetLoadTimer);
-@@ -3829,6 +3912,7 @@
+@@ -3829,6 +3924,7 @@
        const data = new Uint8Array(event.target.value.buffer.slice(0));
        if (frameType(data) === MSG.TunerMetering) { handleTunerMetering(data); return; }
        if (frameType(data) === 64 && capMeter(data)) return;   // capture meters (many per second, not logged)
@@ -139,7 +157,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
        if (frameType(data) === MSG.ControllerSwitch) { controllerSwitch(data); return; }
        if (ctlPacket(data)) return;
        log('RX C305: ' + hex(data.slice(0, 24)) + (data.length > 24 ? ' ...' : ''));
-@@ -4067,6 +4151,7 @@
+@@ -4067,6 +4163,7 @@
        state.stateMode = 'idle';
  
        state.protocol.presetLoad = false;
@@ -147,7 +165,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
  
        requestCabIRParamRefresh();
        queueFXParamRefreshes();
-@@ -4194,6 +4279,7 @@
+@@ -4194,6 +4291,7 @@
        const entry = fields[31] && fields[31][0] ? fields[31][0] : null;
        if (!entry || !entry.raw || entry.raw.length < 5) {
          log('FX bypass states not found.');
@@ -155,7 +173,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          return;
        }
  
-@@ -4203,6 +4289,7 @@
+@@ -4203,6 +4301,7 @@
  
        keys.forEach((key, index) => {
          const reported = entry.raw[index] === 0, switched = fxSwitch.switched[key];
@@ -163,7 +181,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          if (otherPreset || reported !== fxSwitch.reported[key] || reported === switched) {
            delete fxSwitch.switched[key];   // the report moved or agrees: it counts
            state.blocks[key].on = reported;
-@@ -4790,11 +4877,13 @@
+@@ -4790,11 +4889,13 @@
      function cancelFXParamRefresh() {
        state.paramRefreshQueue = [];
        const cancelledBlock = state.pendingParamBlock;
@@ -178,7 +196,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
      }
  
      // Only active blocks are read: querying bypassed blocks crashed the Nano.
-@@ -4824,7 +4913,7 @@
+@@ -4824,7 +4925,7 @@
        const cfg = blockSlotConfig[blockKey];
        const block = state.blocks[blockKey];
  
@@ -187,7 +205,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          requestNextFXParamRefresh();
          return;
        }
-@@ -4832,18 +4921,26 @@
+@@ -4832,18 +4933,26 @@
        state.pendingParamBlock = blockKey;
  
        if (state.pendingParamTimer) clearTimeout(state.pendingParamTimer);
@@ -220,7 +238,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
      }
  
      function isFXParamRefreshResponse(data) {
-@@ -4870,6 +4967,10 @@
+@@ -4870,6 +4979,10 @@
          log('FX parameter response received with no pending block.');
          return;
        }
@@ -231,7 +249,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
  
        const block = state.blocks[blockKey];
        const floatByteLength = data[5];
-@@ -5809,6 +5910,7 @@
+@@ -5809,6 +5922,7 @@
          if (value(1) !== 1 || !key) return false;
          const block = state.blocks[key], on = value(4) === 0;
          fxSwitch.switched[key] = on;
@@ -239,7 +257,7 @@ Applies on top of 0001 and 0002, and on its own to 1.3.0.
          log('Controller: ' + block.title + ' ' + (on ? 'on' : 'off'));
          if (block.on !== on) {
            block.on = on;
-@@ -8062,8 +8164,8 @@
+@@ -8062,8 +8176,8 @@
  
        if (!readBack || !block.on) return;
        setTimeout(() => {
