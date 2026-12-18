@@ -121,12 +121,16 @@
   // cab's 94, only asks for the cab's level and filters: it has to go out as soon as a new preset's state is in.)
   const EDIT_TYPES = new Set([26, 28, 31, 62, 94, 99, 136]);
   const SAVE_TYPE = 3;   // saves the current sound, so it is only right for the sound it was asked for
+  const TEMPO_TYPE = 145;   // a frame with field 5 carries a tempo; without it, it only asks or closes the pedal's tempo screen
+  function forThisPreset(payload) {
+    const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    return EDIT_TYPES.has(type) || type === SAVE_TYPE || (type === TEMPO_TYPE && Boolean(framePayloadFields(payload)[5]));
+  }
   // Edits and saves still waiting in the queue were made for the preset that is gone. Everything else stays, such as the
   // write that closes the pedal's tempo screen.
   function dropQueuedEdits() {
     for (let i = gattWriteQueue.length - 1; i >= 0; i--) {
-      const type = frameType(gattWriteQueue[i].payload);
-      if (!EDIT_TYPES.has(type) && type !== SAVE_TYPE) continue;
+      if (!forThisPreset(gattWriteQueue[i].payload)) continue;
       const [job] = gattWriteQueue.splice(i, 1);
       log('Not sent, the preset changed: ' + job.label);
       job.waiters.forEach(resolve => resolve(false));
@@ -140,7 +144,7 @@
   // is sent later (a knob that still settles, a tempo step, a switch behind another one) opens one first with `begin`.
   // A write the pedal did not take leaves the record `failed`: the screen shows what the pedal doesn't have, until the same
   // thing is written again or the pedal has reported it (`seen`).
-  const TEMPO_TYPE = 145;   // an edit only with a tempo in it (field 5), and not in the message that opens the tempo screen or plays it live
+  // (A tempo frame is an edit only with a tempo in it, and not when it opens the tempo screen or plays the tempo live.)
   function editKey(payload, coalesceKey) {
     const type = payload && payload.length >= 6 ? frameType(payload) : null;
     if (type !== TEMPO_TYPE && !EDIT_TYPES.has(type)) return null;
@@ -160,7 +164,7 @@
     failures: 0,   // grows with every failed write
     get(key) {
       let r = edits.records.get(key);
-      if (!r || r.token !== presetToken()) { r = { key, token: presetToken(), begun: 0, settle: null, sending: 0, failedAt: 0 }; edits.records.set(key, r); }
+      if (!r || r.token !== presetToken()) { r = { key, token: presetToken(), begun: 0, settle: null, sending: 0, takenAt: 0, failedAt: 0 }; edits.records.set(key, r); }
       return r;
     },
     list: () => [...edits.records.values()].filter((r) => r.token === presetToken() && (r.begun || r.sending || r.failedAt)),
@@ -174,7 +178,7 @@
       r.sending++;
       return written.then((ok) => {
         r.sending--;
-        if (ok) r.failedAt = 0; else edits.fail(key, r);
+        if (ok) { r.failedAt = 0; r.takenAt = Date.now(); } else edits.fail(key, r);
         return ok;
       });
     },
@@ -186,7 +190,9 @@
     },
     flush() { for (const r of edits.list()) if (r.begun && r.settle) r.settle(); },
     waiting: (key) => edits.list().some((r) => r.key === key && r.begun > 0),
-    pending: () => edits.list().some((r) => r.begun || r.sending),
+    pending: (key) => edits.list().some((r) => (key === undefined || r.key === key) && (r.begun || r.sending)),
+    // A read asked for at `askedAt` can't know this edit: it is still on its way, or the pedal took it later.
+    newerThan(askedAt, key) { const r = edits.get(key); return Boolean(r.begun || r.sending || r.takenAt > askedAt); },
     // The pedal reported a value that isn't the one here: turned or switched on it. Nothing is under way for it, but a save
     // that has gone out doesn't cover it.
     movedOnPedal() { edits.seq++; },
@@ -204,7 +210,7 @@
   const coreWrite = window.writeC304;
   window.writeC304 = function (label, payload) {
     const type = payload && payload.length >= 6 ? frameType(payload) : null;
-    if ((EDIT_TYPES.has(type) || type === SAVE_TYPE) && state.connected && !presetSettled()) {
+    if (state.connected && !presetSettled() && forThisPreset(payload)) {
       log('Not sent, this preset has not been read yet: ' + label);
       return Promise.resolve(false);
     }
