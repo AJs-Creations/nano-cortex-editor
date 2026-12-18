@@ -1953,9 +1953,56 @@ async function run() {
       const second = await saves(); const asked = tx(m).filter(t => /^Current preset state request/.test(t)).length;
       const dirty = __isDirtyForPrompt();
       state.presetDirty = false; const dirtyByItself = __isDirtyForPrompt();
-      return { tried, first, second, asked, dirty, dirtyByItself };
+      // The pedal answers now: the state, and what comes in replies of its own.
+      hooks.dropStateReads = false; hooks.cabReplies = Object.fromEntries([1, 2, 3, 4, 5].map(n => [n, [-8, 100, 9000]]));
+      if (state.stateMode === 'current') state.stateMode = 'idle';
+      await NanoLive.readCurrentState();
+      if (/effect parameter/.test(kind)) paramReply();
+      if (/cab level/.test(kind)) void requestCabIRParamRefresh();
+      await quiet(); await until(() => !state.exp.pending); await until(() => !NanoLive.edits?.failed().length, 800);
+      const left = NanoLive.edits?.failed(), m2 = __ui.logSeq;
+      const then = await __nanoAgentUI.doSave();
+      const third = [tx(m2).some(t => /^save preset/.test(t)), then && then.ok, left];
+      delete hooks.cabReplies;
+      return { tried, first, second, asked, dirty, dirtyByItself, third };
     }
-    return { run, failed, ready, quiet, until, tx, pause, names: Object.keys(points), hooks, real };
+    function paramReply() {
+      clearTimeout(state.paramRefreshDrainTimer); clearTimeout(state.pendingParamTimer); state.paramRefreshDiscardPending = false;   // (a read of an earlier round)
+      state.paramRefreshQueue = ['post3']; state.pendingParamBlock = null; requestNextFXParamRefresh();
+      const body = state.blocks.post3.params.flatMap(() => float32LE(0.5));
+      handleFXParamRefreshResponse(new Uint8Array([body.length + 8, 0xC0, 0x08, 0x06, 0x22, body.length, ...body, 0x8A, 0, 0, 0]));
+    }
+    // Something reported by the pedal itself once the save went out: another value, or the one we just wrote (its echo).
+    const report = (type, body) => { const d = buildFrame(body, type); window.onC305({ target: { value: { buffer: d.buffer } } }); };
+    const control = (id, raw) => report(26, [0x08, 0x01, 0x18, id, ...(raw ? [0x20, ...encodeVarint(raw)] : []), 0x30, 0x01]);
+    const enable = (slot, on) => report(31, [0x08, 0x01, 0x18, slot, 0x20, on ? 0 : 1]);
+    const range = () => state.blocks.post3.params.find(p => p.meta && p.meta.kind === 'range');
+    const param = (raw) => { const i = range().wireIndex ?? range().index; report(99, [0x08, 0x01, 0x18, 4, ...(i ? [0x20, i] : []), 0x2D, ...float32LE(raw)]); };
+    const other = (raw) => raw > 120 ? raw - 40 : raw + 40;
+    const reports = {
+      'an amp knob': (same) => control(0, same ? state.amp.gain : other(state.amp.gain)),
+      'the capture volume': (same) => control(10, same ? captureDbToRaw(state.captureVolumeDb) : other(captureDbToRaw(state.captureVolumeDb))),
+      'the gate amount': (same) => control(11, same ? NanoLive.gate.raw : 150),
+      'an effect value': (same) => { const raw = Math.round(paramValueToNormalized(range()) * 255); param(same ? raw : other(raw)); },
+      'an effect switch': (same) => enable(8, same ? state.blocks.post3.on : !state.blocks.post3.on),
+      'the tempo': (same) => report(145, [0x08, 0x01, 0x18, 0x01, 0x2D, ...float32LE(same ? state.presetTempo : state.presetTempo + 7)]),
+      'the gate switch': (same) => enable(9, same ? state.gate.on : !state.gate.on),
+    };
+    async function reported(what, name, same) {
+      await ready('');
+      // Values between two of the pedal's steps, so that their echo is not exactly what is shown.
+      state.amp.gain = 99; void setAmpKnob('gain', 99); void setCaptureVolumeDb(-7); void setGateReduction(44);
+      const p = range(); void setFXParam('post3', p, coerceParamValue(p, p.meta.min + (p.meta.max - p.meta.min) * 0.37)); await quiet();
+      const release = await points['after its write, before it is confirmed'](async () => { start[what](); await primary(); }, what);
+      const m = __ui.logSeq;
+      reports[name](same);
+      const open = NanoLive.edits?.open();
+      release();
+      await until(() => !state.saveBusy && !window.__saving?.(), 9000); await pause(60); await quiet();
+      const sent = tx(m);
+      return { followed: sent.some(t => follow[what].test(t)), open, edits: sent.filter(t => /^(Amp|Capture volume|Gate|Post FX 3 (ON|OFF|param [^r]))/.test(t)), toast: document.getElementById('toast').textContent };
+    }
+    return { run, failed, reported, reports: Object.keys(reports), ready, quiet, until, tx, pause, names: Object.keys(points), hooks, real };
   })(); 0`);
   for (const what of ['Save and switch', 'Save as']) for (const point of await js('__late.names')) {
     const bad = [];
@@ -1967,27 +2014,21 @@ async function run() {
   }
   // An edit the pedal did not take: nothing is saved, at once or on a second try, until the pedal has been read again.
   {
-    const bad = [];
+    const bad = [], stuck = [];
     for (const [kind, , label, firmware] of LATE_KINDS) {
       const refuse = { '^Post FX 3 (ON|OFF)': 'Post FX 3 O', '^Gate (ON|OFF)': 'Gate O', 'capture change': '08C0', 'slot select': 'Cab/IR slot', 'model select': 'Post FX 3 model', '^Post FX 3 param [^r]': 'Post FX 3 param', '^Tempo [\\d.]+ BPM': 'Tempo ' }[label] || label.slice(1);
       const r = await js(`__late.failed(${JSON.stringify(kind)}, ${JSON.stringify(label)}, ${JSON.stringify(firmware || '')}, ${JSON.stringify(refuse)})`);
       if (!(r.tried >= 1 && !r.first[0] && /did not reach the pedal/.test(r.first[1]) && !r.second[0] && r.asked >= 1 && r.dirtyByItself)) bad.push([kind, r]);
+      if (!r.third[0] || !r.third[1]) stuck.push([kind, r.third]);
     }
     check('an edit the pedal did not take keeps Save from saving, also the second time before the pedal was read (every kind)', bad.length === 0, bad.length + ' ' + JSON.stringify(bad).slice(0, 1800));
-    // Read again: the state, then what comes in replies of its own.
+    check('… and once the pedal has answered, the next Save goes out (every kind)', stuck.length === 0, JSON.stringify(stuck));
+    // The same when only the opening of the tempo screen failed.
     await js(`__late.ready('')`);
     const after = await js(`(async () => {
       const out = {}, hooks = __demo.hooks, save = async () => { const m = __ui.logSeq; await __nanoAgentUI.doSave(); return __late.tx(m).some(t => /^save preset/.test(t)); };
       for (const [name, edit, refuse, answer] of [
-        ['gate', () => setGateReduction(33), 'Gate reduction', null],
-        ['tempo', () => __tempo.commit(133), 'Tempo 133', null],
         ['opening the tempo screen', () => __tempo.commit(134), 'Tempo screen open', null],
-        ['expression', () => __exp.commit(), 'Save expression', null],
-        ['parameter', () => setFXParam('post3', state.blocks.post3.params[0]), 'Post FX 3 param ' + state.blocks.post3.params[0].name, () => {
-          state.paramRefreshQueue = ['post3']; state.pendingParamBlock = null; requestNextFXParamRefresh();
-          const n = state.blocks.post3.params.length; const body = Array.from({ length: n }, () => float32LE(0.5)).flat();
-          handleFXParamRefreshResponse(new Uint8Array([body.length + 8, 0xC0, 0x08, 0x06, 0x22, body.length, ...body, 0x8A, 0, 0, 0]));
-        }],
       ]) {
         await __late.ready('');
         hooks.dropStateReads = true; hooks.refuseWrite = refuse; void edit(); const first = await save();
@@ -1998,7 +2039,19 @@ async function run() {
       }
       return out;
     })()`);
-    check('… and once the pedal was read, it saves', Object.values(after).every(([first, then]) => !first && then), JSON.stringify(after));
+    check('… also when the opening of the tempo screen failed', Object.values(after).every(([first, then]) => !first && then), JSON.stringify(after));
+  }
+  // Turned or switched on the pedal itself after the save went out: it is not in the save, so nothing may drop it. What the
+  // pedal only repeats of our own writes doesn't count.
+  for (const what of ['Save and switch', 'Save as']) {
+    const moved = [], echoed = [];
+    for (const name of await js('__late.reports')) {
+      const run = (same) => js(`__late.reported(${JSON.stringify(what)}, ${JSON.stringify(name)}, ${same})`);
+      let r = await run(false); if (r.followed || r.open || r.edits.length) moved.push([name, r]);
+      r = await run(true); if (!r.followed || r.open || r.edits.length) echoed.push([name, r]);
+    }
+    check(what + ': a value changed on the pedal after the save went out keeps the preset', moved.length === 0, JSON.stringify(moved).slice(0, 1500));
+    check('… and the echo of our own writes does not', echoed.length === 0, JSON.stringify(echoed).slice(0, 1500));
   }
   // A switch that waits its turn and an expression knob that still settles are unsaved edits too.
   const unsaved = await js(`(async () => {
@@ -4005,6 +4058,38 @@ async function run() {
   };
   await tempoRaces('2.2.1');
   await tempoKept('2.2.1');
+  // Before 2.3 a trainer step, or a tap on the pedal, only plays: it is not the preset's tempo, for `set_tempo` and for an
+  // edit still settling alike. Preset 4 has 140.
+  const liveOnly = async (run) => {
+    await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
+    await js('__tempo.setFollow(true)');
+    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+    const out = await run();
+    await settle(); await frame();
+    const tx = (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).filter(t => /^TX (Live tempo|Preset tempo|save preset)/.test(t)).map(t => t.replace(/^TX /, '').replace(/ BPM.*|:.*/, ''));
+    const q = { out, tx, preset: await js('state.presetTempo'), shown: await tempoVal(), metro: await js('__metro.effectiveBpm()'), open: await js('!!NanoLive.edits?.open("tempo")') };
+    await js('__tempo.setFollow(false); state.presetDirty = false');
+    return q;
+  };
+  const trainer = (bpm) => js(`__metro.setBpm(${bpm}, 'trainer')`);
+  const setTempo = (bpm) => js(`Promise.resolve(__nanoAgentUI.setTempo(${bpm}))`);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  let lv = await liveOnly(async () => { await trainer(128); await settle(); return [await js('state.presetTempo'), await tempoVal(), await js('__metro.effectiveBpm()')]; });
+  check('2.2.1: a trainer step plays and shows 128, the preset’s tempo stays 140', same(lv.out, [140, '128', 128]) && same(lv.tx, ['Live tempo 128']), JSON.stringify(lv));
+  lv = await liveOnly(async () => { await trainer(128); await settle(); return [await setTempo(128), await setTempo(128)]; });
+  check('2.2.1: set_tempo with the tempo the trainer plays is written into the preset, once', same(lv.out, [true, true]) && lv.tx.filter(t => t === 'Preset tempo 128').length === 1 && lv.preset === 128, JSON.stringify(lv));
+  lv = await liveOnly(async () => { await rx145(133); await frame(); const shown = await tempoVal(); return [shown, await setTempo(133)]; });
+  check('… the same for a tempo tapped on the pedal', same(lv.out, ['133', true]) && lv.tx.filter(t => t === 'Preset tempo 133').length === 1, JSON.stringify(lv));
+  lv = await liveOnly(async () => { await click('[data-fk="tempo-up"]'); await trainer(128); await sleep(1000); });
+  check('2.2.1: a step still settling is written as asked for, not as the trainer’s, and the trainer goes on', same(lv.tx, ['Live tempo 141', 'Live tempo 128', 'Preset tempo 141']) && lv.preset === 141 && lv.metro === 128 && !lv.open, JSON.stringify(lv));
+  lv = await liveOnly(async () => { await click('[data-fk="tempo-up"]'); await trainer(128); await js('__nanoAgentUI.doSave().then(() => 0)'); });
+  check('… also when Save comes first', same(lv.tx, ['Live tempo 141', 'Live tempo 128', 'Preset tempo 141', 'save preset 4']) && lv.preset === 141, JSON.stringify(lv));
+  lv = await liveOnly(async () => { await trainer(128); await click('[data-fk="tempo-bpm"]'); await key('Return'); });
+  check('2.2.1: Return in the field nobody typed into does not write the trainer’s tempo', same(lv.tx, ['Live tempo 128']) && lv.preset === 140, JSON.stringify(lv));
+  lv = await liveOnly(async () => { await trainer(128); await js(tempoField + '.focus()'); await js(tempoField + '.select()'); await type('140'); await key('Return'); });
+  check('… and the preset’s own tempo typed there is played again', lv.tx.includes('Live tempo 140') && lv.shown === '140' && lv.metro === 140, JSON.stringify(lv));
+  await js('__demo.forget?.(4)');
+  await js(`selectPreset(${tempoOrigin}).then(() => __demo.load(${tempoOrigin}))`); await loaded(); await settle(); await cleanSlate(); await frame();
 
   // ---------------------------------------------------------------- pedal tempo and metronome on NanOS 2.3.0
   // (docs/HANDOFF-NANOS-2.3.md, "Pedal tempo and metronome"). Type 145 TempoScreenMessage: the first 3:1 after a close

@@ -652,13 +652,13 @@
     state.presetNames.set(n, name);
     if (ui.demo) demo.store(n);
     ui.sideSig = '';
-    const saved = 'Saved as preset ' + n + ', ' + name;
+    const told = 'Sent to the pedal as preset ' + n + ', ' + name + '. The pedal doesn\u2019t confirm it';
     const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
-      : !covers() ? 'Your later edits are not in it, so the editor stays on preset ' + sound.n + '.' : '';
-    if (stay) { toast(saved + '. ' + stay); render(); return ''; }
+      : !covers() ? 'What changed after that may not be in it, so the editor stays on preset ' + sound.n + '.' : '';
+    if (stay) { toast(told + '. ' + stay); render(); return ''; }
     await selectPreset(n);
     if (ui.demo) demo.load(n);
-    toast(saved);
+    toast(told);
     render();
     scrollPresetIntoView();
     return '';
@@ -1548,7 +1548,10 @@
   const tempoWholeFrame = (bpm, global, s) => buildFrame([0x18, 0x01, 0x20, global ? 1 : 0, 0x2D, ...float32LE(bpm), 0x30, 0x00,
     0x3D, ...float32LE(s.volume), 0x40, s.muted ? 1 : 0, 0x48, s.timeSig, 0x50, s.note, 0x58, s.sound], TEMPO_MSG);
   const tempoCloseFrame = () => buildFrame([0x18, 0x00], TEMPO_MSG);
-  const tempo = { lastLive: null, commitTimer: null, taps: [], ctl: null, dragging: false };
+  // state.presetTempo is the preset's tempo: what it has, or what was asked for while its edit (NanoLive.edits 'tempo') is
+  // open. live: what the pedal only plays before 2.3 (a trainer step, a tap on the pedal), null when that is the same.
+  const tempo = { lastLive: null, live: null, commitTimer: null, taps: [], ctl: null, dragging: false };
+  const shownTempo = () => (tempo.live !== null ? tempo.live : state.presetTempo);
 
   // The pedal metronome (≥ 2.3). The pedal never reports these settings, so the editor keeps its own copy
   // (localStorage "pedalMetronome") and sends it whole when the user changes one of them.
@@ -1661,7 +1664,7 @@
   // What a preset change (here or on the pedal) ends: everything begun for the last preset's tempo.
   function dropTempoEdits() {
     cancelTempoCommit();
-    tempo.lastLive = null; tempo.taps = []; tempo.dragging = false;
+    tempo.lastLive = null; tempo.live = null; tempo.taps = []; tempo.dragging = false;
     abandonTempo();
   }
   // (An abandoned screen still opening only waits to be closed.)
@@ -1677,7 +1680,7 @@
 
   // Everything that shows the tempo: the inspector field and the metronome when it follows the preset.
   function tempoChanged() {
-    metro.presetTempo = state.connected && Number(state.presetTempo) > 0 ? state.presetTempo : null;
+    metro.presetTempo = state.connected && Number(shownTempo()) > 0 ? shownTempo() : null;
     renderTempo();
     if (metro.open) renderMetro();
   }
@@ -1697,15 +1700,19 @@
     }
     const bpm = clampTempo(v);
     if (!keepCommit) cancelTempoCommit();
-    state.presetTempo = bpm; tempo.lastLive = bpm;
-    if (!keepCommit) NanoLive.edits.begin('tempo', flushTempo);   // open until tempoCommit() writes it into the preset
+    if (keepCommit) tempo.live = bpm === state.presetTempo ? null : bpm;   // the trainer's: played, never the preset's
+    else {
+      state.presetTempo = bpm; tempo.lastLive = bpm; tempo.live = null;
+      NanoLive.edits.begin('tempo', flushTempo);   // open until tempoCommit() writes it into the preset
+    }
     writeC304('Live tempo ' + bpm + ' BPM', tempoFrame(1, bpm), 'tempo-live');
     tempoChanged();
     return true;
   }
   // One scope-0 write with the final value. A typed value goes out live first so the pedal plays it at once.
   // ≥ 2.3: the value is written (open → answer → write) and the screen closes at once.
-  function tempoCommit(v) {
+  // settling: the steps went out live already, and what plays since then (the trainer) goes on.
+  function tempoCommit(v, settling = false) {
     if (!state.connected || presetUnreadRefuses()) return;
     if (tempo23()) {
       const bpm = clampTempo(v);
@@ -1722,8 +1729,8 @@
     const bpm = clampTempo(v);
     const pending = tempo.commitTimer !== null || tempo.lastLive !== null;
     cancelTempoCommit();
-    if (bpm === state.presetTempo && !pending && !NanoLive.edits.open('tempo')) { tempoChanged(); return; }   // nothing changed
-    if (tempo.lastLive !== bpm) writeC304('Live tempo ' + bpm + ' BPM', tempoFrame(1, bpm), 'tempo-live');
+    if (bpm === state.presetTempo && !pending && tempo.live === null && !NanoLive.edits.open('tempo')) { tempoChanged(); return; }   // nothing changed
+    if (!settling && (tempo.lastLive !== bpm || tempo.live !== null)) { writeC304('Live tempo ' + bpm + ' BPM', tempoFrame(1, bpm), 'tempo-live'); tempo.live = null; }
     tempo.lastLive = null;
     state.presetTempo = bpm;
     writeC304('Preset tempo ' + bpm + ' BPM', tempoFrame(0, bpm));
@@ -1731,7 +1738,7 @@
   }
   function tempoCommitSoon(ms) {
     if (tempo23()) { closeScreenSoon(ms); return; }
-    cancelTempoCommit(); tempo.commitTimer = setTimeout(() => { tempo.commitTimer = null; tempoCommit(state.presetTempo); }, ms);
+    cancelTempoCommit(); tempo.commitTimer = setTimeout(() => { tempo.commitTimer = null; tempoCommit(state.presetTempo, true); }, ms);
   }
   // Commit delays, the same in the native editor: −/+, arrows and scrubbing settle after 0.8 s, Tap after 2.6 s
   // (time for more taps), metronome changes when following the preset tempo after 1.5 s.
@@ -1751,7 +1758,7 @@
   // Save right after a step: commit first so the saved preset carries the tempo (the official app does the same).
   // ≥ 2.3: the pending write goes out and the screen closes before the save frame (waiting for the open if needed).
   async function flushTempo() {
-    if (!tempo23()) { if (NanoLive.edits.waiting('tempo')) tempoCommit(state.presetTempo); return; }
+    if (!tempo23()) { if (NanoLive.edits.waiting('tempo')) tempoCommit(state.presetTempo, true); return; }
     tempoLink();
     if (scr.state === 'opening') { scr.closeWhenOpen = true; const p = scr.opened; if (p) await p; }
     else closeScreen();
@@ -1788,7 +1795,7 @@
     // The stored tempo, from a read that doesn't know the step or tap still settling here: that one stays. (After a change
     // of preset the edit is gone, and this is the new one's tempo.)
     if (NanoLive.edits.newerThan(state.stateAskedAt, 'tempo')) return;
-    cancelTempoCommit(); tempo.lastLive = null;
+    cancelTempoCommit(); tempo.lastLive = null; tempo.live = null;
     NanoLive.edits.seen(key => key === 'tempo', state.stateAskedAt);
     state.presetTempo = clampTempo(v);
     tempoChanged();
@@ -1808,16 +1815,17 @@
       scr.pedalBpm = bpm;
       if (bpm === state.presetTempo) return;
       log('Pedal tempo: ' + fmtTempo(bpm) + ' BPM');
+      NanoLive.edits.movedOnPedal();   // Save stores the tempo the pedal plays
       state.presetTempo = bpm;
       tempoChanged();
       return;
     }
     const bpm = clampTempo(v);
-    if (bpm === state.presetTempo) return;
+    if (bpm === shownTempo()) return;
     if (tempo.commitTimer !== null || tempo.dragging) return;   // an echo of our own writes while the user is still changing it
     log('Pedal tempo: ' + bpm + ' BPM');   // shown (and followed by the metronome), not written into the preset
     tempo.lastLive = null;
-    state.presetTempo = bpm;
+    tempo.live = bpm === state.presetTempo ? null : bpm;
     tempoChanged();
   }
   const coreOnC305ForTempo = window.onC305;
@@ -1955,13 +1963,13 @@
     input.addEventListener('input', () => { if (typedFor === null) typedFor = NanoLive.presetToken(); });
     return {
       enter() {
-        if (typedFor === null) { if (Number(state.presetTempo) > 0) tempoCommit(state.presetTempo); return; }
+        if (typedFor === null) { if (Number(state.presetTempo) > 0 && (tempo.live === null || NanoLive.edits.open('tempo'))) tempoCommit(state.presetTempo, true); return; }
         if (input.value.trim() && this.mine()) tempoCommit(input.value);
       },
       leave() {
         if (typedFor === null) return;
         const v = Number(input.value);
-        if (input.value.trim() && Number.isFinite(v) && this.mine() && clampTempo(v) !== state.presetTempo) tempoCommit(v);
+        if (input.value.trim() && Number.isFinite(v) && this.mine() && (clampTempo(v) !== state.presetTempo || tempo.live !== null)) tempoCommit(v);
       },
       mine() {
         const token = typedFor;
@@ -1979,7 +1987,7 @@
     if (tempo.ctl) return tempo.ctl.root;
     const input = el('input', { class: 'tempo-num', type: 'text', inputmode: 'numeric', maxlength: '3', spellcheck: 'false', 'aria-label': 'Preset tempo (BPM)', dataset: { fk: 'tempo-bpm' } });
     const typed = bindTempoField(input);
-    const stepBy = (d) => tempoStep((Number(state.presetTempo) || 120) + d);
+    const stepBy = (d) => tempoStep((Number(shownTempo()) || 120) + d);
     const btn = (fk, label, d, text) => el('button', { type: 'button', tabindex: '-1', 'aria-label': label, title: label + ' (Shift: ' + (d > 0 ? '+' : '−') + '10)', dataset: { fk }, onclick: (e) => stepBy(e.shiftKey ? d * 10 : d) }, text);
     const down = btn('tempo-down', 'Slower', -1, '−'), up = btn('tempo-up', 'Faster', 1, '+');
     const tap = el('button', { type: 'button', class: 'btn small tempo-tap', title: 'Tap the tempo (two taps or more)', dataset: { fk: 'tempo-tap' }, onclick: tempoTap }, 'Tap');
@@ -2000,13 +2008,13 @@
       if (e.button !== 0 || !state.connected || (tempo23() && scr.extClock) || presetUnreadRefuses()) return;
       e.preventDefault();
       const preset = NanoLive.presetToken(), mine = () => NanoLive.presetToken() === preset;
-      const x0 = e.clientX, from = Number(state.presetTempo) || 120;
+      const x0 = e.clientX, from = Number(shownTempo()) || 120;
       let moved = false;
       tempo.dragging = true;
       document.body.style.cursor = 'ew-resize';
       const move = (ev) => {
         const v = clampTempo(from + Math.trunc((ev.clientX - x0) / (ev.shiftKey ? 16 : 4)));
-        if (v === state.presetTempo || !mine()) return;
+        if (v === shownTempo() || !mine()) return;
         moved = true; tempoLive(v);
       };
       const up = () => {
@@ -2031,9 +2039,9 @@
     const c = tempo.ctl;
     if (!c) return;
     const on = state.connected;
-    const known = on && Number(state.presetTempo) > 0;
+    const known = on && Number(shownTempo()) > 0;
     const v23 = tempo23(), locked = v23 && scr.extClock;
-    if (document.activeElement !== c.input) c.input.value = known ? fmtTempo(state.presetTempo) : '';
+    if (document.activeElement !== c.input) c.input.value = known ? fmtTempo(shownTempo()) : '';
     c.input.placeholder = '–';
     c.input.maxLength = v23 ? 5 : 3;
     c.input.inputMode = v23 ? 'decimal' : 'numeric';
@@ -3532,7 +3540,7 @@
       irAudition.stopping = false;
       if (capturePreviewWasActive) notifyPreviewState(false, '', 'The Nano Cortex disconnected; live preview stopped.');
       if (irPreviewWasActive) log('IR preview ended because the Nano Cortex disconnected.');
-      ui.lastAction = ''; state.presetTempo = null;
+      ui.lastAction = ''; state.presetTempo = null; tempo.live = null;
     }
     if (!connected) { state.exp.loaded = false; state.exp.preset = null; }
     render();
@@ -4029,7 +4037,7 @@
     renderChain();
     renderExpPill();
     if (!ui.editing && !tempoFocused()) renderInspector();
-    metro.presetTempo = state.connected && Number(state.presetTempo) > 0 ? state.presetTempo : null;
+    metro.presetTempo = state.connected && Number(shownTempo()) > 0 ? shownTempo() : null;
     renderTempo();
     renderVeil();
     renderStatus();
@@ -7096,7 +7104,7 @@
     // True once the pedal took the tempo (≥ 2.3 its screen opens first), or when it already had it.
     setTempo: async (bpm) => {
       const edits = NanoLive.edits, asked = Date.now();
-      if (bpm === state.presetTempo && !edits.open('tempo')) return true;
+      if (bpm === state.presetTempo && tempo.live === null && !edits.open('tempo')) return true;
       tempoCommit(bpm);
       await waitUntil(() => !edits.pending('tempo'), 3000);
       return !edits.open('tempo') && edits.get('tempo').takenAt >= asked;

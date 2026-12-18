@@ -193,6 +193,9 @@
     pending: (key) => edits.list().some((r) => (key === undefined || r.key === key) && (r.begun || r.sending)),
     // A read asked for at `askedAt` can't know this edit: it is still on its way, or the pedal took it later.
     newerThan(askedAt, key) { const r = edits.get(key); return Boolean(r.begun || r.sending || r.takenAt > askedAt); },
+    // The pedal reported a value that isn't the one here: turned or switched on it. Nothing is under way for it, but a save
+    // that has gone out doesn't cover it.
+    movedOnPedal() { edits.seq++; },
     failed: () => edits.list().filter((r) => r.failedAt).map((r) => r.key),
     open: (key) => edits.list().some((r) => key === undefined || r.key === key),
     // The pedal reported it in a read asked for at `askedAt`: a failed edit is off the screen then.
@@ -265,7 +268,7 @@
       if (known && state.selectedPreset !== loadedPreset) { presetLoads++; dropQueuedEdits(); }   // the pedal is on another one than it last said
       presetKnown();
     }
-    edits.seen((key) => !/^(param|cab|expression)/.test(key) && (models || !/^(model|mic)/.test(key)) && (tempo || key !== 'tempo'), state.stateAskedAt);
+    edits.seen((key) => !/^(param:|cab:|expression)/.test(key) && (models || !/^(model|mic)/.test(key)) && (tempo || key !== 'tempo'), state.stateAskedAt);
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
   }
 
@@ -491,6 +494,8 @@
     }
     const [kind, key] = CONTROLS[control];
     let changed = false;
+    // In the pedal's own steps: what comes back of our own write is that write rounded to one of them.
+    if (raw !== (kind === 'amp' ? Math.round(state.amp[key]) : kind === 'capture' ? captureDbToRaw(state.captureVolumeDb) : gate.raw)) edits.movedOnPedal();
     if (kind === 'amp') { if (state.amp[key] !== raw) { state.amp[key] = raw; changed = true; } }
     else if (kind === 'capture') { const db = captureRawToDb(raw); if (state.captureVolumeDb !== db) { state.captureVolumeDb = db; changed = true; } }
     else if (gate.setRaw(raw)) changed = true;
@@ -510,6 +515,7 @@
     if (!p) return false;
     recentFXParam = { raw, at: Date.now() };
     const next = normalizedToParamValue(p, raw / 255);
+    if (p.value !== next && (!notEnum(p) || Math.abs(paramValueToNormalized(p) * 255 - raw) > 0.5)) edits.movedOnPedal();   // (not our own write, rounded)
     if (p.value !== next) {
       p.value = next;
       if (block.paramsLoaded) {   // only this value is now known: a saved set stays marked as saved
@@ -521,16 +527,19 @@
     return true;
   }
 
-  // 31 with an enable slot: an FX block switched on the pedal (field 4 left out = 0 = on).
+  // 31 with an enable slot: an FX block switched on the pedal (field 4 left out = 0 = on). The gate's is read back.
+  const GATE_ENABLE_SLOT = 9;
   function onEnableReport(f) {
     const slot = field(f, 3), value = field(f, 4);
     if (!slot || slot.wire !== 0 || (value && value.wire !== 0)) return false;
     const v = value ? value.value : 0;
+    if (slot.value === GATE_ENABLE_SLOT && state.gate.on !== (v === 0) && !hooks.keepLocalBypass('gate', v === 0)) edits.movedOnPedal();
     const key = FX_BLOCK_KEYS.find(k => blockSlotConfig[k] && blockSlotConfig[k].enableSlot === slot.value);
     if (!key || (v !== 0 && v !== 1)) return false;
     const enabled = v === 0;
     if (hooks.keepLocalBypass(key, enabled)) return true;
     if (state.blocks[key].on !== enabled) {
+      edits.movedOnPedal();
       state.blocks[key].on = enabled;
       if (enabled) readAfterEnable(key);   // its values could not be read while it was off (saved values show until then)
       render();
