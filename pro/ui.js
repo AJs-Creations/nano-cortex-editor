@@ -652,13 +652,13 @@
     state.presetNames.set(n, name);
     if (ui.demo) demo.store(n);
     ui.sideSig = '';
-    const saved = 'Saved as preset ' + n + ', ' + name;
+    const told = 'Sent to the pedal as preset ' + n + ', ' + name + '. The pedal doesn\u2019t confirm it';
     const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
-      : !covers() ? 'Your later edits are not in it, so the editor stays on preset ' + sound.n + '.' : '';
-    if (stay) { toast(saved + '. ' + stay); render(); return ''; }
+      : !covers() ? 'What changed after that may not be in it, so the editor stays on preset ' + sound.n + '.' : '';
+    if (stay) { toast(told + '. ' + stay); render(); return ''; }
     await selectPreset(n);
     if (ui.demo) demo.load(n);
-    toast(saved);
+    toast(told);
     render();
     scrollPresetIntoView();
     return '';
@@ -1793,6 +1793,7 @@
       scr.pedalBpm = bpm;
       if (bpm === state.presetTempo) return;
       log('Pedal tempo: ' + fmtTempo(bpm) + ' BPM');
+      NanoLive.edits.movedOnPedal();   // Save stores the tempo the pedal plays
       state.presetTempo = bpm;
       tempoChanged();
       return;
