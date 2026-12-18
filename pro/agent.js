@@ -379,7 +379,10 @@
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
   async function presetRead({ cab }) {
-    const read = () => NanoLive.presetSettled() && (!cab || U.cabTone.settled());
+    // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
+    const failed = () => NanoLive.edits.failed().length > 0;
+    const read = () => NanoLive.presetSettled() && !failed() && (!cab || U.cabTone.settled());
+    if (failed()) U.recoverEdits();
     if (!(await waitUntil(() => !state.connected || read() || (!cab && presetMoved()), PRESET_READ_MS))) {
       // The cab's level comes after the state; ask once more when only that is missing.
       if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
@@ -691,10 +694,8 @@
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();
       // The pedal may have switched presets (a footswitch) while the dialog was open: never save over another one.
       if (!U.stillOn(sound) || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
-      const t0 = Date.now();
-      await U.doSave(sound);
-      const r = U.ui.lastSave;
-      if (!r || r.at < t0 || r.kind !== 'ok') refuseWith(r && r.at >= t0 && r.kind === 'error' ? r.text : 'The pedal did not confirm the save.');
+      const r = await U.doSave(sound);
+      if (!r.ok) refuseWith(r.text);
       return { line: 'saved preset ' + n + ' ' + quote(U.presetName(n)), result: { saved: true, number: n, name: U.presetName(n) } };
     },
     async save_as(a, ctx) {
@@ -704,7 +705,7 @@
       const r = await U.doSaveAs(a.number, { name: a.name, asked: ctx.asked });
       if (r && r.cancelled) cancelled();
       if (!r || r.error) refuseWith((r && r.error) || 'The preset was not saved.');
-      return { line: 'saved as preset ' + r.number + ' ' + quote(r.name), result: { saved: true, number: r.number, name: r.name } };
+      return { line: 'sent the save as preset ' + r.number + ' ' + quote(r.name), result: { sent: true, number: r.number, name: r.name } };
     },
     async rename(a, ctx) {
       await opensDialog();

@@ -19,6 +19,12 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   confirm the save when that had already gone out. **Save and switch**, **Save and assign** and **Save and reorder** stop
   as a whole when the pedal changes presets while the question is open. Until the new preset has been read, switches and
   pickers do nothing and say why; when its state never arrives, the editor says to press **Refresh**.
+- **Save:** **Save and switch**, **Save and assign** and **Save and reorder** go on only when the pedal has confirmed the
+  save. When it fails, is not confirmed or another save is running, the live sound stays and the editor says why. Save and
+  Save as first wait until every edit on screen is on the pedal, switches included, also one made while they wait. When one
+  did not arrive, nothing is saved until the pedal has been read again. Anything changed after the save went out,
+  in the editor or on the pedal, keeps the editor on the preset instead of being lost. Save as says that it was *sent*,
+  also to AI assistants: the pedal doesn't confirm it.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and

@@ -27,6 +27,8 @@
     stateRead: () => {},                           // a current-state read completed
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
+    beforeSave: async (_sound) => '',              // right before a save goes out: '' or why it must not
+    editFailed: (_key) => {},                      // the pedal did not take an edit: nothing local may keep it on screen
   };
 
   const field = (fields, n) => fields[n] && fields[n][0];
@@ -130,6 +132,73 @@
       job.waiters.forEach(resolve => resolve(false));
     }
   }
+
+  // ------------------------------------------------------------------ edits
+  // One record per edit, named after what it changes: it opens when the edit shows on screen and closes when the pedal has
+  // taken it or the preset changed. Save, "Save changes to …?" and the assistants' answers all ask here, so none of them
+  // has to know the timers and queues an edit passes through. Every edit write keeps its own record (`write`); an edit that
+  // is sent later (a knob that still settles, a tempo step, a switch behind another one) opens one first with `begin`.
+  // A write the pedal did not take leaves the record `failed`: the screen shows what the pedal doesn't have, until the same
+  // thing is written again or the pedal has reported it (`seen`).
+  const TEMPO_TYPE = 145;   // an edit only with a tempo in it (field 5), and not in the message that opens the tempo screen or plays it live
+  function editKey(payload, coalesceKey) {
+    const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    if (type !== TEMPO_TYPE && !EDIT_TYPES.has(type)) return null;
+    const f = framePayloadFields(payload), n = (i) => varintOr(f, i, 0);
+    if (type === TEMPO_TYPE) return f[5] && coalesceKey !== 'tempo23-open' && coalesceKey !== 'tempo-live' ? 'tempo' : null;
+    if (type === 26) return 'control:' + n(3);
+    if (type === 28) return n(3) === 3 ? 'cabSlot' : 'captureSlot';
+    if (type === 31) return 'switch:' + n(3);
+    if (type === 62) return 'expression';
+    if (type === 94) return f[5] ? 'cab:level' : f[6] ? 'cab:highPass' : f[7] ? 'cab:lowPass' : 'mic';
+    if (type === 99) return 'param:' + n(3) + ':' + n(4);
+    return 'model:' + n(3);
+  }
+  const edits = {
+    records: new Map(),
+    seq: 0,        // grows with every edit: tells whether a save covers the last one
+    failures: 0,   // grows with every failed write
+    get(key) {
+      let r = edits.records.get(key);
+      if (!r || r.token !== presetToken()) { r = { key, token: presetToken(), begun: 0, settle: null, sending: 0, failedAt: 0 }; edits.records.set(key, r); }
+      return r;
+    },
+    list: () => [...edits.records.values()].filter((r) => r.token === presetToken() && (r.begun || r.sending || r.failedAt)),
+    // On screen, not written yet. `settle` writes it now. Returns a number for `done`, which closes it when nothing was written.
+    begin(key, settle = null) { return Object.assign(edits.get(key), { begun: ++edits.seq, settle }).begun; },
+    done(key, begun) { const r = edits.get(key); if (begun === undefined || r.begun === begun) r.begun = 0; },
+    write(key, written) {
+      const r = edits.get(key);
+      edits.seq++;
+      r.begun = 0;
+      r.sending++;
+      return written.then((ok) => {
+        r.sending--;
+        if (ok) r.failedAt = 0; else edits.fail(key, r);
+        return ok;
+      });
+    },
+    fail(key, r = edits.get(key)) {
+      if (!state.connected || r.token !== presetToken()) return;
+      r.failedAt = Date.now();
+      edits.failures++;
+      hooks.editFailed(key);
+    },
+    flush() { for (const r of edits.list()) if (r.begun && r.settle) r.settle(); },
+    waiting: (key) => edits.list().some((r) => r.key === key && r.begun > 0),
+    pending: () => edits.list().some((r) => r.begun || r.sending),
+    // The pedal reported a value that isn't the one here: turned or switched on it. Nothing is under way for it, but a save
+    // that has gone out doesn't cover it.
+    movedOnPedal() { edits.seq++; },
+    failed: () => edits.list().filter((r) => r.failedAt).map((r) => r.key),
+    open: (key) => edits.list().some((r) => key === undefined || r.key === key),
+    // The pedal reported it in a read asked for at `askedAt`: a failed edit is off the screen then.
+    seen(covers, askedAt = Date.now()) { for (const r of edits.list()) if (r.failedAt && askedAt >= r.failedAt && covers(r.key)) r.failedAt = 0; },
+  };
+  // When the replies that show what the pedal has were asked for: FX parameters, the expression assignments.
+  const PARAM_READ = 137, EXPRESSION_READ = 60;
+  const askedAt = {};
+
   // Nothing that changes or saves the sound goes out while the pedal's preset has not been read: what is on screen is
   // still the last one's. Covers every path, also one that began before the change and writes only now.
   const coreWrite = window.writeC304;
@@ -139,21 +208,30 @@
       log('Not sent, this preset has not been read yet: ' + label);
       return Promise.resolve(false);
     }
-    if (type !== SAVE_TYPE || !saving) return coreWrite.apply(this, arguments);
-    const mine = saving;
-    if (presetToken() !== mine.token) {
-      log('Not sent, the preset changed: ' + label);
-      return Promise.resolve(false);
-    }
-    return coreWrite.apply(this, arguments).then((ok) => { if (ok) mine.sent = true; return ok; });
+    if (type === SAVE_TYPE) return sendSave([...arguments]);
+    if (type === PARAM_READ || type === EXPRESSION_READ) askedAt[type] = Date.now();
+    const key = editKey(payload, arguments[2]);
+    const written = coreWrite.apply(this, arguments);
+    return key ? edits.write(key, written) : written;
   };
-  // Runs a save for the preset `token` stands for: its write never goes out for another one, also when that one has been
-  // read completely by then (the core may store a mic first). True when the pedal has taken the write.
+  // Every save passes here, right before its write: it goes out only for the sound it was asked for (`saveFor`), with no
+  // edit left open. An edit made after this point is not in it: `seq` tells.
   let saving = null;
-  async function saveFor(token, run) {
-    const mine = saving = { token, sent: false };
-    try { await run(); } finally { if (saving === mine) saving = null; }
+  async function sendSave(args) {
+    const mine = saving || { sound: { n: state.selectedPreset, token: presetToken(), failures: edits.failures } };
+    do mine.why = await hooks.beforeSave(mine.sound); while (!mine.why && edits.open());
+    if (!mine.why && (presetToken() !== mine.sound.token || !presetSettled())) mine.why = 'The pedal went to another preset, so nothing was saved.';
+    if (mine.why) { log('Not sent: ' + args[0] + '. ' + mine.why); return false; }
+    mine.seq = edits.seq;
+    mine.sent = await coreWrite.apply(window, args);
     return mine.sent;
+  }
+  // Runs a save of `sound` (the preset's number and load, see pro/ui.js). Resolves { sent, why, covers }: whether the pedal
+  // has taken the write, why it was held back, and whether nothing was edited since.
+  async function saveFor(sound, run) {
+    const mine = saving = { sound, sent: false, why: '', seq: 0 };
+    try { await run(); } finally { if (saving === mine) saving = null; }
+    return { sent: mine.sent, why: mine.why, covers: () => edits.seq === mine.seq };
   }
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
@@ -172,17 +250,19 @@
   const coreParseState = window.parseBufferedCurrentState;
   window.parseBufferedCurrentState = function () {
     const had = state.stateBytes.length > 0;
+    const models = !state.protocol.skipFXModelApply || state.protocol.presetLoad;   // else this read leaves them alone
     const result = coreParseState.apply(this, arguments);
-    if (had) noteStateRead();
+    if (had) noteStateRead({ models, tempo: false });   // (the tempo in it isn't always taken over: tempoFromDump in pro/ui.js)
     return result;
   };
-  function noteStateRead() {
+  function noteStateRead({ models = true, tempo = true } = {}) {
     stateReads++;
     if (awaited.asked) awaited.load = false;
     if (!awaited.load) {
       if (known && state.selectedPreset !== loadedPreset) { presetLoads++; dropQueuedEdits(); }   // the pedal is on another one than it last said
       presetKnown();
     }
+    edits.seen((key) => !/^(param:|cab:|expression)/.test(key) && (models || !/^(model|mic)/.test(key)) && (tempo || key !== 'tempo'), state.stateAskedAt);
     try { hooks.stateRead(); } catch (err) { log('ERROR: state read hook: ' + err.message); }
   }
 
@@ -371,7 +451,16 @@
   const coreParseExp = window.parseExpAssignments;
   window.parseExpAssignments = function () {
     const result = coreParseExp.apply(this, arguments);
+    if (expressionLoaded()) edits.seen((key) => key === 'expression', askedAt[EXPRESSION_READ]);
     reapplyExpression();
+    return result;
+  };
+
+  const coreParamReply = window.handleFXParamRefreshResponse;
+  window.handleFXParamRefreshResponse = function () {
+    const key = state.pendingParamBlock, cfg = key && blockSlotConfig[key];
+    const result = coreParamReply.apply(this, arguments);
+    if (cfg && state.blocks[key].paramsLoaded && !state.blocks[key].paramsFromCache) edits.seen((k) => k.startsWith('param:' + cfg.modelSlot + ':'), askedAt[PARAM_READ]);
     return result;
   };
 
@@ -399,6 +488,8 @@
     }
     const [kind, key] = CONTROLS[control];
     let changed = false;
+    // In the pedal's own steps: what comes back of our own write is that write rounded to one of them.
+    if (raw !== (kind === 'amp' ? Math.round(state.amp[key]) : kind === 'capture' ? captureDbToRaw(state.captureVolumeDb) : gate.raw)) edits.movedOnPedal();
     if (kind === 'amp') { if (state.amp[key] !== raw) { state.amp[key] = raw; changed = true; } }
     else if (kind === 'capture') { const db = captureRawToDb(raw); if (state.captureVolumeDb !== db) { state.captureVolumeDb = db; changed = true; } }
     else if (gate.setRaw(raw)) changed = true;
@@ -418,6 +509,7 @@
     if (!p) return false;
     recentFXParam = { raw, at: Date.now() };
     const next = normalizedToParamValue(p, raw / 255);
+    if (p.value !== next && (!notEnum(p) || Math.abs(paramValueToNormalized(p) * 255 - raw) > 0.5)) edits.movedOnPedal();   // (not our own write, rounded)
     if (p.value !== next) {
       p.value = next;
       if (block.paramsLoaded) {   // only this value is now known: a saved set stays marked as saved
@@ -429,16 +521,19 @@
     return true;
   }
 
-  // 31 with an enable slot: an FX block switched on the pedal (field 4 left out = 0 = on).
+  // 31 with an enable slot: an FX block switched on the pedal (field 4 left out = 0 = on). The gate's is read back.
+  const GATE_ENABLE_SLOT = 9;
   function onEnableReport(f) {
     const slot = field(f, 3), value = field(f, 4);
     if (!slot || slot.wire !== 0 || (value && value.wire !== 0)) return false;
     const v = value ? value.value : 0;
+    if (slot.value === GATE_ENABLE_SLOT && state.gate.on !== (v === 0) && !hooks.keepLocalBypass('gate', v === 0)) edits.movedOnPedal();
     const key = FX_BLOCK_KEYS.find(k => blockSlotConfig[k] && blockSlotConfig[k].enableSlot === slot.value);
     if (!key || (v !== 0 && v !== 1)) return false;
     const enabled = v === 0;
     if (hooks.keepLocalBypass(key, enabled)) return true;
     if (state.blocks[key].on !== enabled) {
+      edits.movedOnPedal();
       state.blocks[key].on = enabled;
       if (enabled) readAfterEnable(key);   // its values could not be read while it was off (saved values show until then)
       render();
@@ -489,7 +584,7 @@
   }
 
   window.NanoLive = {
-    MSG: LIVE_MSG, EDIT_TYPES, hooks, exactBytes, withExactBytes, gate, presetToken, presetSettled,
+    MSG: LIVE_MSG, hooks, edits, editKey, exactBytes, withExactBytes, gate, presetToken, presetSettled,
     saveFor, get readLate() { return readLate; },
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
