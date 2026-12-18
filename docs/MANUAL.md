@@ -286,6 +286,9 @@ When a preset plays a capture straight from the library rather than from a slot,
 then the **Cabs and IRs on the pedal**: five slots. The microphone and position are stored in the cab slot, so
 changing them affects every preset that uses that slot.
 
+A tone knob shows **?** when the pedal hasn't reported its value: the cab is off, or the preset plays it straight from the
+library. There is nothing to turn from then; click the **?** and type a value.
+
 **From the library** lists the pedal's factory cabs and your IRs, with a search box. Click an item to choose a slot
 for it. Its **▶** button auditions it: the pedal plays that IR without loading it into a slot (the row lights up and
 the button turns into **■**, which stops it). While an IR is auditioned the microphone and position are locked.
