@@ -2002,7 +2002,19 @@ async function run() {
       const sent = tx(m);
       return { followed: sent.some(t => follow[what].test(t)), open, edits: sent.filter(t => /^(Amp|Capture volume|Gate|Post FX 3 (ON|OFF|param [^r]))/.test(t)), toast: document.getElementById('toast').textContent };
     }
-    return { run, failed, reported, reports: Object.keys(reports), ready, quiet, until, tx, pause, names: Object.keys(points), hooks, real };
+    // A switch clicked here just before the save, then pressed on the pedal after it: its report is held back as an older one.
+    async function heldBack(what) {
+      await ready(''); const held = []; __ui.demo = false; window.waitForPresetState = () => new Promise(r => held.push(r));
+      const was = state.blocks.post3.on; __nanoAgentUI.setStageOn('post3', !was); await until(() => held.length);
+      if (what === 'Save as') hooks.writeDelay = 400;
+      const before = __ui.logSeq; start[what](); await primary(); await until(() => tx(before).some(t => /^save preset/.test(t)));
+      const m = __ui.logSeq, holds = __ui.pendingBypassTargets.has('post3');
+      enable(8, was);
+      hooks.writeDelay = 0; window.waitForPresetState = async () => true; held.forEach(r => r(true));
+      await until(() => !state.saveBusy && !window.__saving?.(), 9000); await pause(60); await quiet();
+      return { holds, followed: tx(m).some(t => follow[what].test(t)), toast: document.getElementById('toast').textContent };
+    }
+    return { heldBack, run, failed, reported, reports: Object.keys(reports), ready, quiet, until, tx, pause, names: Object.keys(points), hooks, real };
   })(); 0`);
   for (const what of ['Save and switch', 'Save as']) for (const point of await js('__late.names')) {
     const bad = [];
@@ -2052,6 +2064,10 @@ async function run() {
     }
     check(what + ': a value changed on the pedal after the save went out keeps the preset', moved.length === 0, JSON.stringify(moved).slice(0, 1500));
     check('… and the echo of our own writes does not', echoed.length === 0, JSON.stringify(echoed).slice(0, 1500));
+  }
+  {
+    const held = {}; for (const what of ['Save and switch', 'Save as']) held[what] = await js(`__late.heldBack(${JSON.stringify(what)})`);
+    check('a switch clicked just before the save and pressed on the pedal after it keeps the preset', Object.values(held).every(r => r.holds && !r.followed), JSON.stringify(held));
   }
   // A switch that waits its turn and an expression knob that still settles are unsaved edits too.
   const unsaved = await js(`(async () => {
@@ -4026,6 +4042,17 @@ async function run() {
     check(fw + ': a tempo step before the new preset was read sends nothing, also not later', tempoStays(q), JSON.stringify(q));
     q = await tempoRace({ before: () => pointer(label, 'pointerdown', 100), after: async () => { await pointer('window', 'pointermove', 180); await pointer('window', 'pointerup', 180); } });
     check(fw + ': a tempo drag begun on the last preset does not go on in the new one', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ before: async () => { await pointer(label, 'pointerdown', 100); for (const x of [140, 180, 220]) { await pointer('window', 'pointermove', x); await sleep(40); } },
+      unread: () => pointer('window', 'pointermove', 260), after: async () => { await pointer('window', 'pointermove', 300); await pointer('window', 'pointerup', 300); } });
+    const told = await js('(async () => [await __nanoAgentUI.setTempo(93), state.presetTempo])()');
+    check(fw + ': a drag under way when the pedal changes presets ends there: the new tempo shows, and set_tempo starts from it', tempoStays(q) && JSON.stringify(told) === '[true,93]', JSON.stringify([q, told]));
+    const slide = (v, type = 'input') => js(`(() => { const r = document.getElementById('metroTempo'); r.value = '${v}'; r.dispatchEvent(new Event('${type}', { bubbles: true })); })()`);
+    await js('__tempo.setFollow(true)');
+    q = await tempoRace({ before: async () => { await slide(150); await slide(155); }, after: async () => { await slide(160); await slide(160, 'change'); } });
+    check(fw + ': … the same for the metronome’s slider while it follows the preset', tempoStays(q), JSON.stringify(q));
+    q = await tempoRace({ after: async () => { await slide(150); await slide(150, 'change'); } });
+    await js('__tempo.setFollow(false)');
+    check(fw + ': … and the next drag of it changes the new preset', q.read === 120 && q.now === 150 && q.sent.length >= 1, JSON.stringify(q));
     q = await tempoRace({ before: () => click('[data-fk="tempo-tap"]'), after: () => click('[data-fk="tempo-tap"]') });
     check(fw + ': a tap before and one after the change make no tempo', tempoStays(q), JSON.stringify(q));
     q = await tempoRace({ after: () => click('[data-fk="tempo-up"]') });
@@ -4058,6 +4085,26 @@ async function run() {
   };
   await tempoRaces('2.2.1');
   await tempoKept('2.2.1');
+  // A tempo step or tap that still settles when the same sound is loaded again (a move with "Don't save", or the current
+  // preset is deleted) is dropped with it, and never written afterwards.
+  for (const how of ['move', 'delete']) {
+    const left = [];
+    for (const taps of [false, true]) {
+      await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
+      const own = await js('state.presetTempo'), m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+      if (taps) { await click('[data-fk="tempo-tap"]'); await sleep(330); await click('[data-fk="tempo-tap"]'); } else await click('[data-fk="tempo-up"]');
+      const edited = await js('state.presetTempo');
+      const other = (n) => js(`document.querySelectorAll('.modal-bg .row .btn')[${n}].click()`), asked = () => waitFor('document.querySelectorAll(".modal-bg .row .btn").length > 1');
+      if (how === 'move') { await js('window.__moving = __movePresetOrder(20, 21); 0'); await asked(); await other(1); await js('__moving'); }
+      else { await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await asked(); await other(1); await waitFor(async () => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).some(t => /^TX Preset change 4/.test(t))); }
+      await sleep(taps ? 2800 : 1000); await settle();
+      const written = (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).filter(t => /^TX Preset tempo/.test(t));
+      left.push([own, edited, await js('state.presetTempo'), await js('NanoLive.edits.open("tempo")'), written]);
+      if (how === 'move') await js('__movePresetOrder(21, 20)'); else await loadDemo('&demoFirmware=2.2.1');
+      await loaded(); await settle();
+    }
+    check('2.2.1: a tempo step or tap still settling is gone after a ' + how + (how === 'move' ? ' with “Don’t save”' : ' of the current preset'), left.every(([own, edited, now, open, written]) => edited !== own && now === own && !open && written.length === 0), JSON.stringify(left));
+  }
   // Before 2.3 a trainer step, or a tap on the pedal, only plays: it is not the preset's tempo, for `set_tempo` and for an
   // edit still settling alike. Preset 4 has 140.
   const liveOnly = async (run) => {

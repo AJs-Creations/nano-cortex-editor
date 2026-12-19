@@ -1511,8 +1511,16 @@
   $('metroBeatsLbl').querySelectorAll('button[data-d]').forEach(b => b.addEventListener('click', () => {
     const i = $('metroBeatsSel'); i.value = String(clamp(metro.beats + Number(b.dataset.d), 1, 7)); i.dispatchEvent(new Event('change'));
   }));
-  $('metroTempo').addEventListener('input', (e) => setBpm(e.target.value, 'user', 'live'));
-  $('metroTempo').addEventListener('change', (e) => setBpm(e.target.value, 'user', 'commit'));
+  // While it follows the preset, a drag of the slider belongs to the preset it was begun on.
+  let slidFor;
+  const slid = (value, phase) => {
+    if (slidFor === undefined) slidFor = NanoLive.presetToken();
+    const mine = !metro.tempoFollowsPreset || NanoLive.presetToken() === slidFor;
+    if (phase === 'commit') slidFor = undefined;
+    if (mine) setBpm(value, 'user', phase); else renderMetro();
+  };
+  $('metroTempo').addEventListener('input', (e) => slid(e.target.value, 'live'));
+  $('metroTempo').addEventListener('change', (e) => slid(e.target.value, 'commit'));
   $('metroVol').addEventListener('input', (e) => { metro.volume = Number(e.target.value); $('metroVolVal').textContent = Math.round(metro.volume * 100) + ' %'; saveMetro(); });
   $('metroOut').addEventListener('pointerdown', async () => { if (!metro.outputs.length || metro.outputs.some(o => /^Output \d+$/.test(o.label))) { await listOutputs(true); renderMetro(); } });
   $('metroOut').addEventListener('change', (e) => { metro.output = e.target.value; saveMetro(); applyOutput(); });
@@ -1845,7 +1853,9 @@
   // expression target stays until the pedal moves again.
   NanoLive.hooks.keepLocalBypass = (key, enabled) => {
     const pending = ui.pendingBypassTargets.get(key);
-    return !!pending && pending.token === NanoLive.presetToken() && pending.on !== enabled;
+    const held = !!pending && pending.token === NanoLive.presetToken() && pending.on !== enabled;
+    if (held) NanoLive.edits.movedOnPedal();   // an older report, or pressed on the pedal since: a save may not have it
+    return held;
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
   NanoLive.hooks.stateRead = () => {
