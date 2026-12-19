@@ -3150,8 +3150,12 @@ function libraryPacket(data) {
         state.libraryBytes = [];
         state.libraryRx = 'waiting';
         state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
-        if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
-        else { state.stateBytes = bytes; takeStateAnswer(); }
+        if (parseProtoFields(bytes)[18]) {
+          state.feBytes = bytes;
+          parseBufferedFE();
+          state.stateMode = mode;
+          if (mode === 'current' && fxReads.withLists) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }   // the state was asked for with them
+        } else { state.stateBytes = bytes; takeStateAnswer(); }
         return true;
       }
       if (last) finishLibrary(true);
