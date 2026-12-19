@@ -7037,7 +7037,7 @@
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
             state.currentCapture = { name: audition.capture, id: '', inBank: [...state.captureNames.values()].some(n => sameName(n, audition.capture)) };
           } else if (audition.presetCapture) { state.currentCapture = audition.presetCapture; audition.presetCapture = null; }
-          if (!hooks.keepMissing) for (; unanswered; unanswered--) { fxReads.kinds.state.asked.shift(); fxReads.owed--; }
+          if (!hooks.keepMissing) for (; unanswered; unanswered--) if (fxReads.kinds.state.asked.length > (withLists ? 0 : 1)) { fxReads.kinds.state.asked.shift(); fxReads.owed--; }
           fxReads.answered(withLists ? 'lists' : 'state');
           fxStateRead();
           NanoLive.noteStateRead({ tempo: false });
