@@ -1087,7 +1087,9 @@ async function run() {
   // A preset saved or named here is in use from then on, also in the pedal's own list; a deleted one is empty.
   await js(`(() => { const [names, empties, loaded, current] = ${presetState}; state.presetNames = new Map(names); state.emptyPresets = new Set(empties); state.protocol.metadataLoaded = loaded; state.selectedPreset = current; __ui.sideSig = ''; render(); })()`); await settle();
   const free = (n) => js(`document.querySelector('.preset-row[data-n="${n}"]').classList.contains('empty')`);
-  const reread = async () => { await js('state.protocol.metadataLoaded = false; void refreshLists()'); await waitFor('state.protocol.metadataLoaded && !state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"'); await settle(); await js('__ui.sideSig = ""; render()'); await frame(); };
+  const reread = async () => { await js('state.protocol.metadataLoaded = false; void refreshLists()'); await waitFor('state.protocol.metadataLoaded && !state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"'); await settle();
+    // (After lost answers the editor asks more than once; a test that lets them get lost again has to wait for the last one.)
+    await waitFor('NanoLive.positionsKnown()', 15000); await js('__ui.sideSig = ""; render()'); await frame(); };
   const cameFrom = await js('state.selectedPreset');
   await js('selectPreset(40).then(() => __demo.load(40))'); await settle(); await frame();
   const freeBefore = await free(40);
