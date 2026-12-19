@@ -34,8 +34,9 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   when it follows the preset. Return in a tempo field you didn't type into no longer sends what it showed. A step or a
   tap is no longer undone when the editor happens to read the same preset before it is written, and a tempo the pedal
   did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer no longer takes
-  the place of the preset's tempo. A tempo step or tap still waiting when the current preset is deleted is dropped with
-  it. AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
+  the place of the preset's tempo. A tempo step or tap still waiting when you delete the current preset, or assign a
+  footswitch with "Don't save", is written before that and never after it, so the pedal plays the tempo the editor shows.
+  AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. With the same cab in two slots, the editor no longer

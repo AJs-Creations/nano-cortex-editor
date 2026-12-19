@@ -739,10 +739,11 @@
     });
     if (choice !== 'ok') { render(); return; }
     if (!(await stopAnyAudition('Delete'))) return;
+    if (n === state.selectedPreset) await settleTempo();   // (the pedal can refuse: then it plays and has the same tempo)
     if (refuseUnread(link)) return;
     if (presetName(n) !== name) { toast('Preset ' + n + ' changed on the pedal meanwhile, so nothing was deleted.'); render(); return; }
     const loaded = n === state.selectedPreset;
-    if (loaded) { dropTempoEdits(); beginExpressionBoundary(); NanoLive.loadStarts(); state.exp.loaded = false; render(); }
+    if (loaded) soundGoes();
     const ok = await deletePresetOnPedal(n);
     if (!ok) { toast(ok === false ? 'The pedal refused to delete preset ' + n : 'The pedal did not confirm deleting preset ' + n + '. The list shows it as it is once it was read again.'); if (loaded && state.connected) requestCurrentPresetState(); render(); return; }
     state.presetNames.set(n, 'Empty');   // (free again only once the pedal lists it as empty)
@@ -750,6 +751,13 @@
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
     if (n === state.selectedPreset) { state.exp.loaded = false; await selectPreset(n); if (ui.demo) demo.load(n); }
+    render();
+  }
+  // The pedal is about to drop the sound on screen without a preset change (its preset is deleted, or its edits go with a
+  // footswitch assignment): nothing here is known until a state asked for after this was read.
+  function soundGoes() {
+    dropTempoEdits(); beginExpressionBoundary(); NanoLive.loadStarts();
+    state.exp.loaded = false;
     render();
   }
   async function deletePresetOnPedal(n) {
@@ -802,7 +810,10 @@
     if (!(await stopAnyAudition('the footswitch assignment'))) return false;
     if (dirty && movedAway(sound, undone)) return false;
     const covered = dirty && choice === 'save' ? await savedFirst(sound, undone) : () => true;
+    const drops = dirty && choice === 'discard';   // the pedal goes back to the stored preset
+    if (covered && drops) { await settleTempo(); if (movedAway(sound, undone)) return false; }
     if (!covered || unread()) return false;
+    if (drops) soundGoes();
     let went = false;
     const lostBefore = ui.slotsLost;
     ui.slotsLost = true;
@@ -810,6 +821,7 @@
     if (f || !went) ui.slotsLost = ui.slotsLost && lostBefore;   // (a state read meanwhile settled it)
     if (fieldValue(f, 4) !== 1) {
       window.log('Footswitch assignment FAILED: ' + (f ? 'the pedal refused it' : went ? 'no reply' : 'not sent'));
+      if (drops && !went && state.connected && link === ui.links) requestCurrentPresetState();   // (one that went out: the core asks)
       if (f) return problem('The pedal refused the assignment of footswitch ' + fs.label + '.');
       if (!went) return problem('The assignment of footswitch ' + fs.label + ' did not reach the pedal.');
       // No answer: it may have been taken or not. The state tells, asked for now; it is never sent again by itself.
@@ -1859,6 +1871,15 @@
     tempoLink();
     if (scr.state === 'opening') { scr.closeWhenOpen = true; const p = scr.opened; if (p) await p; }
     else closeScreen();
+  }
+  // Before the pedal is told to drop the sound on screen: what is still settling is written to it first, so what the pedal
+  // plays and what it has are the same, whatever it answers.
+  async function settleTempo() {
+    const link = ui.links, until = Date.now() + 3000;
+    while (link === ui.links && state.connected && NanoLive.edits.pending('tempo') && Date.now() < until) {
+      await flushTempo();
+      await waitUntil(() => !NanoLive.edits.pending('tempo') || NanoLive.edits.waiting('tempo'), 1000);
+    }
   }
   // State dump field 56 (f32): the preset's stored tempo.
   // ≥ 2.3 also: 55 tempoIsGlobal, 61 externalMidiClockRunning (24, the firmware, is read before this).

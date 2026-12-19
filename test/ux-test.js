@@ -4585,7 +4585,7 @@ async function run() {
   await tempoRaces('2.2.1');
   await tempoKept('2.2.1');
   // A tempo step or tap that still settles when the same sound is loaded again (a move with "Don't save", or the current
-  // preset is deleted) is dropped with it, and never written afterwards.
+  // preset is deleted) is dropped with it, and never written afterwards. (The delete settles it first.)
   for (const how of ['move', 'delete']) {
     const left = [];
     for (const taps of [false, true]) {
@@ -4597,7 +4597,8 @@ async function run() {
       if (how === 'move') { await js('window.__moving = __movePresetOrder(20, 21); 0'); await asked(); await other(1); await js('__moving'); }
       else { await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await asked(); await other(1); await waitFor(async () => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).some(t => /^TX Preset change 4/.test(t))); }
       await sleep(taps ? 2800 : 1000); await settle();
-      const written = (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).filter(t => /^TX Preset tempo/.test(t));
+      const written = (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).filter(t => /^TX (Preset tempo|Delete)/.test(t));
+      if (how === 'delete' && /^TX Preset tempo/.test(written[0]) && /^TX Delete/.test(written[1])) written.splice(0, 2);
       left.push([own, edited, await js('state.presetTempo'), await js('NanoLive.edits.open("tempo")'), written]);
       if (how === 'move') await js('__movePresetOrder(21, 20)'); else await loadDemo('&demoFirmware=2.2.1');
       await loaded(); await settle();
@@ -4617,10 +4618,60 @@ async function run() {
     const asks = () => js('(async () => { const bpm = state.presetTempo; return [bpm, await __nanoAgentUI.setTempo(bpm)]; })()');
     const before = await asks(); await waitFor('/Preset 4 deleted/.test(document.getElementById("toast").textContent)', 9000); await settle();
     const after = await asks(), tempos = (await sent()).filter(t => /tempo/i.test(t));
-    check('deleting the loaded preset: a tap still waiting is not written behind it', own === 140 && tempos.length === 0, JSON.stringify([own, tempos]));
+    const order = (await sent()).filter(t => /^TX (Live tempo|Preset tempo|Delete)/.test(t)).map(t => t.slice(3, 15));
+    check('deleting the loaded preset: a tap still waiting is written before it, nothing behind it', own === 140 && tempos.length === 1 && order.join() === 'Preset tempo,Delete prese', JSON.stringify([own, tempos, order]));
     check('… and the old tempo is not known, before the pedal confirms it and until the state was read', before[1] === false && after[1] === false, JSON.stringify([before, after]));
     await js('__demo.hooks.deleteReplyDelay = 0; __demo.hooks.dropStateReads = false; void NanoLive.readCurrentState(); 0'); await waitFor('NanoLive.presetSettled()');
     check('… then it is', (await js('(async () => { const bpm = state.presetTempo; return __nanoAgentUI.setTempo(bpm); })()')) === true);
+    await loadDemo('&demoFirmware=2.2.1');
+  }
+  // A step still settling is an unsaved edit. It is settled on its own sound before the pedal is told to move or delete a
+  // preset or to assign a footswitch, so the pedal never plays a tempo that neither the editor nor the preset knows. While
+  // a move waits for its state, a new step is refused like every other edit.
+  {
+    const press = (text) => js(`[...document.querySelectorAll('.modal-bg .btn')].find(b => b.textContent === ${JSON.stringify(text)}).click()`);
+    const start = async () => {
+      await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
+      return js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+    };
+    const sent = async (m) => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).map(t => (t.match(/^TX (Live tempo \d+|Preset tempo \d+|save preset|Move|Delete|Assign)/) || [])[1]).filter(Boolean);
+    const quiet = async () => { await waitFor('!NanoLive.edits.open("tempo") && NanoLive.presetSettled()'); await sleep(900); await settle(); };
+    const now = () => js('[state.presetTempo, NanoLive.edits.open("tempo")]');
+
+    let m = await start();
+    await click('[data-fk="tempo-up"]'); await sleep(90);
+    await js('window.__moving = __movePresetOrder(20, 21); 0'); await waitFor('!!document.querySelector(".modal-bg .btn.primary")');
+    await press('Save and reorder'); const moved = await js('__moving'); await quiet();
+    let q = { moved, sent: await sent(m), now: await now() };
+    check('2.2.1: a tempo step 90 ms before a move asks first, and is saved with its preset before the move', q.moved === true && q.sent.join() === 'Live tempo 141,Preset tempo 141,save preset,Move' && q.now.join() === '141,false', JSON.stringify(q));
+    await js('__movePresetOrder(21, 20)'); await quiet();
+
+    m = await start();
+    const was = await js('state.presetTempo');
+    await js('__demo.hooks.dropStateReads = true; window.__moving = __movePresetOrder(20, 21); 0');
+    await waitFor(async () => (await sent(m)).includes('Move')); await js('document.getElementById("toast").textContent = ""');
+    await click('[data-fk="tempo-up"]'); await frame();
+    q = { was, sent: await sent(m), now: await now(), toast: await js('document.getElementById("toast").textContent') };
+    check('2.2.1: a tempo step while a move waits for its state is refused and not sent', q.sent.join() === 'Move' && q.now.join() === was + ',false' && /still being read|being moved/.test(q.toast), JSON.stringify(q));
+    await js('__demo.hooks.dropStateReads = false'); await js('__moving'); await js('void NanoLive.readCurrentState(); 0'); await quiet();
+    await js('__movePresetOrder(21, 20)'); await quiet();
+
+    m = await start();
+    const b1 = await js('state.presetSlots.b1'), base = await js('state.presetTempo');
+    await click('[data-fk="tempo-up"]');
+    await js('window.__assigned = __assignFootswitch("b1", 11); 0'); await waitFor('!!document.querySelector(".modal-bg .btn.primary")');
+    await press('Don\u2019t save'); const assigned = await js('__assigned'); await quiet();
+    q = { assigned, sent: await sent(m), now: await now(), reads: (await txSince(m)).filter(t => /state request/.test(t)).length };
+    check('2.2.1: a footswitch assignment with “Don’t save” settles a tempo step first, and the stored tempo is back', q.assigned === true && q.sent.join() === `Live tempo ${base + 1},Preset tempo ${base + 1},Assign` && q.now.join() === base + ',false' && q.reads > 0, JSON.stringify(q));
+    await js(`__assignFootswitch("b1", ${b1})`); await quiet();
+
+    m = await start();
+    await js('__demo.hooks.dropDeleteReply = true');
+    await click('[data-fk="tempo-up"]'); const edited = await js('state.presetTempo');
+    await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); await press('Delete');
+    await waitFor('/did not confirm deleting/.test(document.getElementById("toast").textContent)', 15000); await quiet();
+    q = { edited, sent: await sent(m), now: await now() };
+    check('2.2.1: when the pedal does not confirm deleting the loaded preset, the tempo is the one it plays', q.sent.join() === `Live tempo ${edited},Preset tempo ${edited},Delete` && q.now.join() === edited + ',false', JSON.stringify(q));
     await loadDemo('&demoFirmware=2.2.1');
   }
   // Before 2.3 a trainer step, or a tap on the pedal, only plays: it is not the preset's tempo, for `set_tempo` and for an
