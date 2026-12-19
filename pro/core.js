@@ -1206,7 +1206,7 @@ function onC305(event) {
         if (state.stateMode === 'current') {
           appendCurrentStatePayload(data);
           if (last) {
-            state.stateBytes = fxReads.answer;   // all of it, also when a new request was made while it came
+            state.stateBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;   // all of it, also when a new request was made while it came, or it fit in one packet
             if (state.stateTimer) clearTimeout(state.stateTimer);
             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
               const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
@@ -1225,7 +1225,7 @@ function onC305(event) {
           appendFEStreamPayload(data);
           state.feLastPacketAt = Date.now();
           if (last) {
-            state.feBytes = fxReads.answer;
+            state.feBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;
             if (state.feTimer) clearTimeout(state.feTimer);
             parseBufferedFE();
           } else {

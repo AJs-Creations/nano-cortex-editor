@@ -9,6 +9,8 @@ however often Refresh was answered, because the answers were counted together.
 - Such an answer counts as the state's also when it comes while the library is waited for.
 - What is read is the bytes that were counted: the start of an answer drops what came of one that broke off, and a request
   made while an answer comes in no longer cuts its head off. An answer nobody asked for is not taken over.
+- A single-packet answer (flags 0xC0, e.g. 0xC1 for 256-510 bytes) reads its own bytes instead of the previous multi-packet
+  `fxReads.answer`, keeping `fxReads.heard` untouched so interleaved short messages never clobber a multi-packet buffer.
 - A state answer that may be from before the last change of preset is not taken over; it is asked for once more.
 Applies on top of 0005.
 
@@ -164,7 +166,7 @@ Applies on top of 0005.
          if (state.stateMode === 'current') {
            appendCurrentStatePayload(data);
            if (last) {
-+            state.stateBytes = fxReads.answer;   // all of it, also when a new request was made while it came
++            state.stateBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;   // all of it, also when a new request was made while it came, or it fit in one packet
              if (state.stateTimer) clearTimeout(state.stateTimer);
              if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
 -              state.feBytes = state.stateBytes;
@@ -185,7 +187,7 @@ Applies on top of 0005.
            appendFEStreamPayload(data);
            state.feLastPacketAt = Date.now();
            if (last) {
-+            state.feBytes = fxReads.answer;
++            state.feBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;
              if (state.feTimer) clearTimeout(state.feTimer);
              parseBufferedFE();
            } else {

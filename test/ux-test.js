@@ -4147,6 +4147,49 @@ async function run() {
         await js('delete window.__refused; 0'); await leave('fakeX3');
       };
 
+      // A single-packet 0xC1 state reply (256-510 byte payload, e.g. [0xF7, 0xC1] for 503 bytes) right after a multi-packet lists exchange.
+      const singlePacketState = async () => {
+        const sized = (targetLen, n, slots) => {
+          const body = stateOf(n, slots).slice(0, -4);
+          let k = targetLen - body.length - 4 - 4;
+          if (k < 128) k++;
+          const full = [...body, ...len(99, Array(k).fill(0)), 2, 0, 0, 0];
+          if (full.length !== targetLen) throw new Error('sized len ' + full.length + ' != ' + targetLen);
+          return [targetLen & 0xFF, 0xC0 | ((targetLen >> 8) & 0x3F), ...full];
+        };
+        await join('fakeS1');
+        await send([...lists('X').slice(0, -4), ...stateOf(1, [3, 4, 5, 6])]);
+        await waitFor(() => wrote('fakeS1', STATE));
+        await js('state.library.requested = true; 0');
+        const cases = [
+          { size: 503, preset: 27, hdr: [0xF7, 0xC1] },
+          { size: 260, preset: 12, hdr: [0x04, 0xC1] },
+          { size: 510, preset: 33, hdr: [0xFE, 0xC1] },
+        ];
+        const got = [];
+        for (let idx = 0; idx < cases.length; idx++) {
+          const c = cases[idx];
+          if (idx > 0) {
+            const before = await wrote('fakeS1', STATE);
+            await js('void requestCurrentPresetState(); 0');
+            await waitFor(async () => (await wrote('fakeS1', STATE)) > before);
+          }
+          const pkt = sized(c.size, c.preset, [3, 4, 5, 6]);
+          const hdrOk = pkt[0] === c.hdr[0] && pkt[1] === c.hdr[1];
+          const res = await js(`(() => {
+            const orig = parseBufferedCurrentState;
+            let parsed = 0;
+            parseBufferedCurrentState = function () { parsed++; return orig.apply(this, arguments); };
+            try { window.onC305({ target: { value: { buffer: Uint8Array.from(${JSON.stringify(pkt)}).buffer } } }); }
+            finally { parseBufferedCurrentState = orig; }
+            return { parsed, preset: state.selectedPreset, mode: state.stateMode, settled: fxReads.settled === fxReads.change, presetSettled: NanoLive.presetSettled() };
+          })()`);
+          got.push({ size: c.size, hdrOk, ...res, ok: hdrOk && res.parsed === 1 && res.preset === c.preset && res.mode === 'idle' && res.settled && res.presetSettled });
+        }
+        check('a single-packet 0xC1 state reply (503B [0xF7,0xC1], 260B, 510B) after a multi-packet lists exchange parses its own bytes instead of stale fxReads.answer', got.every(g => g.ok), JSON.stringify(got));
+        await leave('fakeS1'); await js('delete window.fakeS1; 0');
+      };
+
       // A row chosen while the list is read again waits for it, unless something else is chosen or loaded meanwhile.
       const waitingChoice = async () => {
         const row = (n) => `document.querySelector('.preset-row[data-n="${n}"]').click()`, then = {
@@ -4419,7 +4462,7 @@ async function run() {
         await js('fakeW.writes.length = 0; document.getElementById("linkNoticeConnect").click()'); await waitFor(() => wrote('fakeW', LISTS), 6000); await send(whole('U', 1, after)); await waitFor(() => wrote('fakeW', STATE)); await send(stateOn(1)); await settle();
         check('… and “Connect again” makes one, with everything known again', (await js('state.connected && fakeW.device.gatt.connected')) && (await unread()) === '' && (await js('fakeW.disconnects')) > 0 && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([await unread(), await js('fakeW.disconnects')]));
         await leave('fakeW');
-        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice(); await saveAsConfirmed(); await renameConfirmed(); await saveCheckedOnItsLink(); await lostWhileSending(); await js('window.requestLibraryContent = __library; delete window.__library; 0');
+        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await singlePacketState(); await waitingChoice(); await saveAsConfirmed(); await renameConfirmed(); await saveCheckedOnItsLink(); await lostWhileSending(); await js('window.requestLibraryContent = __library; delete window.__library; 0');
         await js('Object.assign(__reorderTimeouts, __waits); delete __ui.answerMissingMs; delete window.__waits; delete window.__moved; delete window.fakeU; delete window.fakeV; delete window.fakeW; 0');
       };
       await join('fakeP'); await send(lists('P')); await waitFor(() => wrote('fakeP', STATE)); await send(stateOf(2, [3, 4, 5, 6])); await settle();
