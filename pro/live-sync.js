@@ -286,7 +286,10 @@
     if (loaded && !positionsKnown()) state.protocol.metadataLoaded = false;   // the core takes the lists only once
     const result = coreParseLists.apply(this, arguments);
     if (state.presetNames === names) { state.protocol.metadataLoaded = loaded; return result; }   // not the whole lists
-    if (at === lists.change && !positionsKnown()) { lists.known = at; hooks.positions(); }
+    if (positionsKnown()) return result;
+    if (at === lists.change) { lists.known = at; hooks.positions(); }
+    // Counted for an older request, maybe because an answer got lost: the next ones are asked for until the right one comes.
+    else if (!lists.reading) void readListAgain(lists.link);
     return result;
   };
   async function readListAgain(link) {

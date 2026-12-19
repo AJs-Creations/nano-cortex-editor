@@ -1219,6 +1219,11 @@ async function run() {
     await waitFor('state.stateMode === "lists"'); await stream('lists', lists()); await waitFor('state.stateMode === "lists"'); await stream('lists', lists());
     check('… a list that was asked for before the last change does not count, the one asked for after it does', !older && (await isKnown()), JSON.stringify([older, await isKnown()]));
     await js(`(() => { const [caps, irs] = ${slotNames}; __demo.hooks.dropListReads = false; NanoLive.hooks.listQuietMs = 4000; state.captureNames = new Map(caps); state.irNames = new Map(irs); })()`); await reread();
+    // The answers get lost and the editor gives up. They still count as open, but one Refresh is enough.
+    await js('__demo.hooks.dropListReads = true; NanoLive.hooks.listQuietMs = 300'); await renamedTo('Renamed Once More'); await waitFor('!NanoLive.readingList', 9000);
+    const gaveUp = await isKnown(); await js('__demo.hooks.dropListReads = false; void refreshLists(); 0');
+    check('… and after lost answers one Refresh makes the positions known again', !gaveUp && !!(await waitFor('NanoLive.positionsKnown()')) && (await js(`state.presetNames.get(${here})`)) === 'Renamed Once More', JSON.stringify([gaveUp, await isKnown()]));
+    await js('NanoLive.hooks.listQuietMs = 4000'); await waitFor('!state.protocol.presetLoad && !state.presetLoadTimer && state.stateMode === "idle"'); await settle();
     await renamedTo(ownName); await key('s', [MOD, 'shift']);
     await checkSoon('Save as right after a rename opens by itself once the list is there', async () => (await isKnown()) && (await js('!!document.querySelector(\'[data-fk="saveas-40"]\')')));
     await key('Escape'); await waitFor('!document.querySelector(".modal-bg")');
