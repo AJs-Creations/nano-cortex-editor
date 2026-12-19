@@ -4030,7 +4030,7 @@ async function run() {
         const reads = await wrote('fakeU', READ), tries = [];
         for (let i = 0; i < 3 && (i === 0 || tries[i - 1]); i++) { at = await sent('fakeU'); await js('void refreshLists(); 0'); await answer('fakeU', at, 1); tries.push(await unread()); }
         check('a state answer lost after a move: Refresh settles which preset is loaded all the same', /doesn’t know which preset/.test(then[0]) && then[1] === 'U sound 5' && tries[tries.length - 1] === '' && tries.length === 1 && (await js('JSON.stringify(Object.values(state.presetSlots))')) === '[2,3,4,5]', JSON.stringify([then, tries]));
-        await js('state.presetDirty = true; void __nanoAgentUI.doSave(); 0'); await waitFor(() => wrote('fakeU', SAVE)); at = await sent('fakeU'); await answer('fakeU', at, 1); await settle();
+        at = await sent('fakeU'); await js('state.presetDirty = true; void __nanoAgentUI.doSave(); 0'); await waitFor(() => wrote('fakeU', SAVE)); await answer('fakeU', at, 1); await settle();
         check('… and an edit can be saved, to the right preset', (await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))')).join().startsWith('13 C0 08 01 18 00 ') && (await js('document.getElementById("toast").textContent')) === 'Saved to preset 1, U sound 1', JSON.stringify([await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))'), await js('document.getElementById("toast").textContent')]));
         check('… but no effect values are read while the lost answer may still come', (await wrote('fakeU', READ)) === reads, JSON.stringify([reads, await wrote('fakeU', READ)]));
         await js('__ui.answerMissingMs = 500; __ui.selected = "pre1"; render()'); await frame();
