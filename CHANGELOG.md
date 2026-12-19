@@ -52,7 +52,9 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
   Save makes up no name for a preset whose name can't be read; before, it could write the last pedal's.
 - **Footswitches:** when the pedal doesn't answer an assignment, the editor says that it could not be confirmed, reads the
-  pedal again and tells which preset the footswitch loads.
+  pedal again and tells which preset the footswitch loads. Until that is known, no old assignment is shown.
+- **Slot usage:** only a complete scan says which slots are in use. After one that stopped early no slot is called free any
+  more, also not in the question before a slot is overwritten. A scan interrupted by a lost connection leaves no result.
 
 ## 1.3.0 — 2026-11-24
 

@@ -386,6 +386,11 @@
     if (!state.connected) refuseWith(C.errors.notConnected);
     if (U.pedalUnread()) refuseWith(coming() ? C.errors.busy : U.pedalUnread());
   }
+  async function footswitchesRead() {
+    await waitUntil(() => !state.connected || !U.footswitchesUnread(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.footswitchesUnread()) refuseWith(U.footswitchesUnread());
+  }
   async function presetRead({ cab }) {
     // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
     const failed = () => NanoLive.edits.failed().length > 0;
@@ -507,7 +512,7 @@
   const cancelled = () => { throw CANCELLED; };
   const libItem = (list, name) => (list || []).find((it) => ci(it.name, name));
   async function needLibrary() { if (!(await U.ensureLibrary())) refuseWith('The pedal did not send its library. Try again in a moment.'); }
-  const usersOf = (kind, slot) => (U.ui.usage ? ((kind === 'capture' ? U.ui.usage.captures : U.ui.usage.cabs)[slot] || []) : null);
+  const usersOf = (kind, slot) => { const u = U.usageKnown(); return u ? (kind === 'capture' ? u.captures : u.cabs)[slot] || [] : null; };   // null: not known
 
   const TOOLS = {
     async get_status() {
@@ -530,6 +535,7 @@
     },
     async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
+      await footswitchesRead();
       return {
         line: 'listed the presets',
         result: {
@@ -571,7 +577,8 @@
         if (busyNow()) refuseWith(C.errors.busy);
         if (!(await U.scanUsage())) refuseWith('The slot usage scan did not start (the pedal did not confirm stopping a preview). Try again.');
       }
-      const u = U.ui.usage;
+      const u = U.usageKnown(), part = U.ui.usage;
+      if (a.scan && !u) refuseWith('The slot usage scan stopped ' + (part ? 'after ' + part.scanned + ' of ' + part.total + ' presets' : 'early') + ', so it is not known which slots are in use.');
       // Key "0": the presets that play a capture / cab straight from the library.
       const withLibrary = (slots, lib) => ({ ...slots, ...(lib && lib.length ? { 0: [...lib] } : {}) });
       return {
@@ -755,6 +762,7 @@
     async assign_footswitch(a, ctx) {
       const f = U.FOOTSWITCHES.find((x) => x.label === a.footswitch);
       const n = a.preset;
+      await footswitchesRead();
       const link = U.ui.links, now = fsPreset(f.key);
       if (now === n) return { line: 'footswitch ' + f.label + ' already loads preset ' + n, result: { assigned: true, footswitch: f.label, preset: n } };
       const ok = await confirmDialog(ctx, {
@@ -844,7 +852,7 @@
     const ok = await confirmDialog(ctx, {
       title: 'Load ' + quote(it.name) + ' into ' + word + a.slot + '?',
       body: (holds ? 'Slot ' + a.slot + ' holds ' + quote(holds) + ' now. ' : '')
-        + (users === null ? '' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
+        + (users === null ? 'Which presets use it is not known. ' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
         + 'Every preset that uses this slot plays the new ' + (isCap ? 'capture' : 'cab') + '.',
       ok: 'Load',
     });

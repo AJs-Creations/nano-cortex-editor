@@ -1214,18 +1214,25 @@ async function run() {
   // No answer to an assignment: it may have been taken or not. What the pedal then shows is said, and nothing is sent again.
   {
     const slotsBefore = await js('({ ...state.presetSlots })');
-    const unanswered = async (hook, n) => {
+    const unanswered = async (hook, n, look = async () => null) => {
       await js(`Object.assign(__reorderTimeouts, { assign: 250, assignRead: 700 }); Object.assign(__demo.hooks, { dropAssignReplies: true }, ${JSON.stringify(hook)}); toast('-')`);
       const m = await mark(), done = await js(`(async () => { let said = ''; const r = await __nanoAgentUI.assignFootswitch('b2', ${n - 1}, { onProblem: (t) => { said = t; } }); return [r, said]; })()`);
       const sent = (await txSince(m)).filter(t => /^TX Assign/.test(t)).length, shown = await js('[document.getElementById("toast").textContent, state.presetSlots.b2 + 1]');
+      const seen = await look();
       await js('Object.assign(__demo.hooks, { dropAssignReplies: false, ignoreAssign: false, dropStateReads: false })'); await js('NanoLive.readCurrentState()'); await settle();
-      return [...done, sent, ...shown];
+      return [...done, sent, ...shown, seen];
     };
-    const taken = await unanswered({}, 20), not = await unanswered({ ignoreAssign: true }, 21), unknown = await unanswered({ dropStateReads: true }, 22);
+    const taken = await unanswered({}, 20), not = await unanswered({ ignoreAssign: true }, 21), listing = () => js(`__agent.run('list_presets', {}, 'Test')`), unknown = await unanswered({ dropStateReads: true }, 22, async () => [await fsCells(), await listing()]);
     check('an assignment without an answer that the pedal took: not confirmed, and what the footswitch loads now', taken[0] === false && /^The pedal did not confirm the assignment of footswitch IIB\. Read again, the footswitch loads preset 20, .*\. Nothing was sent again\.$/.test(taken[1]) && taken[3] === taken[1] && taken[2] === 1 && taken[4] === 20, JSON.stringify(taken));
     check('… that it did not take: the same, with the preset it still loads', not[0] === false && /did not confirm .* loads preset 20, /.test(not[1]) && not[2] === 1 && not[4] === 20, JSON.stringify(not));
     check('… and when the state does not come either, the footswitch is unknown', unknown[0] === false && /did not confirm .* not known which preset/.test(unknown[1]) && unknown[2] === 1 && unknown[4] === 0, JSON.stringify(unknown));
-    await js('Object.assign(__reorderTimeouts, { assign: 10000, assignRead: 8000 })');
+    check('… nor does an assistant or the strip show the old presets then, until the state was read', unknown[5][0] === 'IA  …|IB  …|IIA  …|IIB  …' && unknown[5][1].ok === false && /footswitches load is not known/.test(unknown[5][1].error) && (await listing()).result.footswitches.IIB === 22, JSON.stringify(unknown[5]));
+    // While no answer has come yet (and no state), the old presets are not told either.
+    await js(`Object.assign(__reorderTimeouts, { assign: 900, assignRead: 700 }); Object.assign(__demo.hooks, { dropAssignReplies: true, dropStateReads: true }); window.__pending = __nanoAgentUI.assignFootswitch('b2', 22); 0`);
+    const asking = listing(); await js('__pending'); await js('Object.assign(__demo.hooks, { dropAssignReplies: false, dropStateReads: false })'); await js('NanoLive.readCurrentState()');
+    const waited = await asking; await settle();
+    check('… and list_presets waits for the state when it is asked meanwhile', waited.ok === true && waited.result.footswitches.IIB === 23, JSON.stringify(waited.ok ? waited.result.footswitches : waited));
+    await js('Object.assign(__reorderTimeouts, { assign: 10000, assignRead: 8000 }); delete window.__pending; 0');
     await js(`__nanoAgentUI.assignFootswitch('b2', ${slotsBefore.b2}).then(() => 0)`); await settle();
     check('… (the footswitches are as before)', JSON.stringify(await js('({ ...state.presetSlots })')) === JSON.stringify(slotsBefore), JSON.stringify([slotsBefore, await js('state.presetSlots')]));
   }
@@ -1588,6 +1595,7 @@ async function run() {
   await waitFor('!__ui.scanning', { timeout: 15000 });
   await checkSoon('Stop scan ends early and says it was partial', async () => await js('__ui.usage && !__ui.usage.complete') && /^Partial scan: stopped after \d+ of \d+ presets$/.test(await js('document.querySelector(\'[data-fk="usage-partial"]\')?.textContent || ""')), async () => 'stop at ' + stoppedAt + ': ' + await js('document.querySelector(".usage-pop")?.textContent'));
   await checkSoon('a stopped scan still returns to the origin preset', async () => (await js('state.selectedPreset')) === origin);
+  check('… and then it is not known which slots are free', await js('!!document.querySelector(\'[data-fk="usage-unknown"]\') && !document.querySelector(\'[data-fk="usage-free"], [data-fk="usage-free-cab"], [data-fk="usage-feeds"]\')') && JSON.stringify((await js(`__agent.run('get_slot_usage', {}, 'Test')`)).result) === '{"scanned":false,"capture":null,"cab":null}', await js('document.querySelector(".usage-pop")?.textContent || ""'));
   await settle();
   // full scan
   n0 = await txCount();
@@ -1624,6 +1632,17 @@ async function run() {
   await shot('10c-usage-chooser');
   await key('Escape');
   await checkSoon('cancelling the chooser loads nothing', '!document.querySelector(".modal") && !state.presetDirty');
+  // The same after a scan that stopped early: no slot is called free, in the chooser or in an assistant's question.
+  await js('__ui.usage = { ...__ui.usage, complete: false }; render()'); await frame();
+  const badges = await js('document.querySelectorAll(".uses").length');
+  await click('[data-fk="lib-capture"]'); await waitFor('document.querySelectorAll(".pop .pop-item").length > 0');
+  await type('king'); await key('Return'); await waitFor('!!document.querySelector(\'.modal [data-fk="pickslot-9"]\')');
+  const chooser = await js('[document.querySelectorAll(".modal .uses").length, document.querySelector(".modal").textContent]');
+  await key('Escape'); await waitFor('!document.querySelector(".modal")');
+  const loading = js(`__agent.run('load_capture_into_slot', { name: state.library.factory[0].name, source: 'factory', slot: 9 }, 'Test')`); await waitFor('!!document.querySelector(".modal .btn.primary")');
+  const overwrite = await js('document.querySelector(".modal").textContent'); await key('Escape'); await loading;
+  check('after a partial scan no slot is called used or free, also not before one is overwritten', badges === 0 && chooser[0] === 0 && /isn’t known: the last scan stopped early/.test(chooser[1]) && /Which presets use it is not known\./.test(overwrite), JSON.stringify([badges, chooser[0], chooser[1].slice(0, 260), overwrite]));
+  await js('__ui.usage = { ...__ui.usage, complete: true }; render()'); await frame();
   // a preset that plays a capture straight from the library
   await click('.preset-row[data-n="9"]');
   await checkSoon('library capture: the node says "From the library", not a slot', async () => (await js('document.querySelector("[data-stage=capture] .sub").textContent')) === 'From the library: Fuzz Face Si', () => js('document.querySelector("[data-stage=capture] .sub").textContent'));
@@ -3906,7 +3925,7 @@ async function run() {
       await js('if (state.tuner.open) closeTuner(false); state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 }; state.stateMode = "idle"; state.protocol.presetLoad = false; 0');   // (as if the read was given up: no waiting)
       const tools = { get_current_preset: {}, list_presets: {}, list_library: { kind: 'capture' }, list_effects: {}, get_slot_usage: {}, set_gate: { on: false }, set_tempo: { bpm: 93 }, use_capture_slot: { slot: 2 }, select_preset: { number: 7 }, discard_edits: {}, stop_preview: {}, save: {}, save_as: { name: 'Asked For' }, rename: { name: 'Asked For' }, assign_footswitch: { footswitch: 'IB', preset: 9 } }, told = {};
       for (const [tool, args] of Object.entries(tools)) { const r = await run(tool, args); told[tool] = r.ok ? r.result : r.error; }
-      check('… and an assistant is told nothing about it, by no tool', Object.values(told).every(t => t === 'This preset is still being read from the pedal.') && !(await js('state.library.loaded')), JSON.stringify(told));
+      check('… and an assistant is told nothing about it, by no tool', Object.values(told).every(t => /^(This preset is still being read from the pedal\.|The pedal has not sent this preset\.)/.test(t)) && !(await js('state.library.loaded')), JSON.stringify(told));
       await js('state.stateMode = "current"; state.protocol.presetLoad = true; 0');
       const late = js(`__agent.run('list_presets', {}, 'Test')`); await sleep(100); await send(stateOf(5, [8, 4, 5, 6]));
       const listed = (await late).result || {};
@@ -3934,8 +3953,15 @@ async function run() {
       await js('document.querySelector(".modal .btn.primary").click()');
       const answered = await old;
       check('a question asked on the last connection does nothing on this one', /loads preset 3/.test(question) && answered.ok === false && /connected again/.test(answered.error) && (await wrote('fakeS', ASSIGN)) === 0, JSON.stringify([question, answered]));
+      // A slot usage scan is interrupted, and the next pedal is there before it has noticed.
+      await js('toast("-"); window.__scan = __nanoAgentUI.scanUsage(); 0'); await waitFor(async () => (await wrote('fakeS', ASSIGN)) > 0);
       await leave('fakeS');
-      await js('delete window.fakeP; delete window.fakeQ; delete window.fakeR; delete window.fakeS; 0');
+      await join('fakeT'); await send(lists('T')); await waitFor(() => wrote('fakeT', '/ 4C 00 00 00$/')); await waitFor(() => wrote('fakeT', STATE)); await send(stateOf(4, [3, 4, 5, 6])); await settle();
+      check('a state answer that comes while the library is waited for is taken as the state', (await js('state.selectedPreset')) === 4 && (await js('state.libraryRx')) === 'waiting' && (await js('__nanoAgentUI.pedalUnread()')) === '', JSON.stringify(await js('[state.selectedPreset, state.libraryRx, __nanoAgentUI.pedalUnread()]')));
+      await js('__scan'); await settle();
+      check('a scan interrupted by a lost connection leaves no result and no preset change on the next pedal', (await js('__ui.usage === null && !__ui.scanning')) && (await wrote('fakeT', ASSIGN)) === 0 && (await js('state.selectedPreset')) === 4, JSON.stringify([await js('__ui.usage'), await wrote('fakeT', ASSIGN), await js('state.selectedPreset')]));
+      await leave('fakeT');
+      await js('delete window.__scan; delete window.fakeT; delete window.fakeP; delete window.fakeQ; delete window.fakeR; delete window.fakeS; 0');
     }
     await js(`localStorage.removeItem("settings.autoConnect"); __ui.connectError = ""; __ble.requestDevice = __bt.browserRequest; delete window.__fakePedal; delete window.fakeA; delete window.fakeB; delete window.fakeC; delete window.fakeD; delete window.fakeE; delete window.fakeF; delete window.fakeG; ${addedBluetooth ? 'delete navigator.bluetooth;' : ''} render()`); await frame();
     check('the fake pedals left nothing connected or remembered', await js('!state.connected && !state.device && [...__ble.devices].every(d => !d.gatt.connected) && __bt.fakes.every(f => !f.device.gatt.connected)'));

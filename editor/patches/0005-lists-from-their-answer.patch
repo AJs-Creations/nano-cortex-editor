@@ -3,6 +3,7 @@ the same type, so one that was still to come was taken for the lists: all names 
 - An answer without the 64 preset entries, the captures and the cabs, or cut short: the lists stay and are still waited
   for. When they don't come the user is told, and Refresh asks for them again.
 - The lists coming while a state is waited for are taken as the lists, not as the state.
+- A state or the lists that come while the library is waited for are passed on: they were taken for the library and lost.
 - An entry of the wrong form keeps its place (it was left out, so every later one moved up).
 - A disconnect forgets the names, the free presets, the footswitches, the library and the current preset, so that nothing of one Nano is
   taken for the next one's. A save without a known name is refused; before it made one up.
@@ -18,10 +19,12 @@ Applies on top of 0004.
          renderPresetSelect();
          beginPresetLoad();
        };
-@@ -3865,8 +3866,21 @@
+@@ -3863,10 +3864,23 @@
+       state.stateMode = 'current';
+       state.stateBytes = [];
        await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
-     }
- 
++    }
++
 +    // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
 +    // footswitches and the current preset come with the first lists and state.
 +    function forgetPedal() {
@@ -32,8 +35,8 @@ Applies on top of 0004.
 +      state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
 +      state.selectedPreset = 0;
 +      state.library = { factory: [], user: [], irFactory: [], irUser: [], loaded: false, requested: false };
-+    }
-+
+     }
+ 
      function onDisconnected() {
        state.connected = false;
 +      forgetPedal();
@@ -87,7 +90,23 @@ Applies on top of 0004.
      }
  
      function parseCaptureRecord(payload) {
-@@ -7844,7 +7874,11 @@
+@@ -6125,6 +6155,15 @@
+       for (const b of data.slice(2)) state.libraryBytes.push(b);
+       if (state.libraryTimer) clearTimeout(state.libraryTimer);
+       state.libraryTimer = null;
++      if (last && state.libraryBytes.slice(-4).join() === '2,0,0,0') {   // a state or the lists: the library is still to come
++        const bytes = state.libraryBytes, mode = state.stateMode;
++        state.libraryBytes = [];
++        state.libraryRx = 'waiting';
++        state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
++        if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
++        else { state.stateBytes = bytes; parseBufferedCurrentState(); }
++        return true;
++      }
+       if (last) finishLibrary(true);
+       else state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);   // only if the last packet got lost
+       return true;
+@@ -7844,7 +7883,11 @@
        const preset = state.selectedPreset;
        showSaveResult('Saving…', '', 'Saving preset ' + preset);
        try {

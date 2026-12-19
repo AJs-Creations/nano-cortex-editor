@@ -129,6 +129,7 @@
     bypassPointerClicks: new Map(),
     stageContextNativePending: false,
     connText: 'Not connected',
+    slotsLost: false,   // an assignment was not confirmed: which presets the footswitches load is unknown until the state was read
     links: 0,   // how often the link ended: a question asked on one link doesn't count on the next
     connecting: false,
     connectError: '',
@@ -266,6 +267,9 @@
     if (!state.protocol.metadataLoaded) return LISTS_UNREAD;
     return NanoLive.presetToken() === null ? presetUnread() : '';
   }
+  // The footswitches' presets, for whoever shows or answers with them.
+  const FOOTSWITCHES_UNKNOWN = 'Which presets the footswitches load is not known: the pedal did not confirm an assignment. Click Refresh to read it again.';
+  const footswitchesUnread = () => pedalUnread() || (ui.slotsLost ? FOOTSWITCHES_UNKNOWN : '');
   function refuseUnread(link) {
     const why = pedalUnread(link);
     if (why) { toast(why); render(); }
@@ -768,7 +772,10 @@
     const covered = dirty && choice === 'save' ? await savedFirst(sound, undone) : () => true;
     if (!covered || unread()) return false;
     let went = false;
+    const lostBefore = ui.slotsLost;
+    ui.slotsLost = true;
     const f = await writeAndAwait('Assign preset ' + n + ' to footswitch ' + fs.label, footswitchFrame(slotKey, presetIndex), MSG.SetPresetSlotsResponse, REORDER_TIMEOUTS.assign, () => { went = true; });
+    if (f || !went) ui.slotsLost = ui.slotsLost && lostBefore;   // (a state read meanwhile settled it)
     if (fieldValue(f, 4) !== 1) {
       window.log('Footswitch assignment FAILED: ' + (f ? 'the pedal refused it' : went ? 'no reply' : 'not sent'));
       if (f) return problem('The pedal refused the assignment of footswitch ' + fs.label + '.');
@@ -777,11 +784,11 @@
       if (dirty && ui.demo) demo.load(state.selectedPreset);
       const told = 'The pedal did not confirm the assignment of footswitch ' + fs.label + '. ', reads = NanoLive.stateReads;
       const here = () => state.connected && link === ui.links;
-      if (here()) requestCurrentPresetState();
+      if (here()) { ui.slotsLost = true; render(); requestCurrentPresetState(); }
       const fresh = await waitUntil(() => !here() || (NanoLive.stateReads > reads && !fxReads.owed && fxReads.known === fxReads.change), REORDER_TIMEOUTS.assignRead);
       if (!fresh || !here()) {
-        if (here()) state.presetSlots = { ...state.presetSlots, [slotKey]: -1 };
-        return problem(told + 'It could not be read again either, so it is not known which preset the footswitch loads.');
+        if (here()) state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
+        return problem(told + 'It could not be read again either, so it is not known which presets the footswitches load.');
       }
       const now = state.presetSlots[slotKey] + 1;
       return problem(told + 'Read again, the footswitch loads preset ' + now + ', ' + presetName(now) + '. Nothing was sent again.');
@@ -1899,6 +1906,8 @@
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
   NanoLive.hooks.stateRead = () => {
+    // Asked for after the assignment went out, and not mixed up with another answer (fxReads counts both).
+    if (ui.slotsLost && !fxReads.owed && fxReads.known === fxReads.change) { ui.slotsLost = false; ui.sideSig = ''; render(); }
     if (ui.presetUnknown) { ui.presetUnknown = false; ui.sideSig = ''; render(); }
     // A pedal metronome setting that waited for this preset's tempo (taken from the same read, a moment later).
     if (scr.later && NanoLive.presetSettled()) setTimeout(() => {
@@ -2554,16 +2563,17 @@
   const isDirtyNow = () => pedalDirtyForUI() || editPending();
   window.__isDirtyForPrompt = isDirtyNow;
   const presetLabel = (n) => n + ' ' + presetName(n);
-  const usersOf = (kind, slot) => (ui.usage && (kind === 'capture' ? ui.usage.captures : ui.usage.cabs)[slot]) || [];
+  // Which slots are in use is known only after a whole scan: a preset a stopped one did not reach may use any of them.
+  const usageKnown = () => (ui.usage && ui.usage.complete ? ui.usage : null);
+  const usersOf = (kind, slot) => (usageKnown() && (kind === 'capture' ? ui.usage.captures : ui.usage.cabs)[slot]) || [];
   const scanTime = () => (ui.usage ? ui.usage.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
   // Small count on a slot button after a scan: how many presets play that slot.
   function usageBadge(kind, slot) {
-    if (!ui.usage) return null;
+    if (!usageKnown()) return null;
     const users = usersOf(kind, slot);
-    const partial = ui.usage.complete ? '' : ' (partial scan)';
-    if (!users.length) return el('span', { class: 'uses free', text: 'free', title: 'No scanned preset uses this slot' + partial });
+    if (!users.length) return el('span', { class: 'uses free', text: 'free', title: 'No scanned preset uses this slot' });
     return el('span', { class: 'uses', text: String(users.length),
-      title: 'Used by ' + users.length + ' preset' + (users.length === 1 ? '' : 's') + ': ' + users.map(presetLabel).join(', ') + partial });
+      title: 'Used by ' + users.length + ' preset' + (users.length === 1 ? '' : 's') + ': ' + users.map(presetLabel).join(', ') });
   }
 
   async function switchForScan(n) {
@@ -2574,9 +2584,10 @@
   }
   // Resolves true when the scan ran (completely or stopped part-way), false when it did not start.
   async function scanUsage() {
-    if (ui.scanning || !state.connected) return false;
+    if (ui.scanning || !state.connected || refuseUnread()) return false;
+    const link = ui.links, here = () => state.connected && ui.links === link;   // of this pedal, on this connection
     if (isDirtyNow()) { toast('Save or discard your edits first: the scan switches presets.'); return false; }
-    if (!(await stopAnyAudition('the scan'))) return false;
+    if (!(await stopAnyAudition('the scan')) || !here()) return false;
     ui.scanning = true; ui.scanStop = false;
     const origin = state.selectedPreset;
     const todo = [];
@@ -2598,23 +2609,24 @@
       if (todo.includes(origin)) { note(origin); res.scanned++; }   // the preset we're on needs no switch
       for (const n of todo) {
         if (n === origin) continue;
-        if (ui.scanStop || !state.connected || isDirtyNow()) break;
+        if (ui.scanStop || !here() || isDirtyNow()) break;
         ui.lastAction = 'Scanning presets ' + (res.scanned + 1) + '/' + todo.length + '\u2026';
         renderStatus(); refreshUsagePop();
         if (!(await switchForScan(n))) { log('Slot usage scan: preset ' + n + ' did not answer, stopping.'); break; }
+        if (!here()) break;
         note(n);
         res.scanned++;
       }
     } finally {
-      if (state.connected && state.selectedPreset !== origin) {
+      if (here() && state.selectedPreset !== origin) {
         ui.lastAction = 'Returning to preset ' + origin + '\u2026'; renderStatus();
         await switchForScan(origin);
       }
-      res.complete = res.scanned === todo.length;
+      res.complete = here() && res.scanned === todo.length;
       res.date = new Date();
-      ui.usage = res;
+      if (here()) ui.usage = res;   // (else it is about a pedal that is gone)
       ui.scanning = false; ui.scanStop = false;
-      ui.lastAction = res.complete ? 'Scanned ' + res.scanned + ' presets' : 'Partial scan: ' + res.scanned + ' of ' + todo.length + ' presets';
+      ui.lastAction = !here() ? 'Scan stopped: the connection was lost' : res.complete ? 'Scanned ' + res.scanned + ' presets' : 'Partial scan: ' + res.scanned + ' of ' + todo.length + ' presets';
       log('Slot usage scan ' + (res.complete ? 'done' : 'stopped early') + ': ' + res.scanned + '/' + todo.length + ', back on preset ' + state.selectedPreset);
       ui.sideSig = '';
       render(); refreshUsagePop(); scrollPresetIntoView();
@@ -2641,6 +2653,7 @@
     kids.push(el('div', { class: 'sep' }));
     kids.push(line('usage-date', 'Scanned', scanTime() + ', ' + u.scanned + ' preset' + (u.scanned === 1 ? '' : 's'), 'dim'));
     if (!u.complete) kids.push(line('usage-partial', 'Partial scan', 'stopped after ' + u.scanned + ' of ' + u.total + ' presets', 'warn'));
+    if (!u.complete) { kids.push(el('p', { class: 'usage-line', dataset: { fk: 'usage-unknown' }, text: 'Which slots are in use isn\u2019t known. Scan all presets to see it.' })); return kids; }
     const cur = activeCaptureSlot();
     if (state.capture.fromLibrary) kids.push(el('p', { class: 'usage-line', dataset: { fk: 'usage-feeds' }, text: 'This preset plays ' + (state.currentCapture.name || 'its capture') + ' straight from the library.' }));
     else if (cur) kids.push(line('usage-feeds', 'Slot ' + cur + ' feeds', list(usersOf('capture', cur))));
@@ -3562,6 +3575,7 @@
     }
     if (!connected && /disconnect/i.test(text)) {
       ui.links++;
+      ui.slotsLost = false;
       ui.usage = null;   // (a scan of that pedal's presets)
       releaseLink();
       ui.cabIRLoadPaused = false;
@@ -4008,7 +4022,7 @@
     draw();
     return modal({
       title: 'Which slot should hold ' + itemName + '?', wide: true, content: list,
-      body: 'Whatever is in that slot on the pedal is replaced' + (ui.usage ? ', for every preset that uses it. Counts show how many presets use each slot (scanned ' + scanTime() + ').' : '.'),
+      body: 'Whatever is in that slot on the pedal is replaced' + (usageKnown() ? ', for every preset that uses it. Counts show how many presets use each slot (scanned ' + scanTime() + ').' : ', for every preset that uses it. Which presets do isn\u2019t known' + (ui.usage ? ': the last scan stopped early.' : '.')),
       buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Load into slot', primary: true }],
     }).then(choice => {
       const slot = choice === 'ok' ? selected : null;
@@ -4400,7 +4414,7 @@
           '-',
           { label: empty ? 'Save current sound here\u2026' : 'Save current sound over this preset\u2026', disabled: !state.connected || i === state.selectedPreset, action: () => doSaveAs(i) },
           '-',
-          ...FOOTSWITCHES.map(f => ({ label: 'Assign to footswitch ' + f.label, disabled: !state.connected || state.presetSlots[f.key] === i - 1, action: () => assignFootswitch(f.key, i - 1) })),
+          ...FOOTSWITCHES.map(f => ({ label: 'Assign to footswitch ' + f.label, disabled: !state.connected || (!ui.slotsLost && state.presetSlots[f.key] === i - 1), action: () => assignFootswitch(f.key, i - 1) })),
           '-',
           { label: 'Delete\u2026', danger: true, disabled: !state.connected || empty, action: () => doDelete(i) },
         ]),
@@ -4419,8 +4433,8 @@
   // Footswitches strip under the preset list: IA IB / IIA IIB, each with the preset it loads in 4-Preset mode.
   function renderFootswitches() {
     const slots = state.presetSlots || {};
-    const at = (f) => (state.connected && Number.isInteger(slots[f.key]) && slots[f.key] >= 0 && slots[f.key] < 64 ? slots[f.key] + 1 : 0);
-    const unread = state.connected && NanoLive.presetToken() === null;
+    const at = (f) => (state.connected && !ui.slotsLost && Number.isInteger(slots[f.key]) && slots[f.key] >= 0 && slots[f.key] < 64 ? slots[f.key] + 1 : 0);
+    const unread = state.connected && (NanoLive.presetToken() === null || ui.slotsLost);
     const sig = [state.connected, unread, state.selectedPreset, ...FOOTSWITCHES.map(f => at(f) + ':' + (at(f) ? presetName(at(f)) + presetEmpty(at(f)) : ''))].join('#');
     if (sig === ui.fsSig) return;
     ui.fsSig = sig;
@@ -4448,9 +4462,9 @@
     pickerPopover({
       anchor, color: 'var(--accent)', label: 'Choose the preset for footswitch ' + f.label, placeholder: 'Preset for footswitch ' + f.label,
       items: [...presets.filter(p => p.cat === 'Presets'), ...presets.filter(p => p.cat !== 'Presets')],
-      isCurrent: (p) => p.n === state.presetSlots[f.key] + 1,
+      isCurrent: (p) => !ui.slotsLost && p.n === state.presetSlots[f.key] + 1,
       emptyText: (q) => 'No presets match \u201c' + q + '\u201d.',
-      onPick: (p) => { if (p.n !== state.presetSlots[f.key] + 1) assignFootswitch(f.key, p.n - 1); },
+      onPick: (p) => { if (ui.slotsLost || p.n !== state.presetSlots[f.key] + 1) assignFootswitch(f.key, p.n - 1); },
     });
   }
 
@@ -4960,7 +4974,7 @@
     out.push(el('div', { class: 'section' },
       el('div', { class: 'section-head' }, el('h3', { text: 'Captures on the pedal' }),
         el('button', { class: 'btn ghost small', dataset: { fk: 'usage-capture' }, disabled: !state.connected, 'aria-haspopup': 'dialog',
-          title: ui.usage ? 'Which presets use which slot (scanned ' + scanTime() + ')' : 'Scan the presets to see which slots they use',
+          title: usageKnown() ? 'Which presets use which slot (scanned ' + scanTime() + ')' : 'Scan the presets to see which slots they use',
           onclick: (e) => openUsage(e.currentTarget) }, 'Usage\u2026'),
         el('button', { class: 'btn ghost small', dataset: { fk: 'lib-capture' }, disabled: !state.connected,
           title: 'Pick a capture from the library stored on the pedal and load it into a slot',
@@ -7215,7 +7229,7 @@
   }
   window.__nanoAgentUI = Object.freeze({
     ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, PRESET_UNKNOWN,
-    presetName, presetEmpty, pedalUnread, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
+    presetName, presetEmpty, pedalUnread, footswitchesUnread, usageKnown, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
     isDirtyNow, stageEnabled, sameName, auditioning, irAuditioning, fwAtLeast23, clampTempo,
     trackEditWrites, setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,
     // True once the pedal took the tempo (≥ 2.3 its screen opens first), or when it already had it.

@@ -3062,6 +3062,15 @@ function libraryPacket(data) {
       for (const b of data.slice(2)) state.libraryBytes.push(b);
       if (state.libraryTimer) clearTimeout(state.libraryTimer);
       state.libraryTimer = null;
+      if (last && state.libraryBytes.slice(-4).join() === '2,0,0,0') {   // a state or the lists: the library is still to come
+        const bytes = state.libraryBytes, mode = state.stateMode;
+        state.libraryBytes = [];
+        state.libraryRx = 'waiting';
+        state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
+        if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
+        else { state.stateBytes = bytes; parseBufferedCurrentState(); }
+        return true;
+      }
       if (last) finishLibrary(true);
       else state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);   // only if the last packet got lost
       return true;
