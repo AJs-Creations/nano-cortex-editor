@@ -743,7 +743,7 @@ const fxReads = {
       // The next request for the state should be one for the lists as well: only their answer can be told from a missing one.
       needsLists() { return fxReads.overdue('state') && !fxReads.kinds.lists.asked.length; },
       // Nothing asked for on this link can be told from what is missing any more.
-      stuck() { return fxReads.overdue('state') && fxReads.kinds.lists.asked.length > 0; },
+      stuck() { return fxReads.overdue('state') && fxReads.overdue('lists'); },
       // The answer just heard was of no use. Asked again as soon as an answer can be told.
       askUseful(tries = 20) {
         clearTimeout(fxReads.askTimer);
@@ -781,8 +781,8 @@ const fxReads = {
         if (type === 1) {   // the state, or the lists (the state is in there too)
           const kind = fxReads.kinds[payload.length === 8 ? 'lists' : 'state'];
           kind.clean = !kind.asked.length;
+          if (kind.clean) kind.at = Date.now();   // (of the oldest one still to be answered)
           kind.asked.push(fxReads.change);
-          kind.at = Date.now();
           fxReads.again = fxReads.owed++ > 0;
           fxReads.asked = fxReads.change;
           fxReads.askedAt = ++fxReads.tick;
@@ -1202,7 +1202,7 @@ function onC305(event) {
           if (last) {
             if (state.stateTimer) clearTimeout(state.stateTimer);
             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
-              const bytes = state.stateBytes, asked = fxReads.withLists && fxReads.certain >= 0;   // … or it is, see fxReads.needsLists
+              const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
               state.feBytes = bytes;
               state.stateBytes = [];
               parseBufferedFE();
