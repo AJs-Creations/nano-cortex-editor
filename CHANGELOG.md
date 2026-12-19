@@ -27,15 +27,15 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   Save and Save as first wait until every edit on screen is on the pedal, switches included, also one made while they
   wait. When one did not arrive, nothing is saved until the pedal has been read again. Anything changed after the save
   went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost, also an effect you had
-  just switched in the editor and switch again on the pedal. Save as says that it was *sent*, also to AI assistants: the
-  pedal doesn't confirm it.
+  just switched in the editor and switch again on the pedal. Save as waits for
+  the pedal's confirmation too. When none comes, the editor says so, sends nothing again and reads the list.
 - **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before the
   pedal goes to another preset are dropped instead of changing the new preset's tempo, also on the metronome's slider
   when it follows the preset. Return in a tempo field you didn't type into no longer sends what it showed. A step or a
   tap is no longer undone when the editor happens to read the same preset before it is written, and a tempo the pedal
   did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer no longer takes
-  the place of the preset's tempo. AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read,
-  like the other edits.
+  the place of the preset's tempo. A tempo step or tap still waiting when the current preset is deleted is dropped with
+  it. AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. With the same cab in two slots, the editor no longer
@@ -53,7 +53,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **Moving, renaming, deleting and Save as:** the editor reads the preset list again after each of them, in the background.
   Until it has come, nothing that depends on it starts, and AI assistants are told that the list is not known. Before,
   Save as during a move could offer the place of the moved preset as free and save over it without a warning. A deleted
-  preset is free only once the pedal lists it as empty.
+  preset is free only once the pedal lists it as empty. When the loaded preset itself is moved, Save waits until the pedal
+  has said which number it has now; before, it could go to the old number, over another preset.
 - **Reconnecting:** nothing of the last connection is used on the next one, which may be another pedal or hold edits made on
   it meanwhile. Until the current preset has been read, the editor changes nothing on the pedal, also no preset. Save, Save
   as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.

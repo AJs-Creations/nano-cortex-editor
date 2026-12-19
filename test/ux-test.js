@@ -1188,6 +1188,20 @@ async function run() {
     check('… and after it, as soon as its list was read, they do', (await isKnown()) && (await js('__nanoAgentUI.pedalUnread()')) === '');
     await js('__demo.hooks.moveReplyDelay = 0; __movePresetOrder(6, 4)'); await settle();
 
+    // The loaded preset itself is moved, and only the state is held back: the list doesn't tell its new number.
+    const saves = async (from) => (await txSince(from)).filter(t => /^TX save preset/.test(t)), slotsAt = await js('JSON.stringify(state.presetSlots)');
+    await js('__demo.hooks.dropStateReads = true; __reorderTimeouts.state = 1500'); m = await mark();
+    await js(`window.__move = __movePresetOrder(${here - 1}, 24); 0`); await txWait(m, t => t.some(x => /^TX Current preset state request/.test(x)));
+    const listFirst = await js(`(async () => { const known = [state.protocol.metadataLoaded, NanoLive.positionsKnown(), __ui.presetReorderBusy]; state.presetDirty = true; const r = await __nanoAgentUI.doSave(); return [known, r.ok, r.text]; })()`);
+    await js('window.__move'); const late = { save: await js('__nanoAgentUI.doSave()'), list: await js('__agent.run("list_presets", {}, "Test")'), current: await js('__agent.run("get_current_preset", {}, "Test")'), status: await js('__agent.run("get_status", {}, "Test")'), strip: await js('document.getElementById("fsGrid").textContent') };
+    check('a move of the loaded preset, its list read but not the state: Save does not go to the old number', JSON.stringify(listFirst[0]) === '[true,true,true]' && listFirst[1] === false && late.save.ok === false && (await saves(m)).length === 0, JSON.stringify([listFirst, late.save, await saves(m)]));
+    check('… and neither an assistant nor the strip is given a current preset or assignments', !late.list.ok && !late.current.ok && late.status.result.preset === null && late.strip === 'IA…IB…IIA…IIB…', JSON.stringify(late));
+    await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; void NanoLive.readCurrentState(); 0');
+    await waitFor('!__ui.presetUnknown && !__ui.slotsLost');
+    check('… once the state was read, they are known again: the preset is where it was moved to', (await js('state.selectedPreset')) === 25 && (await js('__agent.run("list_presets", {}, "Test")')).result.current === 25 && (await js('__nanoAgentUI.pedalUnread()')) === '', JSON.stringify([await js('state.selectedPreset'), await js('__nanoAgentUI.pedalUnread()')]));
+    await js(`state.presetDirty = false; __movePresetOrder(24, ${here - 1})`); await settle();
+    check('… (moved back, with the footswitches)', (await js('state.selectedPreset')) === here && (await js('JSON.stringify(state.presetSlots)')) === slotsAt, JSON.stringify([await js('state.selectedPreset'), await js('state.presetSlots'), slotsAt]));
+
     // A rename is done at once; the list is read in the background. Here it does not come at first.
     const renamedTo = async (name) => { await js(`void (window.__renamed = __nanoAgentUI.doRename({ name: ${JSON.stringify(name)} })); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); const t = Date.now(); await click('.modal .btn.primary'); await js('window.__renamed'); return Date.now() - t; };
     const ownName = await js(`state.presetNames.get(${here})`);
@@ -1227,6 +1241,25 @@ async function run() {
     check('a deleted preset is free only once the pedal lists it as empty', !gone && (await free(40)), JSON.stringify([gone, await free(40)]));
     await js(`selectPreset(${here}).then(() => __demo.load(${here}))`); await settle(); await js('state.presetDirty = false; delete window.__move; delete window.__renamed; render()');
     check('… (the presets are as before)', (await held()) === order, (await held()).slice(0, 200));
+
+    // Save as waits for the pedal's answer (type 4 with the index it was sent for and 4: 1).
+    const savedAs = {};
+    for (const reply of ['', 'refused', 'none', 'other']) {
+      await js(`__demo.hooks.saveReply = '${reply}'; window.__saveAsMs?.(700); state.presetDirty = true; toast("-"); window.__saved = __nanoAgentUI.doSaveAs(40, { name: "Asked For" }); 0`);
+      await waitFor('!!document.querySelector(".modal .btn.primary")'); m = await mark(); await click('.modal .btn.primary');
+      const result = await js('window.__saved'), toasted = await unread(), on = await js('state.selectedPreset');
+      await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
+      const tx = await txSince(m);
+      savedAs[reply || 'yes'] = { result, toasted, on, saves: tx.filter(t => /^TX save preset 40:/.test(t)).length, lists: tx.filter(t => /^TX Preset list request/.test(t)).length, free: await free(40) };
+      await js(`__demo.hooks.saveReply = ''; selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
+      if (!savedAs[reply || 'yes'].free) { await js('document.querySelector(\'.preset-row[data-n="40"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ' + ctxItem('Delete') + '.click(); 0'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary'); await waitFor(() => free(40)); await settle(); }
+    }
+    await js('window.__saveAsMs?.(10000); delete window.__saved; state.presetDirty = false; render()');
+    const { yes, refused, none, other } = savedAs;
+    check('Save as goes to the new preset once the pedal has confirmed it', yes.result.number === 40 && yes.result.name === 'Asked For' && !yes.result.error && yes.on === 40 && /^Saved as preset 40, Asked For$/.test(yes.toasted) && yes.saves === 1, JSON.stringify(yes));
+    check('… when the pedal refuses it, the editor says so and stays, and the preset is still free', /refused to save preset 40/.test(refused.result.error) && refused.on === here && refused.toasted === refused.result.error && refused.saves === 1 && refused.free, JSON.stringify(refused));
+    check('… without an answer it is not confirmed: the editor stays, sends nothing again and reads the list', /did not confirm the save as preset 40/.test(none.result.error) && none.on === here && none.saves === 1 && none.lists === 1 && !none.free, JSON.stringify(none));
+    check('… and an answer for another preset is none', /did not confirm the save as preset 40/.test(other.result.error) && other.on === here && other.saves === 1, JSON.stringify(other));
   }
 
   // ---------------------------------------------------------------- footswitches (4-Preset mode slots IA IB IIA IIB)
@@ -3810,7 +3843,8 @@ async function run() {
   await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; __reorderTimeouts.list = 20000; state.presetDirty = false');
   { const t0 = Date.now(); const ok = await js('NanoLive.readCurrentState(6000)'); const ms = Date.now() - t0;
     const diag = await js('JSON.stringify({ unknown: __ui.presetUnknown, saveDisabled: document.getElementById("saveBtn").disabled, mode: state.stateMode, bytes: state.stateBytes.length, reads: NanoLive.stateReads, q: gattWriteQueue.length, pump: gattWritePumpRunning, pending: state.pendingParamBlock, rq: state.paramRefreshQueue, drain: state.paramRefreshDiscardPending, presetLoad: state.protocol.presetLoad, dirty: state.presetDirty, logs: __ui.logs.slice(-14).map(l => l.text.slice(0, 90)) })');
-    check('a successful state read clears it', ok === true && await waitFor(() => js('!__ui.presetUnknown && !document.getElementById("saveBtn").disabled')), 'ok=' + ok + ' ms=' + ms + ' ' + diag); }
+    await waitFor('!__ui.presetUnknown');   // (a read that was mixed up with a lost one is asked for once more)
+    check('a successful state read clears it', ok === true && await js('!__ui.presetUnknown && !document.getElementById("saveBtn").disabled'), 'ok=' + ok + ' ms=' + ms + ' ' + diag); }
   await checkSoon('the order is back as it was', async () => JSON.stringify(await allNames()) === JSON.stringify(namesBefore) && (await js('state.selectedPreset')) === mvFrom);
   win.setContentSize(1400, 900);
   await waitFor('innerHeight === 900'); await frame();
@@ -4564,6 +4598,25 @@ async function run() {
       await loaded(); await settle();
     }
     check('2.2.1: a tempo step or tap still settling is gone after a ' + how + (how === 'move' ? ' with “Don’t save”' : ' of the current preset'), left.every(([own, edited, now, open, written]) => edited !== own && now === own && !open && written.length === 0), JSON.stringify(left));
+  }
+  // The loaded preset is deleted: from the moment that goes out until a state asked for after it was read, its tempo is not
+  // known and nothing still waiting is written. The answer comes late here, and the state not at all.
+  {
+    await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
+    const own = await js('state.presetTempo');
+    await click('[data-fk="tempo-tap"]'); await sleep(330); await click('[data-fk="tempo-tap"]'); await sleep(1500);
+    await js('__demo.hooks.deleteReplyDelay = 2500; __demo.hooks.dropStateReads = true');
+    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq'), sent = async () => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`));
+    await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary');
+    await waitFor(async () => (await sent()).some(t => /^TX Delete preset 4:/.test(t)));
+    const asks = () => js('(async () => { const bpm = state.presetTempo; return [bpm, await __nanoAgentUI.setTempo(bpm)]; })()');
+    const before = await asks(); await waitFor('/Preset 4 deleted/.test(document.getElementById("toast").textContent)', 9000); await settle();
+    const after = await asks(), tempos = (await sent()).filter(t => /tempo/i.test(t));
+    check('deleting the loaded preset: a tap still waiting is not written behind it', own === 140 && tempos.length === 0, JSON.stringify([own, tempos]));
+    check('… and the old tempo is not known, before the pedal confirms it and until the state was read', before[1] === false && after[1] === false, JSON.stringify([before, after]));
+    await js('__demo.hooks.deleteReplyDelay = 0; __demo.hooks.dropStateReads = false; void NanoLive.readCurrentState(); 0'); await waitFor('NanoLive.presetSettled()');
+    check('… then it is', (await js('(async () => { const bpm = state.presetTempo; return __nanoAgentUI.setTempo(bpm); })()')) === true);
+    await loadDemo('&demoFirmware=2.2.1');
   }
   // Before 2.3 a trainer step, or a tap on the pedal, only plays: it is not the preset's tempo, for `set_tempo` and for an
   // edit still settling alike. Preset 4 has 140.

@@ -721,7 +721,7 @@
       const r = await U.doSaveAs(a.number, { name: a.name, asked: ctx.asked });
       if (r && r.cancelled) cancelled();
       if (!r || r.error) refuseWith((r && r.error) || 'The preset was not saved.');
-      return { line: 'sent the save as preset ' + r.number + ' ' + quote(r.name), result: { sent: true, number: r.number, name: r.name } };
+      return { line: 'saved as preset ' + r.number + ' ' + quote(r.name), result: { sent: true, number: r.number, name: r.name } };
     },
     async rename(a, ctx) {
       await opensDialog();

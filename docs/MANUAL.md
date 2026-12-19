@@ -176,8 +176,8 @@ presets with unsaved edits, the editor asks first:
 
 **Save as…** (⇧⌘S) writes the current sound, including unsaved edits, into another slot with a new name. The original
 preset keeps what it had. Pick an empty slot (or one to overwrite), edit the name and click **Save to the chosen
-slot**. The editor then switches to the new preset, unless something was changed meanwhile. The pedal doesn't confirm this
-kind of save, so check the new preset before you rely on it.
+slot**. The editor then switches to the new preset, unless something was changed meanwhile. When the
+pedal doesn't confirm the save, the editor says so, stays on the current preset and reads the list again.
 
 ![The Save as dialog: a name field and a grid of the 64 preset slots](images/save-as.png)
 
