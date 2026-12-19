@@ -15,7 +15,7 @@ Applies on top of 0006.
        connected() {
          clearTimeout(fxReads.askTimer);
          Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
-@@ -3942,13 +3943,23 @@
+@@ -3945,13 +3946,23 @@
      // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
      // asked for once more, or the one still to come is the right one.
      function takeStateAnswer() {
@@ -42,7 +42,7 @@ Applies on top of 0006.
      // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
      // footswitches and the current preset come with the first lists and state.
      function forgetPedal() {
-@@ -4090,7 +4101,7 @@
+@@ -4093,7 +4104,7 @@
  
      function scheduleCurrentStateParse() {
        if (state.stateTimer) clearTimeout(state.stateTimer);
