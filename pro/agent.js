@@ -669,7 +669,7 @@
     },
     async discard_edits() {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!(await U.discardNow())) refuseWith('The pedal did not confirm stopping the preview, so the edits were kept.');
       // Answer once the editor no longer counts the edits (the pedal's report comes back after the reload): a
       // select_preset right after this would be refused otherwise (hardware session 2026-11-24).
@@ -704,7 +704,7 @@
 
     async save(_a, ctx) {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!U.isDirtyNow()) refuseWith(msg('nothingToSave', { number: n }));
       const name = U.presetName(n), sound = U.currentSound();
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();

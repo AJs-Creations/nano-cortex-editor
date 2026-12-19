@@ -269,7 +269,7 @@
     if (link !== ui.links) return 'The pedal was connected again meanwhile, so nothing was sent.';
     if (!state.protocol.metadataLoaded) return LISTS_UNREAD;
     if (!NanoLive.positionsKnown()) return POSITIONS_UNKNOWN;
-    if (ui.presetUnknown) return ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN;
+    if (ui.presetUnknown) return presetUnknownWhy();
     return NanoLive.presetToken() === null ? presetUnread() : '';
   }
   // The footswitches' presets, for whoever shows or answers with them.
@@ -292,6 +292,21 @@
       return refuseUnread(link);
     }
     return refuseUnread();
+  }
+  // Preset n as it was shown when it was chosen (the list on screen can be out of date), and whether n is still that one: a
+  // change of the presets is waited for. '' when it is, else why not (and the user is told).
+  const seenPreset = (n) => ({ n, name: presetName(n), placed: NanoLive.placed, link: ui.links });
+  async function otherPreset(seen, undone) {
+    let why = '';
+    if (state.connected && !NanoLive.positionsKnown()) {
+      if (NanoLive.readingList && !ui.presetReorderBusy) await waitUntil(() => seen.link !== ui.links || NanoLive.positionsKnown() || !NanoLive.readingList || ui.presetReorderBusy, 8000);
+      if (seen.link === ui.links && !NanoLive.positionsKnown()) why = ui.presetReorderBusy ? MOVING : POSITIONS_UNKNOWN;
+    }
+    const now = seenPreset(seen.n);
+    if (!why && seen.link !== now.link) why = 'The pedal was connected again meanwhile, so ' + undone + '.';
+    if (!why && ['name', 'placed'].some(k => now[k] !== seen[k])) why = 'Preset ' + seen.n + ' is another one now, so ' + undone + '. Choose it again.';
+    if (why) { toast(why); ui.sideSig = ''; render(); }
+    return why;
   }
   NanoLive.hooks.positions = () => { ui.sideSig = ''; render(); };
   NanoLive.hooks.moving = () => ui.presetReorderBusy;
@@ -573,7 +588,7 @@
   async function doSave(sound = currentSound()) {
     const no = (text) => { toast(text); render(); return { ok: false, text }; };
     if (!state.connected) return no('Connect your Nano Cortex to save');
-    if (ui.presetUnknown) return no(ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN);
+    if (ui.presetUnknown) return no(presetUnknownWhy());
     if (pedalUnread() === POSITIONS_UNKNOWN && !ui.presetReorderBusy) await refuseStart({ ask: false });
     if (pedalUnread()) return no(pedalUnread());   // the save carries the preset's name
     if (!NanoLive.presetSettled()) return no(presetUnread());
@@ -646,7 +661,7 @@
   // { number, name } when saved, { cancelled: true } or { error }.
   async function doSaveAs(preselect, opts = {}) {
     if (!state.connected) { toast('Connect your Nano Cortex to save'); return { error: 'Not connected.' }; }
-    if (presetUnknownRefuses()) return { error: PRESET_UNKNOWN };
+    if (presetUnknownRefuses()) return { error: presetUnknownWhy() };
     { const error = await refuseStart(); if (error) return { error }; }
     if (presetUnreadRefuses()) return { error: presetUnread() };
     const sound = currentSound(), from = sound.n;
@@ -772,6 +787,7 @@
     const unread = () => { const why = pedalUnread(link); if (why) problem(why); return why; };
     if (state.connected && (ui.presetReorderBusy || pedalUnread(link) === POSITIONS_UNKNOWN)) { const why = await refuseStart(); if (why) return problem(why); }
     if (unread() || !fs || !(presetIndex >= 0 && presetIndex < 64)) return false;
+    if (opts.seen) { const why = await otherPreset(opts.seen, 'nothing was assigned'); if (why) return false; }
     // The pedal drops the current preset's unsaved edits on an assignment (seen in the trace, INVESTIGATION §8),
     // so ask first, like a preset switch does.
     const dirty = isDirtyNow(), sound = currentSound(), n = presetIndex + 1;
@@ -808,7 +824,7 @@
       const told = 'The pedal did not confirm the assignment of footswitch ' + fs.label + '. ', reads = NanoLive.stateReads;
       const here = () => state.connected && link === ui.links;
       if (here()) { ui.slotsLost = true; render(); requestCurrentPresetState(); }
-      const fresh = await waitUntil(() => !here() || (NanoLive.stateReads > reads && !fxReads.owed && fxReads.known === fxReads.change), REORDER_TIMEOUTS.assignRead);
+      const fresh = await waitUntil(() => !here() || (NanoLive.stateReads > reads && fxReads.settled === fxReads.change), REORDER_TIMEOUTS.assignRead);
       if (!fresh || !here()) {
         if (here()) state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
         return problem(told + 'It could not be read again either, so it is not known which presets the footswitches load.');
@@ -831,7 +847,7 @@
   async function doRename(opts) {
     if (!opts || opts instanceof Event) opts = {};
     if (!state.connected) { toast('Connect your Nano Cortex to rename presets'); return { error: 'Not connected.' }; }
-    if (presetUnknownRefuses()) return { error: PRESET_UNKNOWN };
+    if (presetUnknownRefuses()) return { error: presetUnknownWhy() };
     { const error = await refuseStart(); if (error) return { error }; }
     if (presetUnreadRefuses()) return { error: presetUnread() };
     const sound = currentSound(), n = sound.n;
@@ -1929,8 +1945,8 @@
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
   NanoLive.hooks.stateRead = () => {
-    // Asked for after the assignment or the move went out, and not mixed up with another answer (fxReads counts both).
-    if ((ui.slotsLost || ui.presetUnknown) && !fxReads.owed && fxReads.known === fxReads.change) { ui.slotsLost = ui.presetUnknown = false; ui.sideSig = ''; render(); }
+    // Asked for after the assignment or the move went out, and certainly the answer to that (fxReads tells them apart).
+    if ((ui.slotsLost || ui.presetUnknown) && fxReads.settled === fxReads.change) { ui.slotsLost = ui.presetUnknown = false; ui.sideSig = ''; render(); }
     // A pedal metronome setting that waited for this preset's tempo (taken from the same read, a moment later).
     if (scr.later && NanoLive.presetSettled()) setTimeout(() => {
       if (!scr.later) return;
@@ -2702,15 +2718,18 @@
   }
   window.__scanUsage = scanUsage;
 
-  async function goToPreset(n) {
+  // `seen`: the preset as the user (or an assistant) saw it at n.
+  async function goToPreset(n, seen) {
     n = Math.max(1, Math.min(64, n));
+    if (!seen || seen.n !== n) seen = seenPreset(n);
     if (ui.presetReorderBusy) { toast(MOVING); ui.sideSig = ''; render(); return; }   // the rows still show the old order
     if (ui.scanning) { toast('Wait for the slot usage scan to finish.'); ui.sideSig = ''; render(); return; }
     ui.pendingPreset = null;
     ui.sideSig = ''; // repaint the list either way (undoes a keyboard highlight if cancelled)
-    if (n === state.selectedPreset && state.connected && !ui.presetUnknown) { render(); return; }
-    const dirty = isDirtyNow() && state.connected, sound = currentSound();
     const undone = 'preset ' + n + ' was not loaded';
+    if (n === state.selectedPreset && state.connected && !ui.presetUnknown) { render(); return; }
+    if (await otherPreset(seen, undone)) return;
+    const dirty = isDirtyNow() && state.connected, sound = currentSound();
     let covered = () => true;
     if (dirty) {
       const choice = await modal({
@@ -2729,6 +2748,7 @@
     }
     if (!(await stopAnyAudition('the preset switch'))) { ui.sideSig = ''; render(); return; }
     if (dirty && movedAway(sound, undone) || !covered()) return;
+    if (await otherPreset(seen, undone)) return;
     await selectPreset(n);
     if (ui.demo) demo.load(n);
     render();
@@ -4124,11 +4144,43 @@
     });
   }
 
+  // An answer of the pedal that never came. It could still come, and it doesn't say which request it is for, so no effect
+  // values are read on this connection any more (a read of an effect that is off has crashed a pedal). Where the loaded
+  // preset can't be told any more either, nothing can be saved. Only a new connection settles it: the user is told and
+  // offered one. The pedal keeps what it has taken; what is still on its way goes out first.
+  const ANSWER_MISSING_MS = 10000;
+  const linkTrouble = () => state.connected && (ui.presetUnknown && fxReads.stuck() || fxReads.overdue('state', ui.answerMissingMs || ANSWER_MISSING_MS) || fxReads.overdue('lists', ui.answerMissingMs || ANSWER_MISSING_MS));
+  const mayGo = fxReads.mayGo;
+  fxReads.mayGo = (payload) => {
+    if (frameType(payload) === 1) setTimeout(render, (ui.answerMissingMs || ANSWER_MISSING_MS) + 50);
+    return mayGo(payload);
+  };
+  function renderLinkNotice() {
+    const on = linkTrouble();
+    $('linkNotice').hidden = !on;
+    if (on) $('linkNotice').querySelector('.txt').textContent = ui.presetUnknown && fxReads.stuck()
+      ? 'Answers from the pedal are missing, so the editor can’t tell which preset it is on and can’t save. Connect again to go on.'
+      : 'An answer from the pedal is missing. Everything else works, but effect values can’t be read until you connect again.';
+  }
+  async function connectAgain() {
+    if (!state.connected || ui.connecting) return;
+    NanoLive.edits.flush();
+    if (!(await waitUntil(() => !state.connected || !NanoLive.edits.pending(), 3000))) { toast('An edit is still on its way to the pedal. Try again in a moment.'); return; }
+    if (!(await stopAnyAudition('connecting again'))) return;
+    log('Connecting again: an answer from the pedal is missing.');
+    if (ui.demo) { demo.stop(); demo.start(); return; }
+    if (state.connected) disconnect();
+    await waitUntil(() => !state.connected, 3000);
+    await doConnect();
+  }
+  $('linkNoticeConnect').addEventListener('click', () => void connectAgain());
+
   // ------------------------------------------------------------------ rendering
   function renderAll() {
     const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
     notifyCabIRState();
     renderHead();
+    renderLinkNotice();
     renderSide();
     renderFootswitches();
     renderChain();
@@ -4243,15 +4295,19 @@
   // on until a state that was asked for after it was read. The list, which comes first, doesn't tell. So
   // Save, Save as, Discard and Rename stay off until a read succeeds (Refresh, a preset switch, reconnecting).
   const PRESET_UNKNOWN = 'The editor doesn’t know which preset the pedal is on. Refresh (or pick a preset) to read it again.';
+  const PRESET_LOST = 'The editor can’t tell which preset the pedal is on any more, because answers from the pedal are missing. Click Connect again.';
+  const presetUnknownWhy = () => (ui.presetReorderBusy ? MOVING : fxReads.stuck() ? PRESET_LOST : PRESET_UNKNOWN);
   function presetUnknownRefuses() {
     if (!ui.presetUnknown) return false;
-    toast(ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN);
+    toast(presetUnknownWhy());
     return true;
   }
 
-  async function movePresetOrder(source, destination) {
+  // `seen`: the dragged preset and the one it was dropped on, as they were shown (seenPreset).
+  async function movePresetOrder(source, destination, ...seen) {
     if (source === destination || ui.presetReorderBusy || !state.connected) return false;
     if (await refuseStart() || ui.presetReorderBusy) return false;
+    for (const s of seen) if (s && await otherPreset(s, 'nothing was moved')) return false;
     if (ui.scanning) { toast('Wait for the slot usage scan to finish before reordering.'); return false; }
     if (saveRunning) { toast(SAVE_RUNNING); return false; }
     if (state.stateMode !== 'idle' || state.protocol.presetLoad || state.presetLoadTimer || state.pendingParamBlock || state.paramRefreshQueue.length || state.fileBusy || state.saveBusy ||
@@ -4325,7 +4381,7 @@
     const row = e.target && e.target.closest ? e.target.closest('.preset-row') : null;
     if (!row || !$('presetList').contains(row) || !canReorder()) return;
     endPresetDrag();
-    presetDrag = { from: Number(row.dataset.n), pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, active: false, target: 0, ghost: null, dx: 0, dy: 0, raf: 0 };
+    presetDrag = { from: Number(row.dataset.n), seen: row.seen, pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, active: false, target: 0, ghost: null, dx: 0, dy: 0, raf: 0 };
     document.addEventListener('pointermove', onPresetPointerMove, true);
     document.addEventListener('pointerup', onPresetPointerUp, true);
     document.addEventListener('pointercancel', onPresetPointerCancel, true);
@@ -4390,7 +4446,8 @@
     if (!wasDrag) return;   // a plain click: the row's click handler loads the preset
     e.preventDefault();
     if (!dropped || dropped === d.from || !canReorder()) return;
-    void movePresetOrder(d.from - 1, dropped - 1);
+    const target = $('presetList').querySelector('.preset-row[data-n="' + dropped + '"]');
+    void movePresetOrder(d.from - 1, dropped - 1, d.seen, target && target.seen);
   }
   function onPresetPointerCancel() { endPresetDrag(); }
   function onPresetDragKey(e) {
@@ -4419,7 +4476,7 @@
     const q = ui.filter.trim().toLowerCase();
     const names = [];
     for (let i = 1; i <= 64; i++) names.push(presetName(i) + (presetEmpty(i) ? '\n' : ''));   // (empty or only called that)
-    const sig = [state.connected, state.selectedPreset, ui.presetUnknown, q, canReorder(), names.join('|')].join('#');
+    const sig = [state.connected, ui.links, NanoLive.placed, state.selectedPreset, ui.presetUnknown, q, canReorder(), names.join('|')].join('#');
     if (sig === ui.sideSig) return;
     ui.sideSig = sig;
 
@@ -4434,29 +4491,31 @@
     for (let i = 1; i <= 64; i++) {
       const name = presetName(i);
       if (q && !name.toLowerCase().includes(q) && String(i) !== q) continue;
-      const empty = presetEmpty(i);
+      const empty = presetEmpty(i), seen = seenPreset(i);
       const grip = el('span', { class: 'grip', title: 'Drag to move this preset', 'aria-hidden': 'true' });
       grip.innerHTML = GRIP_SVG;
-      rows.push(el('div', {
+      const row = el('div', {
         // Drag a row (anywhere on it) onto another to move it there: onPresetPointerDown above. `reorderable` shows
         // the ⋮⋮ grip on the row under the mouse; rows aren't reorderable while a move or the slot scan runs.
         oncontextmenu: (e) => contextMenu(e, [
-          { label: i === state.selectedPreset ? 'Current preset' : 'Load', disabled: !state.connected || i === state.selectedPreset, action: () => goToPreset(i) },
+          { label: i === state.selectedPreset ? 'Current preset' : 'Load', disabled: !state.connected || i === state.selectedPreset, action: () => goToPreset(i, seen) },
           ...(i === state.selectedPreset ? [{ label: 'Discard edits', disabled: !state.connected || !isDirtyNow(), action: () => doDiscard() }] : []),
-          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { if (i !== state.selectedPreset) await goToPreset(i); if (state.selectedPreset === i) doRename(); } },
+          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { if (i !== state.selectedPreset) await goToPreset(i, seen); if (state.selectedPreset === i) doRename(); } },
           '-',
           { label: empty ? 'Save current sound here\u2026' : 'Save current sound over this preset\u2026', disabled: !state.connected || i === state.selectedPreset, action: () => doSaveAs(i) },
           '-',
-          ...FOOTSWITCHES.map(f => ({ label: 'Assign to footswitch ' + f.label, disabled: !state.connected || (!ui.slotsLost && state.presetSlots[f.key] === i - 1), action: () => assignFootswitch(f.key, i - 1) })),
+          ...FOOTSWITCHES.map(f => ({ label: 'Assign to footswitch ' + f.label, disabled: !state.connected || (!ui.slotsLost && state.presetSlots[f.key] === i - 1), action: () => assignFootswitch(f.key, i - 1, { seen }) })),
           '-',
           { label: 'Delete\u2026', danger: true, disabled: !state.connected || empty, action: () => doDelete(i) },
         ]),
-        class: 'preset-row' + (state.connected && !ui.presetUnknown && i === state.selectedPreset ? ' active' : '') + (empty ? ' empty' : '') + (ui.presetReorderBusy ? ' reorder-pending' : '') + (canReorder() ? ' reorderable' : ''),
+        class: 'preset-row' + (state.connected && !ui.presetUnknown && i === state.selectedPreset ? ' active' : '') + (empty ? ' empty' : '') + (ui.presetReorderBusy || NanoLive.shifted ? ' reorder-pending' : '') + (canReorder() ? ' reorderable' : ''),
         role: 'option',
         'aria-selected': String(state.connected && !ui.presetUnknown && i === state.selectedPreset),
         dataset: { n: i },
-        onclick: () => { if (Date.now() > suppressPresetClickUntil) goToPreset(i); },
-      }, el('span', { class: 'n', text: i }), el('span', { class: 't', text: name }), grip));
+        onclick: () => { if (Date.now() > suppressPresetClickUntil) goToPreset(i, seen); },
+      }, el('span', { class: 'n', text: i }), el('span', { class: 't', text: name }), grip);
+      row.seen = seen;
+      rows.push(row);
     }
     if (!rows.length) rows.push(el('div', { class: 'side-empty', text: 'No presets match “' + ui.filter + '”.' }));
     list.replaceChildren(...rows);
@@ -4468,11 +4527,11 @@
     const slots = state.presetSlots || {};
     const at = (f) => (state.connected && !ui.slotsLost && Number.isInteger(slots[f.key]) && slots[f.key] >= 0 && slots[f.key] < 64 ? slots[f.key] + 1 : 0);
     const unread = state.connected && (NanoLive.presetToken() === null || ui.slotsLost);
-    const sig = [state.connected, unread, state.selectedPreset, ...FOOTSWITCHES.map(f => at(f) + ':' + (at(f) ? presetName(at(f)) + presetEmpty(at(f)) : ''))].join('#');
+    const sig = [state.connected, unread, ui.links, NanoLive.placed, state.selectedPreset, ...FOOTSWITCHES.map(f => at(f) + ':' + (at(f) ? presetName(at(f)) + presetEmpty(at(f)) : ''))].join('#');
     if (sig === ui.fsSig) return;
     ui.fsSig = sig;
     $('fsGrid').replaceChildren(...FOOTSWITCHES.map(f => {
-      const n = at(f);
+      const n = at(f), seen = n && seenPreset(n);
       const name = n ? presetName(n) : '';
       const empty = !n || presetEmpty(n);
       const cell = el('button', {
@@ -4480,7 +4539,7 @@
         type: 'button', disabled: state.connected ? null : 'true', dataset: { fk: 'fs-' + f.key },
         title: 'Footswitch ' + f.label + ' \u00b7 click to load, right-click to change',
         'aria-label': 'Footswitch ' + f.label + ': ' + (n ? 'preset ' + n + ', ' + name : unread ? 'not read yet' : 'not assigned'),
-        onclick: () => { if (n) goToPreset(n); },
+        onclick: () => { if (n) goToPreset(n, seen); },
         oncontextmenu: (e) => contextMenu(e, [
           { label: 'Assign current preset', disabled: !state.connected || n === state.selectedPreset, action: () => assignFootswitch(f.key, state.selectedPreset - 1) },
           { label: 'Assign\u2026', disabled: !state.connected, action: () => openFootswitchPicker(f, cell) },
@@ -4492,13 +4551,13 @@
   async function openFootswitchPicker(f, anchor) {
     if (await refuseStart()) return;
     if (!anchor.isConnected) anchor = document.querySelector('[data-fk="fs-' + f.key + '"]') || anchor;   // drawn again meanwhile
-    const presets = Array.from({ length: 64 }, (_, i) => ({ n: i + 1, name: (i + 1) + ' \u00b7 ' + presetName(i + 1), cat: presetEmpty(i + 1) ? 'Empty slots' : 'Presets' }));
+    const presets = Array.from({ length: 64 }, (_, i) => ({ n: i + 1, name: (i + 1) + ' \u00b7 ' + presetName(i + 1), cat: presetEmpty(i + 1) ? 'Empty slots' : 'Presets', seen: seenPreset(i + 1) }));
     pickerPopover({
       anchor, color: 'var(--accent)', label: 'Choose the preset for footswitch ' + f.label, placeholder: 'Preset for footswitch ' + f.label,
       items: [...presets.filter(p => p.cat === 'Presets'), ...presets.filter(p => p.cat !== 'Presets')],
       isCurrent: (p) => !ui.slotsLost && p.n === state.presetSlots[f.key] + 1,
       emptyText: (q) => 'No presets match \u201c' + q + '\u201d.',
-      onPick: (p) => { if (ui.slotsLost || p.n !== state.presetSlots[f.key] + 1) assignFootswitch(f.key, p.n - 1); },
+      onPick: (p) => { if (ui.slotsLost || p.n !== state.presetSlots[f.key] + 1) assignFootswitch(f.key, p.n - 1, { seen: p.seen }); },
     });
   }
 
@@ -4759,7 +4818,7 @@
           ? 'Showing cached values until a fresh pedal readback replaces them.'
           : 'Showing cached values; they may be stale while this effect is bypassed.')
         : b.on
-          ? 'Reading current effect values from the pedal…'
+          ? (linkTrouble() ? 'The values of this effect can’t be read on this connection, because an answer from the pedal is missing. Click Connect again above.' : 'Reading current effect values from the pedal…')
           : 'No parameter readback yet. The pedal does not return bypassed effect values.' }));
     }
 
@@ -6543,7 +6602,7 @@
     if (modKey(e) && e.key.toLowerCase() === 'f') { e.preventDefault(); const f = $('presetFilter'); f.focus(); f.select(); return; }
     if (modKey(e) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault();
-      if (state.connected) goToPreset(state.selectedPreset + (e.key === 'ArrowUp' ? -1 : 1));
+      if (state.connected && !presetUnknownRefuses()) goToPreset(state.selectedPreset + (e.key === 'ArrowUp' ? -1 : 1));   // (next to which one?)
       return;
     }
     if (e.key === 'Escape') { if (pop) closePopover(); else if (state.tuner.open) { closeTuner(); renderTuner(); } else if (metro.open) toggleMetro(); else if (typing) e.target.blur(); return; }
@@ -6594,7 +6653,7 @@
       document.querySelectorAll('.preset-row').forEach(r => r.classList.toggle('active', Number(r.dataset.n) === next));
       const row = document.querySelector('.preset-row[data-n="' + next + '"]');
       if (row) row.scrollIntoView({ block: 'nearest' });
-      goToPresetSoon(next);
+      goToPresetSoon(next, row && row.seen);
     }
   });
 
@@ -6624,7 +6683,7 @@
   $('presetFilter').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       const first = document.querySelector('.preset-row');
-      if (first) goToPreset(Number(first.dataset.n));
+      if (first) goToPreset(Number(first.dataset.n), first.seen);
     }
   });
   $('sideToggle').addEventListener('click', () => $('app').classList.toggle('show-side'));
@@ -6675,7 +6734,9 @@
       for (const k of FX_BLOCK_KEYS) if (!(fxReads.askedAt < fxReads.at[k])) fxReads.off[k] = !fx.on[k];
       fxReads.taken();
     }
-    let unanswered = 0;   // state reads dropped by hooks.dropStateReads: they count as answered with the next one that is
+    // State reads dropped by hooks.dropStateReads: they count as answered with the next one that is, or, with
+    // hooks.keepMissing, stay missing as they would with a pedal.
+    let unanswered = 0;
     const saved = new Map(); // preset -> snapshot JSON
     // Which of the demo's sounds each preset slot holds (a preset move reorders them).
     const origin = Array.from({ length: 64 }, (_, i) => i + 1);
@@ -6871,8 +6932,9 @@
       if (state.stateMode === 'current' || state.stateMode === 'metadata') setTimeout(() => { if (state.stateMode !== 'library') state.stateMode = 'idle'; }, 20);
       // A current-state read (1 {1:3 3:1 4:1 5:1}) completes like the core's parse would end it: the preset load is
       // over and the read counts (pro/live-sync.js). Test hook: hooks.dropStateReads leaves it unanswered.
-      const stateAsked = type === 1 && bytes[4] === 0x18 && bytes[5] === 0x01;
-      if (type === 1 && !stateAsked) setTimeout(() => fxReads.answered(), 20);   // the lists
+      const withLists = type === 1 && bytes.length === 8 && state.stateMode === 'current';   // the lists asked for too (fxReads.needsLists)
+      const stateAsked = withLists || (type === 1 && bytes[4] === 0x18 && bytes[5] === 0x01);
+      if (type === 1 && !stateAsked) setTimeout(() => fxReads.answered('lists'), 20);
       if (stateAsked && hooks.dropStateReads) unanswered++;
       else if (stateAsked) {
         setTimeout(() => {
@@ -6884,8 +6946,8 @@
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
             state.currentCapture = { name: audition.capture, id: '', inBank: [...state.captureNames.values()].some(n => sameName(n, audition.capture)) };
           } else if (audition.presetCapture) { state.currentCapture = audition.presetCapture; audition.presetCapture = null; }
-          fxReads.owed = Math.max(1, fxReads.owed - unanswered); unanswered = 0;
-          fxReads.answered();
+          if (!hooks.keepMissing) for (; unanswered; unanswered--) { fxReads.kinds.state.asked.shift(); fxReads.owed--; }
+          fxReads.answered(withLists ? 'lists' : 'state');
           fxStateRead();
           NanoLive.noteStateRead({ tempo: false });
           if (fwAtLeast23()) reportTempo();   // 55 / 56 / 61, as the pedal's dump carries them
@@ -7262,7 +7324,7 @@
     return w;
   }
   window.__nanoAgentUI = Object.freeze({
-    ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, PRESET_UNKNOWN,
+    ui, demo, irAudition, FOOTSWITCHES, CAB_MICS, STAGES, presetUnknownWhy,
     presetName, presetEmpty, pedalUnread, footswitchesUnread, usageKnown, activeCaptureSlot, activeIRSlot, selectedIRIsFactory, captureSlotCount, irSlotCount,
     isDirtyNow, stageEnabled, sameName, auditioning, irAuditioning, fwAtLeast23, clampTempo,
     trackEditWrites, setStageOn, pickCaptureSlot, pickCabSlot, chooseModel, noteExpressionLocalOverride,

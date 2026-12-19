@@ -231,6 +231,7 @@
     if (type === SAVE_TYPE) return sendSave([...arguments]);
     if (type === PARAM_READ || type === EXPRESSION_READ) askedAt[type] = Date.now();
     if (type === 1 && payload.length === 8) lists.asked.push(lists.change);
+    if (type === 143) lists.moves++;
     if (MOVERS.has(type)) positionsChange();
     if (type === 143) {   // the list alone doesn't tell where the loaded preset is now: a state asked for after this does
       noteLoadStarted();
@@ -270,7 +271,7 @@
   // move, a rename, a delete, Save as) until a whole list was read that was asked for after it. The list is read again in the
   // background: the change itself is done without waiting for it, and only what depends on the positions waits.
   const MOVERS = new Set([50, 111, 143]);
-  const lists = { change: 0, known: 0, asked: [], heard: 0, reading: false, link: 0 };   // asked: `change` at each request still to be answered
+  const lists = { change: 0, known: 0, asked: [], heard: 0, reading: false, link: 0, moves: 0, placed: 0 };   // asked: `change` at each request still to be answered; placed: the moves the list on screen has in it
   const positionsKnown = () => lists.known === lists.change;
   function positionsChange() {
     lists.change++;
@@ -286,7 +287,7 @@
     const result = coreParseLists.apply(this, arguments);
     if (state.presetNames === names) { state.protocol.metadataLoaded = loaded; return result; }   // not the whole lists
     if (positionsKnown()) return result;
-    if (at === lists.change) { lists.known = at; hooks.positions(); }
+    if (at === lists.change) { lists.known = at; lists.placed = lists.moves; hooks.positions(); }
     // Counted for an older request, maybe because an answer got lost: the next ones are asked for until the right one comes.
     else if (!lists.reading) void readListAgain(lists.link);
     return result;
@@ -677,7 +678,7 @@
     recentFXParam = null;
     noteLoadStarted();
     known = false;
-    Object.assign(lists, { change: 0, known: 0, asked: [], reading: false, link: lists.link + 1 });
+    Object.assign(lists, { change: 0, known: 0, asked: [], reading: false, link: lists.link + 1, moves: 0, placed: 0 });
     if (state.stateMode === 'lists') state.stateMode = 'idle';
   }
 
@@ -690,5 +691,6 @@
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,
     queueFXParamReads, get expressionPosition() { return expr.position; },
     reset, positionsKnown, get readingList() { return lists.reading; },
+    get placed() { return lists.placed; }, get shifted() { return lists.placed !== lists.moves; },
   };
 })();

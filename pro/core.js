@@ -696,7 +696,18 @@ const fxReads = {
       // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
       // for once more, and only that answer, or a new link, allows reads.
       owed: 0, again: false, tail: [], turning: null,
-      connected() { Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null }); fxReads.change++; },
+      // Answers with the lists can be told from those without, so what one kind still owes doesn't touch the other. An answer
+      // that can only be the one to its request is certain, whatever else is missing (`settled`: the `change` of the last such
+      // one). It tells which preset is loaded; no 137 goes out for it while any answer is missing. `asked`: each kind's
+      // `change` at its requests that may still be answered.
+      kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
+      settled: -1, certain: -1, usable: true, bytes: [], withLists: false, askTimer: null,
+      connected() {
+        clearTimeout(fxReads.askTimer);
+        Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
+          kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } } });
+        fxReads.change++;
+      },
       switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
       readable(key) {
         const block = state.blocks[key];
@@ -706,14 +717,45 @@ const fxReads = {
       heard(data) {
         const first = (data[1] & 0x40) !== 0, last = (data[1] & 0x80) !== 0;
         const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
-        if (!(first && last)) fxReads.tail = last ? [] : tail;   // (a short message between the packets of a long one)
-        if (last && tail.join() === '2,0,0,0') fxReads.answered();
+        if (!(first && last)) {   // (a short message between the packets of a long one)
+          fxReads.tail = last ? [] : tail;
+          if (first) { fxReads.bytes = []; fxReads.certain = -1; fxReads.usable = true; }
+          for (const b of data.slice(2)) fxReads.bytes.push(b);
+        }
+        if (last && tail.join() === '2,0,0,0') {
+          const fields = parseProtoFields(first ? Array.from(data.slice(2)) : fxReads.bytes);
+          fxReads.answered(fields[17] || fields[18] || fields[19] ? 'lists' : 'state', isWholeState(fields));
+        }
+        if (last && !first) fxReads.bytes = [];
       },
-      answered() {
+      answered(kind = 'state', whole = true) {
+        const k = fxReads.kinds[kind];
+        // Which of several requests it is for can't be told. It is worth nothing then, unless all were asked since the last change.
+        fxReads.usable = k.asked.every(change => change === fxReads.change);
+        fxReads.certain = k.asked.length === 1 && k.clean && whole ? k.asked[0] : -1;
+        if (!k.asked.length) return;   // nobody asked for it
+        k.asked.shift();
         if (fxReads.owed && --fxReads.owed === 0 && fxReads.again) setTimeout(fxReads.askAgain, 50);
+      },
+      // An answer is missing: none came for longer than any takes.
+      overdue(kind, ms = 3000) { const k = fxReads.kinds[kind]; return k.asked.length > 0 && Date.now() - k.at > ms; },
+      // The next request for the state should be one for the lists as well: only their answer can be told from a missing one.
+      needsLists() { return fxReads.overdue('state') && !fxReads.kinds.lists.asked.length; },
+      // Nothing asked for on this link can be told from what is missing any more.
+      stuck() { return fxReads.overdue('state') && fxReads.kinds.lists.asked.length > 0; },
+      // The answer just heard was of no use. Asked again as soon as an answer can be told.
+      askUseful(tries = 20) {
+        clearTimeout(fxReads.askTimer);
+        fxReads.askTimer = setTimeout(() => {
+          if (!state.connected || fxReads.settled === fxReads.change || state.presetLoadTimer || !tries) return;   // (a preset load asks itself)
+          if (state.stateMode !== 'idle' || (fxReads.kinds.state.asked.length && !fxReads.needsLists())) { fxReads.askUseful(tries - 1); return; }
+          requestCurrentPresetState();
+        }, 300);
       },
       // A state answer was taken over.
       taken() {
+        if (fxReads.certain >= 0) fxReads.settled = fxReads.certain;
+        fxReads.certain = -1;
         if (fxReads.owed) fxReads.again = true;   // (not whole, or not the only one)
         fxReads.known = fxReads.again ? -1 : fxReads.asked;
         if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
@@ -736,6 +778,10 @@ const fxReads = {
       mayGo(payload) {
         const type = frameType(payload);
         if (type === 1) {   // the state, or the lists (the state is in there too)
+          const kind = fxReads.kinds[payload.length === 8 ? 'lists' : 'state'];
+          kind.clean = !kind.asked.length;
+          kind.asked.push(fxReads.change);
+          kind.at = Date.now();
           fxReads.again = fxReads.owed++ > 0;
           fxReads.asked = fxReads.change;
           fxReads.askedAt = ++fxReads.tick;
@@ -761,6 +807,7 @@ const fxReads = {
         if (frameType(payload) !== 1 || !fxReads.owed) return;
         fxReads.owed--;
         fxReads.asked = -1;
+        fxReads.kinds[payload.length === 8 ? 'lists' : 'state'].asked.pop();
         if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
       },
       // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
@@ -1013,7 +1060,38 @@ async function requestCurrentPresetState() {
       state.stateTimer = null;
       state.stateMode = 'current';
       state.stateBytes = [];
-      await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
+      fxReads.withLists = fxReads.needsLists();
+      if (fxReads.withLists) await writeC304('Current preset state request, with the lists (an answer is missing)', bytesFromHex('06 C0 08 03 01 00 00 00'));
+      else await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
+    }
+
+function isWholeState(fields) {
+      const bytes = n => fields[n] && fields[n][0] && fields[n][0].wire === 2 ? fields[n][0].raw.length : 0;
+      return bytes(24) > 0 && bytes(31) >= 5;
+    }
+
+function stateWithoutLists(bytes) {
+      const out = [];
+      for (let i = 0; i < bytes.length - 4;) {
+        const start = i, tag = readVarint(bytes, i);
+        if (!tag) break;
+        i = tag.next;
+        const wire = tag.value & 7, value = wire === 0 || wire === 2 ? readVarint(bytes, i) : null;
+        if (wire === 0 || wire === 2) { if (!value) break; i = value.next + (wire === 2 ? value.value : 0); }
+        else if (wire === 1) i += 8;
+        else if (wire === 5) i += 4;
+        else break;
+        if (![17, 18, 19].includes(tag.value >> 3)) for (const b of bytes.slice(start, i)) out.push(b);
+      }
+      return [...out, ...bytes.slice(-4)];
+    }
+
+function takeStateAnswer() {
+      if (fxReads.usable) { parseBufferedCurrentState(); return; }
+      log('Ignored a state answer that may be from before the last change.');
+      state.stateBytes = [];
+      if (!fxReads.kinds[fxReads.withLists ? 'lists' : 'state'].asked.length) state.stateMode = 'idle';
+      fxReads.askUseful();
     }
 
 function forgetPedal() {
@@ -1115,13 +1193,15 @@ function onC305(event) {
           if (last) {
             if (state.stateTimer) clearTimeout(state.stateTimer);
             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
-              state.feBytes = state.stateBytes;
+              const bytes = state.stateBytes, asked = fxReads.withLists && fxReads.certain >= 0;   // … or it is, see fxReads.needsLists
+              state.feBytes = bytes;
               state.stateBytes = [];
               parseBufferedFE();
               state.stateMode = 'current';
+              if (asked) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }
               return;
             }
-            parseBufferedCurrentState();
+            takeStateAnswer();
           } else {
             scheduleCurrentStateParse();
           }
@@ -3068,7 +3148,7 @@ function libraryPacket(data) {
         state.libraryRx = 'waiting';
         state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
         if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
-        else { state.stateBytes = bytes; parseBufferedCurrentState(); }
+        else { state.stateBytes = bytes; takeStateAnswer(); }
         return true;
       }
       if (last) finishLibrary(true);
