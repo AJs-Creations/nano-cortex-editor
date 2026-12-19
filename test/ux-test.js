@@ -4187,6 +4187,110 @@ async function run() {
           got.push({ size: c.size, hdrOk, ...res, ok: hdrOk && res.parsed === 1 && res.preset === c.preset && res.mode === 'idle' && res.settled && res.presetSettled });
         }
         check('a single-packet 0xC1 state reply (503B [0xF7,0xC1], 260B, 510B) after a multi-packet lists exchange parses its own bytes instead of stale fxReads.answer', got.every(g => g.ok), JSON.stringify(got));
+
+        // Overdue state request triggers a multipart lists retry; the original same-change F7 C1 arrives mid-retry;
+        // the resumed multipart lists end uses an ordinary final header (0x20 0x80) and must still reach parseBufferedFE().
+        const fullLists = [...lists('Z').slice(0, -4), ...stateOf(19, [3, 4, 5, 6])];
+        const splitAt = fullLists.length - 32;
+        const firstChunks = [];
+        for (let i = 0; i < splitAt; i += 240) {
+          const p = fullLists.slice(i, Math.min(i + 240, splitAt));
+          firstChunks.push([0xFE, i === 0 ? 0x40 : 0x00, ...p]);
+        }
+        const finalChunk = [0x20, 0x80, ...fullLists.slice(splitAt)];
+        const midState = sized(503, 27, [3, 4, 5, 6]);
+        await leave('fakeS1');
+        await join('fakeS1');
+        await send(lists('X'));
+        await waitFor(() => wrote('fakeS1', STATE));
+        await js('state.library.requested = true; 0');
+        const retryAt = await wrote('fakeS1', LISTS);
+        await sleep(3100);
+        await js('void requestCurrentPresetState(); 0');
+        await waitFor(async () => (await wrote('fakeS1', LISTS)) > retryAt);
+        const interleaved = await js(`(() => {
+          const firstChunks = ${JSON.stringify(firstChunks)};
+          const midState = ${JSON.stringify(midState)};
+          const finalChunk = ${JSON.stringify(finalChunk)};
+          const fullLen = ${fullLists.length};
+          const rx = d => window.onC305({ target: { value: { buffer: Uint8Array.from(d).buffer } } });
+          state.protocol.metadataLoaded = false;
+          const beforeRetry = { withLists: fxReads.withLists, mode: state.stateMode, stateAsked: fxReads.kinds.state.asked.length, listsAsked: fxReads.kinds.lists.asked.length, owed: fxReads.owed };
+          for (const ch of firstChunks) rx(ch);
+          const pre = { mode: state.stateMode, stateBytesLen: state.stateBytes.length, fxBytesLen: fxReads.bytes.length, timer: state.stateTimer };
+          const origClear = window.clearTimeout;
+          let clearedOuter = false;
+          window.clearTimeout = function (id) { if (id === pre.timer) clearedOuter = true; return origClear.apply(this, arguments); };
+          const origState = parseBufferedCurrentState;
+          let midParsed = 0;
+          parseBufferedCurrentState = function () { midParsed++; return origState.apply(this, arguments); };
+          try { rx(midState); }
+          finally { window.clearTimeout = origClear; parseBufferedCurrentState = origState; }
+          const afterMid = {
+            midParsed,
+            midPreset: state.selectedPreset,
+            midSettled: fxReads.settled === fxReads.change,
+            clearedOuter,
+            mode: state.stateMode,
+            stateBytesLen: state.stateBytes.length,
+            fxBytesLen: fxReads.bytes.length,
+            timerSame: state.stateTimer === pre.timer,
+            owed: fxReads.owed,
+            stateAsked: fxReads.kinds.state.asked.length,
+            listsAsked: fxReads.kinds.lists.asked.length,
+          };
+          const origFE = parseBufferedFE;
+          let feCalls = 0, feLen = 0, feTailOk = false;
+          parseBufferedFE = function () {
+            feCalls++;
+            feLen = state.feBytes.length;
+            feTailOk = state.feBytes.slice(-4).join() === '2,0,0,0';
+            return origFE.apply(this, arguments);
+          };
+          try { rx(finalChunk); }
+          finally { parseBufferedFE = origFE; }
+          const afterEnd = {
+            feCalls, feLen, feTailOk, fullLen,
+            preset1: state.presetNames.get(1),
+            selectedPreset: state.selectedPreset,
+            mode: state.stateMode,
+            fxBytesLen: fxReads.bytes.length,
+            owed: fxReads.owed,
+            listsAsked: fxReads.kinds.lists.asked.length,
+            metadataLoaded: state.protocol.metadataLoaded,
+          };
+          return { beforeRetry, pre, afterMid, afterEnd };
+        })()`);
+        const ilOk = interleaved.beforeRetry.withLists === true
+          && interleaved.beforeRetry.stateAsked === 1
+          && interleaved.beforeRetry.listsAsked === 1
+          && interleaved.beforeRetry.owed === 2
+          && interleaved.pre.mode === 'current'
+          && interleaved.pre.stateBytesLen > 0
+          && interleaved.pre.fxBytesLen > 0
+          && interleaved.pre.timer !== null
+          && interleaved.afterMid.midParsed === 1
+          && interleaved.afterMid.midPreset === 27
+          && interleaved.afterMid.midSettled === true
+          && interleaved.afterMid.clearedOuter === false
+          && interleaved.afterMid.mode === 'current'
+          && interleaved.afterMid.stateBytesLen === interleaved.pre.stateBytesLen
+          && interleaved.afterMid.fxBytesLen === interleaved.pre.fxBytesLen
+          && interleaved.afterMid.timerSame === true
+          && interleaved.afterMid.owed === 1
+          && interleaved.afterMid.stateAsked === 0
+          && interleaved.afterMid.listsAsked === 1
+          && interleaved.afterEnd.feCalls === 1
+          && interleaved.afterEnd.feLen === interleaved.afterEnd.fullLen
+          && interleaved.afterEnd.feTailOk === true
+          && interleaved.afterEnd.preset1 === 'Z sound 1'
+          && interleaved.afterEnd.selectedPreset === 19
+          && interleaved.afterEnd.mode === 'idle'
+          && interleaved.afterEnd.fxBytesLen === 0
+          && interleaved.afterEnd.owed === 0
+          && interleaved.afterEnd.listsAsked === 0
+          && interleaved.afterEnd.metadataLoaded === true;
+        check('an overdue-retry multipart lists reply whose same-change F7 C1 arrives mid-retry preserves outer routing and timeout so 20 80 reaches parseBufferedFE()', ilOk, JSON.stringify(interleaved));
         await leave('fakeS1'); await js('delete window.fakeS1; 0');
       };
 
