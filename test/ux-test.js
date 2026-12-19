@@ -2128,7 +2128,7 @@ async function run() {
     ['the cab mic', `setCabIRMicPosition(state.cabIR.mic, state.cabIR.position === 1 ? 2 : 1)`, '^Cab mic'],
     ['an expression knob', `document.querySelector('[data-fk="exp-toe-gain"] svg').dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true }))`, '^Save expression'],
     ['a tempo step before NanOS 2.3', `document.querySelector('[data-fk="tempo-up"]').click()`, '^Preset tempo', '2.2.1'],
-    ['a tapped tempo before NanOS 2.3', `(__tempo.tap(), new Promise(r => setTimeout(r, 280)).then(() => __tempo.tap()))`, '^Preset tempo', '2.2.1'],
+    ['a tapped tempo before NanOS 2.3', `(__tempo.state.taps = [performance.now() - 280], __tempo.tap())`, '^Preset tempo', '2.2.1'],
     ['a tempo step', `document.querySelector('[data-fk="tempo-up"]').click()`, '^Tempo [\\d.]+ BPM', '2.3.0'],
     ['a pedal metronome setting', `__pedalMetro.set({ volume: -3 })`, '^Tempo [\\d.]+ BPM', '2.3.0'],
   ];
@@ -2184,8 +2184,7 @@ async function run() {
       const release = await points[point](go, what);
       const m = __ui.logSeq, all = __ui.logSeq - 400;
       const mic = () => state.cabIR.mic + state.cabIR.position, shown = mic();
-      const made = kinds[kind]();
-      if (/tapped/.test(kind)) await made;
+      kinds[kind]();   // (in one go: a pause here could outlast the hold on a slow machine)
       const refused = /mic$/.test(kind) && mic() === shown;   // (not during a cab preview: nothing changes on screen either)
       release();
       await until(() => !state.saveBusy && !window.__saving?.() && !NanoLive.edits?.pending(), 9000); await pause(60); await until(() => tx(m).some(t => new RegExp(label).test(t)), 3500); await quiet();
@@ -2199,8 +2198,7 @@ async function run() {
       const saves = async () => { const m = __ui.logSeq; const r = await __nanoAgentUI.doSave(); return [tx(m).some(t => /^save preset/.test(t)), document.getElementById('toast').textContent, r && r.ok]; };
       const m = __ui.logSeq;
       hooks.dropStateReads = true; hooks.refuseWrite = refuse === 'Tempo ' ? refuse + String(state.presetTempo)[0] : refuse;   // (not the opening of the tempo screen)
-      const made = kinds[kind]();
-      if (/tapped/.test(kind)) await made;
+      kinds[kind]();
       const first = await saves();
       const tried = tx(m).filter(t => new RegExp(label).test(t)).length;
       hooks.refuseWrite = '';
@@ -4354,6 +4352,9 @@ async function run() {
   const tempoTx = (list) => list.filter(t => /^TX (Live|Preset) tempo /.test(t)).map(t => t.split(': ')[1]);
   const tempoVal = () => js('document.querySelector(\'[data-fk="tempo-bpm"]\').value');
   const cleanSlate = () => js('state.presetDirty = false; render()');
+  // A tap on Tap 0.6 s or a little more after the one before: never above 100 BPM, however slow the machine is, so never the
+  // tempo a preset here has (140 or 120).
+  const tapped = async () => { await js('__tempo.state.taps = [performance.now() - 600]'); await click('[data-fk="tempo-tap"]'); };
   const tempoOrigin = await js('state.selectedPreset');
   await cleanSlate(); await frame();
   await click('.preset-row[data-n="1"]');
@@ -4519,7 +4520,7 @@ async function run() {
   const tempoKept = async (fw) => {
     for (const [what, edit, wait] of [
       ['step', async () => { await click('[data-fk="tempo-up"]'); }, 1300],
-      ['tap', async () => { await click('[data-fk="tempo-tap"]'); await sleep(330); await click('[data-fk="tempo-tap"]'); }, 3100],
+      ['tap', tapped, 3100],
     ]) {
       const from = 4;
       await js(`__demo.hooks.dropStateReads = false; selectPreset(${from}).then(() => __demo.load(${from}))`); await loaded(); await settle(); await cleanSlate(); await frame();
