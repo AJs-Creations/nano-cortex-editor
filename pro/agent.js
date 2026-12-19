@@ -76,7 +76,7 @@
   const blockTitle = (key) => (state.blocks[key] ? state.blocks[key].title : key);
   const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : ''));
   const msg = (key, vars = {}) => fill(C.messages[key], vars);
-  const pname = (n) => (/^empty$/i.test(U.presetName(n)) ? null : U.presetName(n));   // an empty preset's name is null
+  const pname = (n) => (U.presetEmpty(n) ? null : U.presetName(n));   // an empty preset's name is null
   const stepRefusal = (what, step) => fill(C.safety.stepRefusal, { what, step });
   const maxRefusal = (what, max) => fill(C.safety.maxRefusal, { what, max });
   class Refusal extends Error {}
@@ -378,6 +378,19 @@
   const PRESET_READ_MS = 5000;
   const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
+  // Every other tool needs the pedal, and nothing is known about it before its lists and state were read on this connection.
+  const WITHOUT_PEDAL = new Set(['get_status', 'cloud_search', 'cloud_open']);
+  async function pedalRead() {
+    const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad || NanoLive.readingList || U.ui.presetReorderBusy;
+    if (U.pedalUnread()) await waitUntil(() => !state.connected || !U.pedalUnread() || !coming(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.pedalUnread()) refuseWith(coming() ? C.errors.busy : U.pedalUnread());
+  }
+  async function footswitchesRead() {
+    await waitUntil(() => !state.connected || !U.footswitchesUnread(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.footswitchesUnread()) refuseWith(U.footswitchesUnread());
+  }
   async function presetRead({ cab }) {
     // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
     const failed = () => NanoLive.edits.failed().length > 0;
@@ -499,10 +512,11 @@
   const cancelled = () => { throw CANCELLED; };
   const libItem = (list, name) => (list || []).find((it) => ci(it.name, name));
   async function needLibrary() { if (!(await U.ensureLibrary())) refuseWith('The pedal did not send its library. Try again in a moment.'); }
-  const usersOf = (kind, slot) => (U.ui.usage ? ((kind === 'capture' ? U.ui.usage.captures : U.ui.usage.cabs)[slot] || []) : null);
+  const usersOf = (kind, slot) => { const u = U.usageKnown(); return u ? (kind === 'capture' ? u.captures : u.cabs)[slot] || [] : null; };   // null: not known
 
   const TOOLS = {
     async get_status() {
+      if (state.connected && state.protocol.metadataLoaded && !NanoLive.positionsKnown()) await waitUntil(() => !state.connected || NanoLive.positionsKnown() || !NanoLive.readingList, PRESET_READ_MS);
       const connected = Boolean(state.connected);
       let signedIn = null;
       if (U.ui.demo) signedIn = true;
@@ -515,18 +529,19 @@
           editor: { edition: 'electron', version: (window.NANO_LINKS && window.NANO_LINKS.version) || '' },
           connected,
           pedal: connected ? { name: (state.device && state.device.name) || 'Nano Cortex', firmware: state.firmware || null } : null,
-          preset: connected ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
+          preset: connected && !U.pedalUnread() ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
           audition, cloud: { signedIn }, assistants: { clients: [...(lastStatus.clients || [])] },
         },
       };
     },
     async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
+      await footswitchesRead();
       return {
         line: 'listed the presets',
         result: {
           current: state.selectedPreset,
-          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: pname(i + 1) === null })),
+          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: U.presetEmpty(i + 1) })),
           footswitches: Object.fromEntries(U.FOOTSWITCHES.map((f) => [f.label, fsPreset(f.key)])),
         },
       };
@@ -563,7 +578,8 @@
         if (busyNow()) refuseWith(C.errors.busy);
         if (!(await U.scanUsage())) refuseWith('The slot usage scan did not start (the pedal did not confirm stopping a preview). Try again.');
       }
-      const u = U.ui.usage;
+      const u = U.usageKnown(), part = U.ui.usage;
+      if (a.scan && !u) refuseWith('The slot usage scan stopped ' + (part ? 'after ' + part.scanned + ' of ' + part.total + ' presets' : 'early') + ', so it is not known which slots are in use.');
       // Key "0": the presets that play a capture / cab straight from the library.
       const withLibrary = (slots, lib) => ({ ...slots, ...(lib && lib.length ? { 0: [...lib] } : {}) });
       return {
@@ -653,7 +669,7 @@
     },
     async discard_edits() {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!(await U.discardNow())) refuseWith('The pedal did not confirm stopping the preview, so the edits were kept.');
       // Answer once the editor no longer counts the edits (the pedal's report comes back after the reload): a
       // select_preset right after this would be refused otherwise (hardware session 2026-11-24).
@@ -688,7 +704,7 @@
 
     async save(_a, ctx) {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!U.isDirtyNow()) refuseWith(msg('nothingToSave', { number: n }));
       const name = U.presetName(n), sound = U.currentSound();
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();
@@ -747,7 +763,8 @@
     async assign_footswitch(a, ctx) {
       const f = U.FOOTSWITCHES.find((x) => x.label === a.footswitch);
       const n = a.preset;
-      const now = fsPreset(f.key);
+      await footswitchesRead();
+      const link = U.ui.links, now = fsPreset(f.key);
       if (now === n) return { line: 'footswitch ' + f.label + ' already loads preset ' + n, result: { assigned: true, footswitch: f.label, preset: n } };
       const ok = await confirmDialog(ctx, {
         title: 'Assign preset ' + n + ' ' + quote(U.presetName(n)) + ' to footswitch ' + f.label + '?',
@@ -755,10 +772,10 @@
         ok: 'Assign',
       });
       if (!ok) cancelled();
-      let saidNo = false;
-      const done = await U.assignFootswitch(f.key, n - 1, { onCancel: () => { saidNo = true; } });
+      let saidNo = false, problem = '';
+      const done = await U.assignFootswitch(f.key, n - 1, { link, onCancel: () => { saidNo = true; }, onProblem: (why) => { problem = why; } });
       if (saidNo) cancelled();
-      if (!done) refuseWith('The pedal did not confirm the footswitch assignment.');
+      if (!done) refuseWith(problem || 'The footswitch was not assigned.');
       return { line: 'assigned preset ' + n + ' to footswitch ' + f.label, result: { assigned: true, footswitch: f.label, preset: n } };
     },
 
@@ -836,7 +853,7 @@
     const ok = await confirmDialog(ctx, {
       title: 'Load ' + quote(it.name) + ' into ' + word + a.slot + '?',
       body: (holds ? 'Slot ' + a.slot + ' holds ' + quote(holds) + ' now. ' : '')
-        + (users === null ? '' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
+        + (users === null ? 'Which presets use it is not known. ' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
         + 'Every preset that uses this slot plays the new ' + (isCap ? 'capture' : 'cab') + '.',
       ok: 'Load',
     });
@@ -873,6 +890,7 @@
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
+      if (!WITHOUT_PEDAL.has(tool)) await pedalRead();
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
         await presetRead({ cab: tool === 'set_cab_mic' });   // the mic comes with the cab's level

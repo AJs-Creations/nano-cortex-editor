@@ -25,8 +25,14 @@
     expressionMoved: () => {},                     // the pedal moved: local edits of expression targets give way
     afterExpression: () => false,                  // re-apply local edits after a position was applied; true = changed
     stateRead: () => {},                           // a current-state read completed
+    unread: () => {},                              // a preset was chosen before the first state of this connection was read
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
+    positions: () => {},                           // where the presets are became unknown, or known again
+    moved: () => {},                               // a preset move goes out: the loaded preset may get another number
+    moving: () => false,                           // a preset move runs: it reads the list itself
+    listMissing: () => {},                         // the list did not come back after a change
+    listQuietMs: 4000,
     beforeSave: async (_sound) => '',              // right before a save goes out: '' or why it must not
     editFailed: (_key) => {},                      // the pedal did not take an edit: nothing local may keep it on screen
   };
@@ -207,15 +213,32 @@
 
   // Nothing that changes or saves the sound goes out while the pedal's preset has not been read: what is on screen is
   // still the last one's. Covers every path, also one that began before the change and writes only now.
+  // And until the first state of a connection was read, nothing is known about the pedal: it may be another one, or hold edits
+  // made on it meanwhile. The editor is read-only then: only what asks for something goes out (and 30, the answer to a preset
+  // change on the pedal). Types from 60000 go to a controller, not to the pedal.
+  const ASKS = new Set([1, 17, 30, 46, 60, 65, 76, 91, 95, 137]);
   const coreWrite = window.writeC304;
   window.writeC304 = function (label, payload) {
     const type = payload && payload.length >= 6 ? frameType(payload) : null;
+    if (state.connected && !known && !ASKS.has(type) && !(type >= 60000)) {
+      log('Not sent, the pedal has not been read yet: ' + label);
+      return Promise.resolve(false);
+    }
     if (state.connected && !presetSettled() && forThisPreset(payload)) {
       log('Not sent, this preset has not been read yet: ' + label);
       return Promise.resolve(false);
     }
     if (type === SAVE_TYPE) return sendSave([...arguments]);
     if (type === PARAM_READ || type === EXPRESSION_READ) askedAt[type] = Date.now();
+    if (type === 1 && payload.length === 8) lists.asked.push(lists.change);
+    if (type === 143) lists.moves++;
+    if (MOVERS.has(type)) positionsChange();
+    if (type === 143) {   // the list alone doesn't tell where the loaded preset is now: a state asked for after this does
+      noteLoadStarted();
+      dropQueuedEdits();
+      fxReads.change++;
+      hooks.moved();
+    }
     const key = editKey(payload, arguments[2]);
     const written = coreWrite.apply(this, arguments);
     return key ? edits.write(key, written) : written;
@@ -224,24 +247,83 @@
   // edit left open. An edit made after this point is not in it: `seq` tells.
   let saving = null;
   async function sendSave(args) {
-    const mine = saving || { sound: { n: state.selectedPreset, token: presetToken(), failures: edits.failures } };
+    const mine = saving || { sound: { n: state.selectedPreset, token: presetToken(), failures: edits.failures }, positions: lists.change };
+    const elsewhere = varintOr(framePayloadFields(args[1]), 3, 0) + 1 !== mine.sound.n;   // Save as: its preset was picked from the list
     do mine.why = await hooks.beforeSave(mine.sound); while (!mine.why && edits.open());
     if (!mine.why && (presetToken() !== mine.sound.token || !presetSettled())) mine.why = 'The pedal went to another preset, so nothing was saved.';
+    if (!mine.why && elsewhere && lists.change !== mine.positions) mine.why = 'The presets changed meanwhile, so nothing was saved.';
     if (mine.why) { log('Not sent: ' + args[0] + '. ' + mine.why); return false; }
     mine.seq = edits.seq;
+    if (elsewhere) positionsChange();
     mine.sent = await coreWrite.apply(window, args);
     return mine.sent;
   }
   // Runs a save of `sound` (the preset's number and load, see pro/ui.js). Resolves { sent, why, covers }: whether the pedal
   // has taken the write, why it was held back, and whether nothing was edited since.
   async function saveFor(sound, run) {
-    const mine = saving = { sound, sent: false, why: '', seq: 0 };
+    const mine = saving = { sound, sent: false, why: '', seq: 0, positions: lists.change };
     try { await run(); } finally { if (saving === mine) saving = null; }
     return { sent: mine.sent, why: mine.why, covers: () => edits.seq === mine.seq };
   }
+
+  // ------------------------------------------------------------------ where the presets are
+  // Which preset is at which number, and which are free, is unknown from the moment something goes out that can change it (a
+  // move, a rename, a delete, Save as) until a whole list was read that was asked for after it. The list is read again in the
+  // background: the change itself is done without waiting for it, and only what depends on the positions waits.
+  const MOVERS = new Set([50, 111, 143]);
+  const lists = { change: 0, known: 0, asked: [], heard: 0, reading: false, link: 0, moves: 0, placed: 0 };   // asked: `change` at each request still to be answered; placed: the moves the list on screen has in it
+  const positionsKnown = () => lists.known === lists.change;
+  function positionsChange() {
+    lists.change++;
+    hooks.positions();
+    if (!lists.reading) void readListAgain(lists.link);
+  }
+  const coreParseLists = window.parseBufferedFE;
+  window.parseBufferedFE = function () {
+    const loaded = state.protocol.metadataLoaded, names = state.presetNames;
+    const answer = Boolean(parseProtoFields(state.feBytes)[18]), at = answer ? lists.asked.shift() : undefined;   // answers come in order
+    if (loaded && !positionsKnown()) state.protocol.metadataLoaded = false;   // the core takes the lists only once
+    const result = coreParseLists.apply(this, arguments);
+    if (state.presetNames === names) { state.protocol.metadataLoaded = loaded; return result; }   // not the whole lists
+    lists.heard++;   // (only whole lists: others that keep coming must not keep the requests going)
+    if (positionsKnown()) return result;
+    if (at === lists.change) { lists.known = at; lists.placed = lists.moves; hooks.positions(); }
+    // Counted for an older request, maybe because an answer got lost: the next ones are asked for until the right one comes.
+    else if (!lists.reading) void readListAgain(lists.link);
+    return result;
+  };
+  async function readListAgain(link) {
+    lists.reading = true;
+    const over = () => !state.connected || lists.link !== link || positionsKnown();
+    const free = () => !hooks.moving() && !busy() && !presetLoading() && !state.libraryRx && !state.saveBusy;
+    for (let tries = 0; tries < 2;) {
+      const before = lists.change + '/' + lists.heard;
+      // (An answer still on its way is waited for, one that got lost is not.)
+      if (!(await waitUntil(() => over() || (free() && (!fxReads.kinds.state.asked.length || fxReads.overdue('state')) && (!fxReads.kinds.lists.asked.length || fxReads.overdue('lists'))), 30000)) || over()) break;
+      if (!state.protocol.metadataLoaded) break;   // no list at all: Refresh, or whoever asked for it, reads it
+      state.stateMode = 'lists';
+      state.feBytes = [];
+      const asked = Date.now();
+      await writeC304('Preset list request', new Uint8Array([0x06, 0xC0, 0x08, 0x03, 0x01, 0x00, 0x00, 0x00]));
+      await waitUntil(() => over() || state.stateMode !== 'lists' || Date.now() - Math.max(asked, state.feLastPacketAt || 0) > hooks.listQuietMs, 30000);
+      if (lists.link === link && state.stateMode === 'lists') { state.stateMode = 'idle'; state.feBytes = []; }
+      // Changed again, or a whole list that was counted for an older request: that was not a try in vain, also when it was the last.
+      tries = lists.change + '/' + lists.heard === before ? tries + 1 : 0;
+    }
+    if (lists.link !== link) return;   // (a new connection begins with lists of its own)
+    lists.reading = false;
+    if (state.connected && !positionsKnown()) hooks.listMissing();
+  }
+  const coreRefreshLists = window.refreshLists;
+  window.refreshLists = function () {
+    if (!positionsKnown()) state.protocol.metadataLoaded = false;
+    return coreRefreshLists.apply(this, arguments);
+  };
+
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
+    if (!known) { hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
     noteLoadStarted();   // the core begins the load only once the pedal has taken the write
     selecting++;
     const done = coreSelectPreset.apply(this, arguments);
@@ -315,7 +397,16 @@
     refresh = { timer: null, pending: false, keepModels: true };
   }
   const coreRequestState = window.requestCurrentPresetState;
+  let heldRead = null;   // a state read asked for while the list comes in: their answers would be mixed up
   window.requestCurrentPresetState = function () {
+    if (state.stateMode === 'lists') {
+      const link = lists.link;
+      heldRead = heldRead || waitUntil(() => state.stateMode !== 'lists' || lists.link !== link, 30000).then(() => {
+        heldRead = null;
+        return state.connected && lists.link === link ? window.requestCurrentPresetState() : undefined;
+      });
+      return heldRead;
+    }
     cancelStateRefresh();   // this read covers it
     awaited.asked = true;
     return coreRequestState.apply(this, arguments);
@@ -537,6 +628,7 @@
     const key = FX_BLOCK_KEYS.find(k => blockSlotConfig[k] && blockSlotConfig[k].enableSlot === slot.value);
     if (!key || (v !== 0 && v !== 1)) return false;
     const enabled = v === 0;
+    fxReads.switched(key, enabled);   // what the pedal has, also while the screen keeps a newer click
     if (hooks.keepLocalBypass(key, enabled)) return true;
     if (state.blocks[key].on !== enabled) {
       edits.movedOnPedal();
@@ -587,6 +679,8 @@
     recentFXParam = null;
     noteLoadStarted();
     known = false;
+    Object.assign(lists, { change: 0, known: 0, asked: [], reading: false, link: lists.link + 1, moves: 0, placed: 0 });
+    if (state.stateMode === 'lists') state.stateMode = 'idle';
   }
 
   window.NanoLive = {
@@ -597,6 +691,7 @@
     scheduleStateRefresh, cancelStateRefresh,
     expressionAmountParam, expressionTargetState, applyExpressionPosition, reapplyExpression, expressionReadbackKeys,
     queueFXParamReads, get expressionPosition() { return expr.position; },
-    reset,
+    reset, positionsKnown, get readingList() { return lists.reading; },
+    get placed() { return lists.placed; }, get shifted() { return lists.placed !== lists.moves; },
   };
 })();

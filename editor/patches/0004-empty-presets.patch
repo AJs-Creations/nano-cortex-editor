@@ -1,0 +1,81 @@
+Which presets are empty, from the Nano's own list instead of the name on screen. "Empty" was shown for every entry without
+a readable name, and compared with later, so a preset really called that, or one whose name cannot be read, counted as
+free. An empty preset's entry is always the same eight bytes (two real lists, firmware 2.2.1 and 2.3.0, 2026-12-18).
+- state.emptyPresets: the numbers of the empty ones. A save or a rename takes a preset out.
+- An entry with a name that cannot be read (or an overlong one, which was dropped, so that every later preset moved up)
+  keeps its place and counts as used.
+Applies on top of 0001 and 0002.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3378,6 +3378,7 @@
+       connected: false,
+       selectedPreset: 1,
+       presetNames: new Map(),
++      emptyPresets: new Set(),   // the ones the Nano itself lists as empty, whatever the others are called
+       captureNames: new Map(),
+       irNames: new Map(),
+       currentCapture: { name: '', id: '', inBank: true },
+@@ -5029,8 +5030,11 @@
+       });
+ 
+       state.presetNames = new Map();
++      state.emptyPresets = new Set();
+       parsed.presets.forEach((preset, idx) => {
+-        state.presetNames.set(idx + 1, preset.name || 'Empty');
++        if (preset.empty) state.emptyPresets.add(idx + 1);
++        const name = preset.empty ? 'Empty' : preset.name;
++        if (name) state.presetNames.set(idx + 1, name);   // (no name that can be read: shown as "Preset 7")
+       });
+ 
+       state.irNames = new Map();
+@@ -5048,7 +5052,7 @@
+       log('Metadata locked for this session.');
+ 
+       if (parsed.captures.length > 0) log('Capture sample: ' + parsed.captures.slice(0, 5).map(x => x.name).join(' | '));
+-      if (parsed.presets.length > 0) log('Preset sample: ' + parsed.presets.slice(0, 8).map(x => x.name || 'Empty').join(' | '));
++      if (parsed.presets.length > 0) log('Preset sample: ' + parsed.presets.slice(0, 8).map(x => x.empty ? 'Empty' : x.name || '?').join(' | '));
+       if (parsed.irs.length > 0) log('IR sample: ' + parsed.irs.map(x => x.shortName).join(' | '));
+ 
+      renderPresetSelect();
+@@ -5062,7 +5066,7 @@
+       const top = parseProtoFields(bytes);
+       // Slot lists keep every record in place: list position = slot number, even if a name cannot be read.
+       const captures = (top[17] || []).filter(entry => entry.wire === 2).map(entry => parseCaptureRecord(entry.raw)).slice(0, 25);
+-      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).filter(record => isValidPresetRecord(record)).slice(0, 64);
++      const presets = (top[18] || []).filter(entry => entry.wire === 2).map(entry => parsePresetRecord(entry.raw)).slice(0, 64);
+       while (presets.length < 64) presets.push({ name: '', captureName: '', captureID: '', irShortName: '', irFullName: '' });
+       const irs = (top[19] || []).filter(entry => entry.wire === 2).map(entry => parseIRRecord(entry.raw)).slice(0, 5);
+       return { captures, presets, irs };
+@@ -5073,9 +5077,13 @@
+       return { id: firstString(fields, 1), name: firstString(fields, 2), creator: nestedStrings(fields, 4).join(' / '), instrument: firstString(fields, 10) };
+     }
+ 
++    // The list entry of an empty preset, whole: an empty name and an author of two empty texts (the same on 2.2.1 and
++    // 2.3.0). Anything else in it, or an entry that cannot be read, is a preset in use.
++    const EMPTY_PRESET_RECORD = '0A 00 22 04 0A 00 12 00';
++
+     function parsePresetRecord(payload) {
+-      const fields = parseProtoFields(payload);
+-      return { name: firstString(fields, 1), captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
++      const fields = parseProtoFields(payload), name = firstString(fields, 1);
++      return { name: name.length > 120 ? '' : name, empty: hex(payload) === EMPTY_PRESET_RECORD, captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
+     }
+ 
+     function parseIRRecord(payload) {
+@@ -5950,6 +5958,7 @@
+ 
+       if (levelStore.marks[preset]) { levelStore.marks[preset].name = name; saveLevelStore(); }   // the levelled mark goes with the name
+       state.presetNames.set(preset, name);
++      state.emptyPresets.delete(preset);
+       renderPresetSelect();
+       return null;
+     }
+@@ -7728,6 +7737,7 @@
+           showSaveResult('Save failed', 'error', 'The Bluetooth write failed: preset ' + preset + ' was not saved.');
+           return;
+         }
++        state.emptyPresets.delete(preset);   // also when the check below fails: it may be in use now
+         await new Promise(r => setTimeout(r, 150));
+         const checked = waitForPresetState(preset, 5000);
+         requestCurrentPresetState();
