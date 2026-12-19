@@ -36,6 +36,7 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer no longer takes
   the place of the preset's tempo. A tempo step or tap still waiting when you delete the current preset, or assign a
   footswitch with "Don't save", is written before that and never after it, so the pedal plays the tempo the editor shows.
+  When it doesn't reach the pedal, nothing is deleted or assigned, and the editor says so.
   AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
@@ -58,6 +59,11 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   has said which number it has now; before, it could go to the old number, over another preset. While the rows can show an
   old order, a click, an arrow key, the filter and the footswitch strip load no preset: they wait for the list, and a
   preset that is another one by then has to be chosen again.
+- **Save as, once more into the same preset:** when the pedal did not answer the first time, its late answer is no longer taken
+  for the next save. That one is confirmed by an answer of its own or by the name in the list; otherwise the editor says that
+  it can't tell.
+- **Answers that are not whole:** a state from the pedal that breaks off, or doesn't say which preset is loaded, no longer
+  counts as preset 1 with all four footswitches on it, and lists that are never whole are not asked for without end.
 - **Missing answers:** when an answer from the pedal never comes, **Refresh** still finds out which preset it is on, so Save
   works again. Effect values are not read on that connection any more; the editor says so now and offers **Connect again**.
   It offers the same when too much is missing to tell which preset is loaded.
