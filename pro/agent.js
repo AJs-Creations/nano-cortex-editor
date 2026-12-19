@@ -381,7 +381,7 @@
   // Every other tool needs the pedal, and nothing is known about it before its lists and state were read on this connection.
   const WITHOUT_PEDAL = new Set(['get_status', 'cloud_search', 'cloud_open']);
   async function pedalRead() {
-    const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad;
+    const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad || NanoLive.readingList || U.ui.presetReorderBusy;
     if (U.pedalUnread()) await waitUntil(() => !state.connected || !U.pedalUnread() || !coming(), PRESET_READ_MS);
     if (!state.connected) refuseWith(C.errors.notConnected);
     if (U.pedalUnread()) refuseWith(coming() ? C.errors.busy : U.pedalUnread());
@@ -516,6 +516,7 @@
 
   const TOOLS = {
     async get_status() {
+      if (state.connected && state.protocol.metadataLoaded && !NanoLive.positionsKnown()) await waitUntil(() => !state.connected || NanoLive.positionsKnown() || !NanoLive.readingList, PRESET_READ_MS);
       const connected = Boolean(state.connected);
       let signedIn = null;
       if (U.ui.demo) signedIn = true;

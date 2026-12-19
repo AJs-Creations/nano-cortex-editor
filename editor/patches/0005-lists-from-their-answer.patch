@@ -4,6 +4,7 @@ the same type, so one that was still to come was taken for the lists: all names 
   for. When they don't come the user is told, and Refresh asks for them again.
 - The lists coming while a state is waited for are taken as the lists, not as the state.
 - A state or the lists that come while the library is waited for are passed on: they were taken for the library and lost.
+- `stateMode` 'lists': pro/live-sync.js reads the lists again after a change, while everything else goes on.
 - An entry of the wrong form keeps its place (it was left out, so every later one moved up).
 - A disconnect forgets the names, the free presets, the footswitches, the library and the current preset, so that nothing of one Nano is
   taken for the next one's. A save without a known name is refused; before it made one up.
@@ -57,6 +58,15 @@ Applies on top of 0004.
              parseBufferedCurrentState();
            } else {
              scheduleCurrentStateParse();
+@@ -5100,7 +5121,7 @@
+       if (data[1] === 0xC0) return false; // complete single-packet message
+       if (data[0] === 0xFE || data[0] === 0xFD || data[0] === 0xCE || data[0] === 0xD0) return true;
+ 
+-      if ((state.stateMode === 'metadata' || state.stateMode === 'current' || state.stateMode === 'library') && (data[1] & 0x80) === 0x80) return true;
++      if ((state.stateMode === 'metadata' || state.stateMode === 'lists' || state.stateMode === 'current' || state.stateMode === 'library') && (data[1] & 0x80) === 0x80) return true;
+ 
+       return false;
+     }
 @@ -5133,6 +5154,13 @@
        const bytes = state.feBytes.slice();
        log('Parsing FE payload buffer: ' + bytes.length + ' bytes');

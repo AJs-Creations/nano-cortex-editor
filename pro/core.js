@@ -2232,7 +2232,7 @@ function isFEStreamPacket(data) {
       if (data[1] === 0xC0) return false; // complete single-packet message
       if (data[0] === 0xFE || data[0] === 0xFD || data[0] === 0xCE || data[0] === 0xD0) return true;
 
-      if ((state.stateMode === 'metadata' || state.stateMode === 'current' || state.stateMode === 'library') && (data[1] & 0x80) === 0x80) return true;
+      if ((state.stateMode === 'metadata' || state.stateMode === 'lists' || state.stateMode === 'current' || state.stateMode === 'library') && (data[1] & 0x80) === 0x80) return true;
 
       return false;
     }

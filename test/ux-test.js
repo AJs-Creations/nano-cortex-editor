@@ -1164,6 +1164,69 @@ async function run() {
     await js('__demo.hooks.dropStateReads = false'); await js(`selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
     check('Save as does not open before the current preset was read', unsettled[0] && /still being read/.test(unsettled[1]), JSON.stringify(unsettled));
     await reread();
+
+    // Where the presets are is unknown from a move, a rename, a delete or a Save as on, until the list was read after it.
+    const isKnown = () => js('NanoLive.positionsKnown()'), TRY = {
+      'Save as': () => key('s', [MOD, 'shift']), 'Save as onto a preset': () => js('void __nanoAgentUI.doSaveAs(40, { name: "Asked For" }); 0'),
+      'Rename': () => js('void __nanoAgentUI.doRename({ name: "Asked For" }); 0'), 'Delete': () => js('document.querySelector(\'.preset-row[data-n="5"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ' + ctxItem('Delete') + '.click(); 0'),
+      'reorder': () => js('void __movePresetOrder(8, 10); 0'), 'footswitch': () => js('void __nanoAgentUI.assignFootswitch("a1", 8); 0'),
+      'footswitch picker': async () => { await js('document.querySelector(\'[data-fk="fs-a1"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 500 })); ' + ctxItem('Assign…') + '.click(); 0'); },
+    };
+    const tryAll = async () => {
+      const out = {};
+      for (const [what, run] of Object.entries(TRY)) { await js('toast("-")'); await run(); await sleep(30); out[what] = [await js('!document.querySelector(".modal-bg, .pop")'), await unread()]; if (!out[what][0]) { await js('__closePopover()'); await key('Escape'); } }
+      return out;
+    };
+    const order = await held();
+    await js('__demo.hooks.moveReplyDelay = 2500');
+    let m = await mark();
+    await js('window.__move = __movePresetOrder(4, 6); 0'); await txWait(m, t => t.some(x => /^TX Move preset 5 /.test(x)));
+    const whileMoving = await tryAll();
+    await js('__nanoAgentUI.goToPreset(6)');
+    const movingAt = [await isKnown(), await js('state.selectedPreset')], moved = await js('window.__move');
+    check('while a preset is moved: no Save as, Rename, Delete, footswitch, other move or preset change starts', !movingAt[0] && movingAt[1] === here && Object.entries(whileMoving).every(([what, r]) => r[0] && (what === 'reorder' || /being moved/.test(r[1]))) && moved === true && (await changes(m)).length === 1, JSON.stringify([whileMoving, movingAt, moved, await changes(m)]));
+    check('… and after it, as soon as its list was read, they do', (await isKnown()) && (await js('__nanoAgentUI.pedalUnread()')) === '');
+    await js('__demo.hooks.moveReplyDelay = 0; __movePresetOrder(6, 4)'); await settle();
+
+    // A rename is done at once; the list is read in the background. Here it does not come at first.
+    const renamedTo = async (name) => { await js(`void (window.__renamed = __nanoAgentUI.doRename({ name: ${JSON.stringify(name)} })); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); const t = Date.now(); await click('.modal .btn.primary'); await js('window.__renamed'); return Date.now() - t; };
+    const ownName = await js(`state.presetNames.get(${here})`);
+    await js('__demo.hooks.dropListReads = true; NanoLive.hooks.listQuietMs = 600'); m = await mark();
+    const took = await renamedTo('Renamed Here'), shown = await js(`[document.querySelector('.preset-row[data-n="${here}"] .t').textContent, NanoLive.positionsKnown()]`);
+    check('a rename is done and shown at once, before the list was read again', took < 500 && shown[0] === 'Renamed Here' && shown[1] === false, JSON.stringify([took, shown]));
+    const asked = [await js('__agent.run("list_presets", {}, "Test")'), await js('__agent.run("get_status", {}, "Test")')];
+    check('… an assistant is told that the presets are not known then', asked[0].ok === false && /list is being read again/.test(asked[0].error) && asked[1].result.preset === null, JSON.stringify(asked));
+    await waitFor('!NanoLive.readingList', 9000);
+    const without = await tryAll();
+    check('… and when the list does not come, nothing that depends on it starts, and the editor says so', Object.values(without).every(r => r[0] && /list is being read again/.test(r[1])) && (await changes(m)).length === 1, JSON.stringify([without, await changes(m)]));
+    // Two requests are open now; their answers are older than the next rename.
+    await js('NanoLive.hooks.listQuietMs = 60000'); await js(`renamePresetTo(${here}, "Renamed Again")`); await waitFor('state.stateMode === "lists"');
+    await stream('lists', lists()); const older = await isKnown();
+    await waitFor('state.stateMode === "lists"'); await stream('lists', lists()); await waitFor('state.stateMode === "lists"'); await stream('lists', lists());
+    check('… a list that was asked for before the last change does not count, the one asked for after it does', !older && (await isKnown()), JSON.stringify([older, await isKnown()]));
+    await js(`(() => { const [caps, irs] = ${slotNames}; __demo.hooks.dropListReads = false; NanoLive.hooks.listQuietMs = 4000; state.captureNames = new Map(caps); state.irNames = new Map(irs); })()`); await reread();
+    await renamedTo(ownName); await key('s', [MOD, 'shift']);
+    await checkSoon('Save as right after a rename opens by itself once the list is there', async () => (await isKnown()) && (await js('!!document.querySelector(\'[data-fk="saveas-40"]\')')));
+    await key('Escape'); await waitFor('!document.querySelector(".modal-bg")');
+
+    // The presets change between the click and the write.
+    const fifth = await js('state.presetNames.get(5)');
+    await js(`(() => { const hooks = NanoLive.hooks, before = hooks.beforeSave; hooks.beforeSave = async (s) => { hooks.beforeSave = before; await renamePresetTo(5, 'Moved Under'); return before(s); }; void __nanoAgentUI.doSaveAs(40, { name: 'Saved There' }); })()`);
+    await waitFor('!!document.querySelector(".modal .btn.primary")'); m = await mark(); await click('.modal .btn.primary'); await waitFor('!__saving()'); await settle();
+    check('Save as asks once more right before it writes: the presets changed, so nothing is saved', !(await changes(m)).some(t => /^TX save preset/.test(t)) && /presets changed meanwhile, so nothing was saved/.test(await unread()) && (await free(40)), JSON.stringify([await changes(m), await unread()]));
+    await js(`renamePresetTo(5, ${JSON.stringify(fifth)})`); await waitFor('NanoLive.positionsKnown()');
+
+    // A preset becomes free only through the list.
+    await js(`__demo.hooks.dropListReads = true; void __nanoAgentUI.doSaveAs(40, { name: "Saved There" }); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary');
+    await waitFor('state.selectedPreset === 40'); await settle();
+    check('Save as: its preset counts as used at once, the rest is unknown until the list was read', !(await free(40)) && !(await isKnown()), JSON.stringify([await free(40), await isKnown()]));
+    await js('__demo.hooks.dropListReads = false'); await reread();
+    await js('__demo.hooks.dropListReads = true'); await rightClick('.preset-row[data-n="40"]'); await js(ctxItem('Delete') + '.click()'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary');
+    await waitFor('/Preset 40 deleted/.test(document.getElementById("toast").textContent)'); await settle();
+    const gone = await free(40); await js('__demo.hooks.dropListReads = false'); await reread();
+    check('a deleted preset is free only once the pedal lists it as empty', !gone && (await free(40)), JSON.stringify([gone, await free(40)]));
+    await js(`selectPreset(${here}).then(() => __demo.load(${here}))`); await settle(); await js('state.presetDirty = false; delete window.__move; delete window.__renamed; render()');
+    check('… (the presets are as before)', (await held()) === order, (await held()).slice(0, 200));
   }
 
   // ---------------------------------------------------------------- footswitches (4-Preset mode slots IA IB IIA IIB)
@@ -3960,6 +4023,15 @@ async function run() {
       check('a state answer that comes while the library is waited for is taken as the state', (await js('state.selectedPreset')) === 4 && (await js('state.libraryRx')) === 'waiting' && (await js('__nanoAgentUI.pedalUnread()')) === '', JSON.stringify(await js('[state.selectedPreset, state.libraryRx, __nanoAgentUI.pedalUnread()]')));
       await js('__scan'); await settle();
       check('a scan interrupted by a lost connection leaves no result and no preset change on the next pedal', (await js('__ui.usage === null && !__ui.scanning')) && (await wrote('fakeT', ASSIGN)) === 0 && (await js('state.selectedPreset')) === 4, JSON.stringify([await js('__ui.usage'), await wrote('fakeT', ASSIGN), await js('state.selectedPreset')]));
+      // After a rename the list is read again by itself. A state asked for meanwhile waits: the two answers would be mixed up.
+      await js('state.libraryRx = null; clearTimeout(state.libraryTimer); state.stateMode = "idle"; 0');
+      const listed2 = await wrote('fakeT', LISTS), stated = await wrote('fakeT', STATE);
+      await js('renamePresetTo(4, "Fresh Name")'); await waitFor(async () => (await wrote('fakeT', LISTS)) > listed2);
+      await js('void requestCurrentPresetState(); 0'); await sleep(300);
+      const meanwhile = [await wrote('fakeT', STATE) - stated, await js('NanoLive.positionsKnown()')];
+      await send(lists('T')); await waitFor(async () => (await wrote('fakeT', STATE)) > stated);
+      check('the list is read again by itself after a rename, and a state asked for meanwhile is asked for after it', meanwhile[0] === 0 && meanwhile[1] === false && (await js('NanoLive.positionsKnown()')) && (await js('state.presetNames.get(9)')) === 'T sound 9' && (await wrote('fakeT', LISTS)) === listed2 + 1, JSON.stringify([meanwhile, await js('[NanoLive.positionsKnown(), state.presetNames.get(9)]'), await wrote('fakeT', LISTS) - listed2]));
+      await send(stateOf(4, [3, 4, 5, 6]));
       await leave('fakeT');
       await js('delete window.__scan; delete window.fakeT; delete window.fakeP; delete window.fakeQ; delete window.fakeR; delete window.fakeS; 0');
     }
@@ -5139,7 +5211,7 @@ async function run() {
     const ampHex = (id, raw) => { const p = [0, 0xC0, 0x18, id, 0x20, ...varint(raw), 0x28, 0x00, 0x1A, 0, 0, 0]; p[0] = p.length - 2; return hexOf(p); };
     const statusText = () => js('(document.querySelector(\'[data-fk="ai-status"]\') || {}).textContent || ""');
     const assistantLines = (n) => js('__ui.logs.filter(l => l.seq > ' + n + ' && /^Assistant: /.test(l.text)).map(l => l.text)');
-    const reads = (tx) => tx.filter(t => !/^TX (Current preset state request|.* param refresh|Preview keep-alive|Cab\/IR settings|Library content|Retrieve|Metadata|Tempo screen)/i.test(t));
+    const reads = (tx) => tx.filter(t => !/^TX (Current preset state request|.* param refresh|Preview keep-alive|Cab\/IR settings|Library content|Retrieve|Metadata|FE metadata|Preset list request|Tempo screen)/i.test(t));
     function mcpClient(name) {
       const child = spawn(process.execPath, [helperPath], { env: { ...A.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
       const waiting = new Map();
@@ -5810,6 +5882,9 @@ async function run() {
     check('load_capture_into_slot: "Load “X” into capture slot N?"; Cancel sends nothing; Load sends type 80', c.title === 'Load “Plexi 1959 SLP” into capture slot 9?' && c.cancel.text === ERR.cancelled && c.afterCancel.length === 0 && !c.ok.isError && c.ok.data.loaded && c.ok.data.slot === 9 && c.tx.some(t => /^TX Load library capture "Plexi 1959 SLP" into slot 9: .*50 00 00 00$/.test(t)), JSON.stringify(c).slice(0, 500));
     c = await confirmFlow('load_cab_into_slot', { source: 'factory', name: '412 Greenback', slot: 4 });
     check('load_cab_into_slot: "Load “X” into cab slot N?"; Cancel sends nothing; Load sends the cab slot content', c.title === 'Load “412 Greenback” into cab slot 4?' && c.cancel.text === ERR.cancelled && c.afterCancel.length === 0 && !c.ok.isError && c.ok.data.slot === 4 && c.tx.some(t => /^TX Load library cab "412 Greenback" into cab slot 4: /.test(t)), JSON.stringify(c).slice(0, 500));
+    // Two slots hold the same cab now (2 and 4): the reads that follow ask for the one in use, and it stays the one in use.
+    await js('state.irNames.set(2, "412 Greenback"); void requestCabIRParamRefresh(); 0'); const sameCab = await js('[state.cabIR.selectedSlot, currentIRSlotIndex()]');
+    check('two slots with the same cab: its level is read from the slot in use, which stays the one in use', JSON.stringify(sameCab) === '[4,4]' && (await js('__ui.logs.filter(l => /^TX Cab\\/IR param refresh slot/.test(l.text)).at(-1).text')).startsWith('TX Cab/IR param refresh slot 4:'), JSON.stringify(sameCab));
     // set_cab_mic
     const micNow = await js('state.cabIR.mic');
     const micTo = ['Ribbon 160', 'Condenser 414'].find(m => m !== micNow);

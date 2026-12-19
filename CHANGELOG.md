@@ -36,7 +36,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   and `set_cab_mic` wait until the preset has been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
-  switched on, or another slot, is read before its knobs can be turned. AI assistants get `null` for unknown values and
+  switched on, or another slot, is read before its knobs can be turned. With the same cab in two slots, the editor no longer
+  takes the first of them for the one in use. AI assistants get `null` for unknown values and
   can't change an unknown level.
 - **AI assistants:** `get_current_preset` and edits wait until a preset that is loading has been read, instead of using
   the last preset's amounts. An edit only goes to the preset the pedal was on when it was asked for, and when the pedal
@@ -47,6 +48,10 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **Preset list:** another answer from the pedal that came while the editor was reading the lists could replace all preset,
   capture and cab names with nothing. The lists are replaced only by a whole list now. Otherwise the old ones stay, and a
   message says that they could not be read. Save as checks the chosen preset again before it writes.
+- **Moving, renaming, deleting and Save as:** the editor reads the preset list again after each of them, in the background.
+  Until it has come, nothing that depends on it starts, and AI assistants are told that the list is not known. Before,
+  Save as during a move could offer the place of the moved preset as free and save over it without a warning. A deleted
+  preset is free only once the pedal lists it as empty.
 - **Reconnecting:** nothing of the last connection is used on the next one, which may be another pedal or hold edits made on
   it meanwhile. Until the current preset has been read, the editor changes nothing on the pedal, also no preset. Save, Save
   as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
