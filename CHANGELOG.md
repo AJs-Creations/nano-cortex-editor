@@ -2,89 +2,43 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
-## 1.3.1 — unreleased
+## 1.3.1 — December 2026
+
+This release is about trust: the editor says that something is done only once the pedal has confirmed it, and a change
+stays with the preset you made it for. There are no new features, and updating changes nothing on your pedal.
 
 ### Fixed
 
-- **Effect values:** the editor no longer asks the pedal for the values of an effect that is switched off. Such a request
-  has crashed a pedal. It could happen when the request was still waiting while you changed presets with a footswitch, or
-  switched the effect off, and after assigning a footswitch with unsaved changes. A late answer is no longer taken for another effect's values.
-- **Gate:** when a preset's gate amount is outside the range the editor knows, the Reduction knob no longer keeps
-  showing the previous preset's percentage. It shows the pedal's own value (for example "raw 82") with a note, and
-  nothing changes on the pedal until you set a new amount. AI assistants get `null` for such an amount.
-- **Knobs:** opening a value field and leaving it without typing never sends anything, whatever the pedal reports
-  meanwhile. A knob that settles no longer puts its value back over a newer one from the pedal, and an edit still under
-  way when another preset loads is dropped instead of landing on that preset. Until the new preset has been read, a
-  knob doesn't move: it would start from the last preset's value. **Refresh** reads the same preset again and
-  drops nothing.
-- **Preset changes:** effect, capture, cab and bypass changes and Save stay with the preset they were made for. When the
-  pedal goes to another preset first, they are dropped, and Save says that nothing was saved, or that it could not
-  confirm the save when that had already gone out. **Save and switch**, **Save and assign** and **Save and reorder** stop
-  as a whole when the pedal changes presets while the question is open. Until the new preset has been read, switches and
-  pickers do nothing and say why; when its state never arrives, the editor says to press **Refresh**.
-- **Save:** **Save and switch**, **Save and assign** and **Save and reorder** go on only when the pedal has confirmed
-  the save. When it fails, is not confirmed or another save is running, the live sound stays and the editor says why.
-  Save and Save as first wait until every edit on screen is on the pedal, switches included, also one made while they
-  wait. When one did not arrive, nothing is saved until the pedal has been read again. Anything changed after the save
-  went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost, also an effect you had
-  just switched in the editor and switch again on the pedal. Save as waits for
-  the pedal's confirmation too. When none comes, the editor says so, sends nothing again and reads the list.
-- **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before the
-  pedal goes to another preset are dropped instead of changing the new preset's tempo, also on the metronome's slider
-  when it follows the preset. Return in a tempo field you didn't type into no longer sends what it showed. A step or a
-  tap is no longer undone when the editor happens to read the same preset before it is written, and a tempo the pedal
-  did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer no longer takes
-  the place of the preset's tempo. A tempo step or tap still waiting when you delete the current preset, or assign a
-  footswitch with "Don't save", is written before that and never after it, so the pedal plays the tempo the editor shows.
-  When it doesn't reach the pedal, nothing is deleted or assigned, and the editor says so. On NanOS 2.3, the first tempo
-  after a preset change is no longer lost when the pedal's answer still told of a tempo screen closed meanwhile.
-  AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
-- **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
-  knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
-  switched on, or another slot, is read before its knobs can be turned. With the same cab in two slots, the editor no longer
-  takes the first of them for the one in use. AI assistants get `null` for unknown values and
-  can't change an unknown level.
-- **AI assistants:** `get_current_preset` and edits wait until a preset that is loading has been read, instead of using
-  the last preset's amounts. An edit only goes to the preset the pedal was on when it was asked for, and when the pedal
-  changes presets halfway, the assistant is told what was and was not sent.
-- **Empty presets:** only a preset the pedal itself lists as empty counts as free. One that is called "Empty", or whose name
-  can't be read, was offered by **Save as** without the overwrite warning and could not be deleted. The slot usage scan,
-  the footswitch picker and AI assistants follow the same rule.
-- **Preset list:** another answer from the pedal that came while the editor was reading the lists could replace all preset,
-  capture and cab names with nothing. The lists are replaced only by a whole list now. Otherwise the old ones stay, and a
-  message says that they could not be read. Save as checks the chosen preset again before it writes.
-- **Moving, renaming, deleting and Save as:** the editor reads the preset list again after each of them, in the background.
-  Until it has come, nothing that depends on it starts, and AI assistants are told that the list is not known. Before,
-  Save as during a move could offer the place of the moved preset as free and save over it without a warning. A deleted
-  preset is free only once the pedal lists it as empty. When the loaded preset itself is moved, Save waits until the pedal
-  has said which number it has now; before, it could go to the old number, over another preset. While the rows can show an
-  old order, a click, an arrow key, the filter and the footswitch strip load no preset: they wait for the list, and a
-  preset that is another one by then has to be chosen again. Choosing something else meanwhile ends the wait.
-- **Save as, once more into the same preset:** when the pedal did not answer the first time, its late answer is no longer taken
-  for the next save. That one is confirmed by an answer of its own or by the name in the list; otherwise the editor says that
-  it can't tell. A connection that is lost while the editor waits confirms nothing, and a save the pedal refused to take
-  doesn't count as unanswered.
-- **Answers that are not whole:** a state from the pedal that breaks off, or doesn't say which preset is loaded, no longer
-  counts as preset 1 with all four footswitches on it, and lists that are never whole are not asked for without end.
-- **Missing answers:** when an answer from the pedal never comes, **Refresh** still finds out which preset it is on, so Save
-  works again. Effect values are not read on that connection any more; the editor says so now and offers **Connect again**.
-  It offers the same when too much is missing to tell which preset is loaded. It keeps the connection when an edit did not
-  reach the pedal and names it, and it waits for a save, a move, a delete or an assignment. An answer that breaks off is no
-  longer mixed with the next one, which could make the wrong preset count as the loaded one.
-- **Reconnecting:** nothing of the last connection is used on the next one, which may be another pedal or hold edits made on
-  it meanwhile. Until the current preset has been read, the editor changes nothing on the pedal, also no preset. Save, Save
-  as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
-  Save makes up no name for a preset whose name can't be read; before, it could write the last pedal's.
-- **Footswitches:** when the pedal doesn't answer an assignment, the editor says that it could not be confirmed, reads the
-  pedal again and tells which preset the footswitch loads. Until that is known, no old assignment is shown. When the
-  connection is lost right after an assignment, a rename or a save went out, the editor no longer says that it wasn't sent,
-  or that it worked: it says that it could not be confirmed.
-- **Rename:** a preset counts as renamed only once the pedal has confirmed it. When the pedal refuses the name, or doesn't
-  answer and the list read after it has another one, the editor and AI assistants say so. Before, they reported it as done.
-- **Answers that don't name a preset:** after a rename, Save as, a delete or a move the pedal's preset list decides then. An
-  answer for another preset no longer confirms a delete.
-- **Slot usage:** only a complete scan says which slots are in use. After one that stopped early no slot is called free any
-  more, also not in the question before a slot is overwritten. A scan interrupted by a lost connection leaves no result.
+- **A possible crash of the pedal:** the editor no longer asks for the values of an effect that is switched off. Such a
+  question has crashed a pedal. It could happen right after a preset change or after switching an effect off.
+- **Changes stay with their preset:** when you press a footswitch on the pedal while a knob, switch, effect, capture, cab
+  or tempo change is still on its way, the change is dropped instead of landing on the new preset. Until the new preset
+  has been read, the controls wait. Opening a value field and leaving it without typing sends nothing.
+- **Save** first waits until everything on screen has reached the pedal. **Save and switch**, **Save and assign** and
+  **Save and reorder** go on only after the pedal has confirmed the save. Otherwise your sound stays, and the editor
+  says why.
+- **Save as, Rename, Delete, moving presets and footswitch assignments** are reported as done only when the pedal confirms
+  them. When it refuses, doesn't answer or the connection is lost, the editor says so and doesn't send it again by itself.
+  Before, a refused rename could be shown as done.
+- **After moving a preset**, a quick Save or Save as could overwrite the wrong preset. The editor now reads the list from
+  the pedal again after every move, rename, delete and Save as, and waits for it before it uses a preset's number.
+- **Empty presets:** only presets that the pedal itself lists as empty are offered as free. A preset of yours that is
+  called "Empty", or whose name can't be read, could be overwritten by **Save as** without a warning.
+- **Preset names** no longer disappear when an answer from the pedal gets mixed up or breaks off.
+- **Connecting again:** nothing is changed on the pedal until its presets and its current sound have been read, so changes
+  you made on the pedal meanwhile are safe. When an answer from the pedal is missing, the editor tells you and offers
+  **Connect again**.
+- **Tempo:** a tempo is no longer lost or set back around a preset change, a save, a delete or a footswitch assignment,
+  and the metronome's slider no longer changes the tempo of the next preset.
+- **Turned on the pedal right after the editor:** a knob or switch you move on the pedal just after the same change in the
+  editor is no longer overlooked when you save.
+- **Gate:** an amount outside the range the editor knows is shown as the pedal's own value, for example "raw 82". Before,
+  the knob kept the last preset's percentage.
+- **Cab level and filters** show "?" when the pedal doesn't report them, instead of the last cab's values. Click the "?"
+  to type a value.
+- **Slot usage:** a slot is called free only after a complete scan.
+- **AI assistants** wait until a preset has been read, are told when a change did not arrive or could not be confirmed,
+  and get no made-up numbers for values the pedal doesn't report.
 
 ## 1.3.0 — 2026-11-24
 
