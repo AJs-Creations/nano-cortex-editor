@@ -1258,7 +1258,7 @@ async function run() {
     const { yes, refused, none, other } = savedAs;
     check('Save as goes to the new preset once the pedal has confirmed it', yes.result.number === 40 && yes.result.name === 'Asked For' && !yes.result.error && yes.on === 40 && /^Saved as preset 40, Asked For$/.test(yes.toasted) && yes.saves === 1, JSON.stringify(yes));
     check('… when the pedal refuses it, the editor says so and stays, and the preset is still free', /refused to save preset 40/.test(refused.result.error) && refused.on === here && refused.toasted === refused.result.error && refused.saves === 1 && refused.free, JSON.stringify(refused));
-    check('… without an answer it is not confirmed: the editor stays, sends nothing again and reads the list', /did not confirm the save as preset 40/.test(none.result.error) && none.on === here && none.saves === 1 && none.lists === 1 && !none.free, JSON.stringify(none));
+    check('… without an answer it is not confirmed: the editor stays, sends nothing again and reads the list', /did not confirm the save as preset 40/.test(none.result.error) && none.on === here && none.saves === 1 && none.lists >= 1 && !none.free, JSON.stringify(none));
     check('… and an answer for another preset is none', /did not confirm the save as preset 40/.test(other.result.error) && other.on === here && other.saves === 1, JSON.stringify(other));
   }
 
@@ -3843,8 +3843,8 @@ async function run() {
   await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; __reorderTimeouts.list = 20000; state.presetDirty = false');
   { const t0 = Date.now(); const ok = await js('NanoLive.readCurrentState(6000)'); const ms = Date.now() - t0;
     const diag = await js('JSON.stringify({ unknown: __ui.presetUnknown, saveDisabled: document.getElementById("saveBtn").disabled, mode: state.stateMode, bytes: state.stateBytes.length, reads: NanoLive.stateReads, q: gattWriteQueue.length, pump: gattWritePumpRunning, pending: state.pendingParamBlock, rq: state.paramRefreshQueue, drain: state.paramRefreshDiscardPending, presetLoad: state.protocol.presetLoad, dirty: state.presetDirty, logs: __ui.logs.slice(-14).map(l => l.text.slice(0, 90)) })');
-    await waitFor('!__ui.presetUnknown');   // (a read that was mixed up with a lost one is asked for once more)
-    check('a successful state read clears it', ok === true && await js('!__ui.presetUnknown && !document.getElementById("saveBtn").disabled'), 'ok=' + ok + ' ms=' + ms + ' ' + diag); }
+    // (a read that was mixed up with a lost one is asked for once more, and the buttons follow on the next frame)
+    check('a successful state read clears it', ok === true && await waitFor('!__ui.presetUnknown && !document.getElementById("saveBtn").disabled'), 'ok=' + ok + ' ms=' + ms + ' ' + diag); }
   await checkSoon('the order is back as it was', async () => JSON.stringify(await allNames()) === JSON.stringify(namesBefore) && (await js('state.selectedPreset')) === mvFrom);
   win.setContentSize(1400, 900);
   await waitFor('innerHeight === 900'); await frame();

@@ -704,7 +704,7 @@
     let answer = null;
     const { sent, why, covers } = await NanoLive.saveFor(sound, async () => { answer = await writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, (f) => fieldValue(f, 3) === n - 1); });
     ui.lastAction = '';
-    if (!sent) return why || 'Save failed: the Bluetooth write did not go through.';
+    if (!sent && !answer) return why || 'Save failed: the Bluetooth write did not go through.';
     if (answer && fieldValue(answer, 4) !== 1) return 'The pedal refused to save preset ' + n + ', so nothing was saved there.';
     if (!answer) return state.connected ? 'The pedal did not confirm the save as preset ' + n + '. Nothing was sent again: look at preset ' + n + ' once the list was read again.'
       : 'The connection to the pedal was lost, so the editor could not confirm the save as preset ' + n + '.';
@@ -3504,10 +3504,10 @@
   // mine: false for an answer of that type that belongs to something else.
   function writeAndAwait(label, frame, replyType, ms = 10000, onSent = () => {}, mine = () => true) {
     return new Promise((resolve) => {
-      const done = (f) => { if (f && !mine(f)) return; clearTimeout(timer); if (replyWaiters.get(replyType) === done) replyWaiters.delete(replyType); resolve(f); };
+      const done = (f) => { if (f && !mine(f)) return; clearTimeout(timer); if (replyWaiters.get(replyType) === done) replyWaiters.delete(replyType); resolve(f ? written.then(() => f) : null); };   // (an answer can come before the write is reported as done)
       let timer = setTimeout(() => done(null), ms + EDITS_MS);
       replyWaiters.set(replyType, done);
-      writeC304(label, frame).then((sent) => {
+      const written = writeC304(label, frame).then((sent) => {
         if (!sent) { done(null); return; }
         onSent();
         if (replyWaiters.get(replyType) === done) { clearTimeout(timer); timer = setTimeout(() => done(null), ms); }   // counts from here: a save waits for edits first
