@@ -31,14 +31,12 @@ Applies on top of 0005.
        switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
        readable(key) {
          const block = state.blocks[key];
-@@ -3518,14 +3529,45 @@
+@@ -3518,20 +3529,54 @@
        heard(data) {
          const first = (data[1] & 0x40) !== 0, last = (data[1] & 0x80) !== 0;
          const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
 -        if (!(first && last)) fxReads.tail = last ? [] : tail;   // (a short message between the packets of a long one)
 -        if (last && tail.join() === '2,0,0,0') fxReads.answered();
--      },
--      answered() {
 +        if (!(first && last)) {   // (a short message between the packets of a long one)
 +          fxReads.tail = last ? [] : tail;
 +          if (first) { fxReads.bytes = []; fxReads.certain = -1; fxReads.usable = true; }
@@ -49,7 +47,8 @@ Applies on top of 0005.
 +          fxReads.answered(fields[17] || fields[18] || fields[19] ? 'lists' : 'state', isWholeState(fields));
 +        }
 +        if (last && !first) fxReads.bytes = [];
-+      },
+       },
+-      answered() {
 +      answered(kind = 'state', whole = true) {
 +        const k = fxReads.kinds[kind];
 +        // Which of several requests it is for can't be told. It is worth nothing then, unless all were asked since the last change.
@@ -81,7 +80,17 @@ Applies on top of 0005.
          if (fxReads.owed) fxReads.again = true;   // (not whole, or not the only one)
          fxReads.known = fxReads.again ? -1 : fxReads.asked;
          if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
-@@ -3548,6 +3590,10 @@
+       },
+       askAgain() {
+-        if (!state.connected || !fxReads.again || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
++        if (!state.connected || !fxReads.again || state.presetLoadTimer) return;   // (a preset load asks itself)
++        const { asked } = fxReads.kinds.state;
++        if (asked.length && !fxReads.needsLists()) return;   // (its answer, or Refresh, goes on from there)
++        if (!asked.length && fxReads.kinds.lists.asked.length && !fxReads.overdue('lists')) return;
+         if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
+         state.feBytes = [];   // (an answer nobody waited for ended up here)
+         requestCurrentPresetState();
+@@ -3548,6 +3593,10 @@
        mayGo(payload) {
          const type = frameType(payload);
          if (type === 1) {   // the state, or the lists (the state is in there too)
@@ -92,7 +101,7 @@ Applies on top of 0005.
            fxReads.again = fxReads.owed++ > 0;
            fxReads.asked = fxReads.change;
            fxReads.askedAt = ++fxReads.tick;
-@@ -3573,6 +3619,7 @@
+@@ -3573,6 +3622,7 @@
          if (frameType(payload) !== 1 || !fxReads.owed) return;
          fxReads.owed--;
          fxReads.asked = -1;
@@ -100,7 +109,7 @@ Applies on top of 0005.
          if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
        },
        // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
-@@ -3863,7 +3910,43 @@
+@@ -3863,9 +3913,45 @@
        state.stateTimer = null;
        state.stateMode = 'current';
        state.stateBytes = [];
@@ -132,8 +141,8 @@ Applies on top of 0005.
 +        if (![17, 18, 19].includes(tag.value >> 3)) for (const b of bytes.slice(start, i)) out.push(b);
 +      }
 +      return [...out, ...bytes.slice(-4)];
-+    }
-+
+     }
+ 
 +    // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
 +    // asked for once more, or the one still to come is the right one.
 +    function takeStateAnswer() {
@@ -142,10 +151,12 @@ Applies on top of 0005.
 +      state.stateBytes = [];
 +      if (!fxReads.kinds[fxReads.withLists ? 'lists' : 'state'].asked.length) state.stateMode = 'idle';
 +      fxReads.askUseful();
-     }
- 
++    }
++
      // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
-@@ -3969,13 +4052,15 @@
+     // footswitches and the current preset come with the first lists and state.
+     function forgetPedal() {
+@@ -3969,13 +4055,15 @@
            if (last) {
              if (state.stateTimer) clearTimeout(state.stateTimer);
              if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
@@ -163,7 +174,7 @@ Applies on top of 0005.
            } else {
              scheduleCurrentStateParse();
            }
-@@ -6161,7 +6246,7 @@
+@@ -6161,7 +6249,7 @@
          state.libraryRx = 'waiting';
          state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
          if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
