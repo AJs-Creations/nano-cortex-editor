@@ -1250,7 +1250,7 @@ async function run() {
     check('… (the presets are as before)', (await held()) === order, (await held()).slice(0, 200));
 
     // Save as waits for the pedal's answer (type 4 with the index it was sent for and 4: 1).
-    const savedAs = {};
+    const savedAs = {}, firstAnswer = `window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 39, 0x20, 1], 4).buffer } } })`;
     for (const reply of ['', 'refused', 'none', 'other']) {
       await js(`__demo.hooks.saveReply = '${reply}'; window.__saveAsMs?.(700); state.presetDirty = true; toast("-"); window.__saved = __nanoAgentUI.doSaveAs(40, { name: "Asked For" }); 0`);
       await waitFor('!!document.querySelector(".modal .btn.primary")'); m = await mark(); await click('.modal .btn.primary');
@@ -1258,13 +1258,12 @@ async function run() {
       await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
       const tx = await txSince(m);
       savedAs[reply || 'yes'] = { result, toasted, on, saves: tx.filter(t => /^TX save preset 40:/.test(t)).length, lists: tx.filter(t => /^TX Preset list request/.test(t)).length, free: await free(40) };
-      await js(`__demo.hooks.saveReply = ''; selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
+      await js(`${firstAnswer}; __demo.hooks.saveReply = ''; selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();   // (a missing answer comes in after all)
       if (!savedAs[reply || 'yes'].free) { await js('document.querySelector(\'.preset-row[data-n="40"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ' + ctxItem('Delete') + '.click(); 0'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary'); await waitFor(() => free(40)); await settle(); }
     }
     // Again into the same preset, after a save there that was not answered: its answer may still come. `late`: when it does,
     // `reply`: what the pedal does with the second one.
     const again = {};
-    const firstAnswer = `window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 39, 0x20, 1], 4).buffer } } })`;
     for (const [what, { late, reply, name = 'New Name', held }] of Object.entries({
       'held back, the late answer comes meanwhile': { late: 'before', reply: 'none', held: true }, 'not stored, the late answer comes': { late: 'after', reply: 'lost' },
       'stored, no answer comes': { reply: 'none' }, 'stored under the same name, one answer comes': { late: 'after', reply: 'none', name: 'Old Name' },
@@ -1274,7 +1273,7 @@ async function run() {
       await js(`__demo.hooks.saveReply = 'none'; window.__saveAsMs?.(400); 0`); await go('Old Name');
       const first = await js('window.__saved'); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
       await js(`__demo.hooks.saveReply = '${reply}'; window.__saveAsMs?.(1500); 0`);
-      if (held) await js(`(() => { const hooks = NanoLive.hooks, real = hooks.beforeSave; hooks.beforeSave = async () => { hooks.beforeSave = real; ${firstAnswer}; await new Promise(r => setTimeout(r, 80)); return 'An edit did not reach the pedal.'; }; })()`);
+      if (held) await js(`(() => { const hooks = NanoLive.hooks, real = hooks.beforeSave; hooks.beforeSave = async () => { hooks.beforeSave = real; await new Promise(r => setTimeout(r, 40)); ${firstAnswer}; await new Promise(r => setTimeout(r, 80)); return 'An edit did not reach the pedal.'; }; })()`);
       const at = await go(name), out = async () => (await txSince(at)).filter(t => /^TX save preset 40:/.test(t)).length;
       if (late === 'after') { await waitFor(async () => (await out()) > 0); await js(firstAnswer); }
       const result = await js('window.__saved'), toasted = await unread(), on = await js('state.selectedPreset');
