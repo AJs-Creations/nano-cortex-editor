@@ -721,9 +721,11 @@
     ui.lastAction = 'Saving as preset ' + n + '\u2026'; renderStatus();
     // The pedal answers with type 4 { 3: index, 4: 1 } (docs/TRACE-2026-10-09.md §2.5). An answer for another preset is not for this one.
     // While an earlier save there is unanswered, this one is confirmed only once every answer is in, all of them good, or by the
-    // list that is read after it: the new name is there, and was not before.
+    // list that is read after it on this connection: the pedal has the new name there, and had not before. (By the name in the
+    // list, not by the one shown: one that can't be read shows as "Preset 7". The positions are known again only from a whole
+    // list that was asked for after the save went out.)
     let answer = null, doubt = false;
-    const before = presetName(n), earlier = () => saves.earlier.get(packet) || 0;
+    const link = ui.links, before = state.presetNames.get(n), earlier = () => saves.earlier.get(packet) || 0;
     const mine = (f) => {
       if (fieldValue(f, 3) !== n - 1) return false;
       if (!earlier()) return true;
@@ -731,7 +733,7 @@
       return !doubt && !saves.missing.get(n - 1);
     };
     const listed = async (over) => {
-      while (!over() && !(earlier() && before !== name && NanoLive.positionsKnown() && presetName(n) === name)) await new Promise(r => setTimeout(r, 50));
+      while (!over() && !(earlier() && link === ui.links && before !== name && NanoLive.positionsKnown() && state.presetNames.get(n) === name)) await new Promise(r => setTimeout(r, 50));
       return over() ? null : { 4: [{ value: 1 }] };
     };
     const { sent, why, covers } = await NanoLive.saveFor(sound, async () => {
@@ -741,11 +743,11 @@
     });
     ui.lastAction = '';
     if (why) return why;   // (held back: no answer can be for it)
+    if (!answer && link !== ui.links) return 'The connection to the pedal was lost, so the editor could not confirm the save as preset ' + n + '.';
     if (!sent && !answer) return 'Save failed: the Bluetooth write did not go through.';
     if (answer && fieldValue(answer, 4) !== 1) return 'The pedal refused to save preset ' + n + ', so nothing was saved there.';
-    if (!answer && state.connected && earlier()) return 'The editor can\u2019t tell whether the pedal saved this as preset ' + n + ': an earlier save there was not answered either. Nothing was sent again. Use another name or another preset.';
-    if (!answer) return state.connected ? 'The pedal did not confirm the save as preset ' + n + '. Nothing was sent again: look at preset ' + n + ' once the list was read again.'
-      : 'The connection to the pedal was lost, so the editor could not confirm the save as preset ' + n + '.';
+    if (!answer && earlier()) return 'The editor can\u2019t tell whether the pedal saved this as preset ' + n + ': an earlier save there was not answered either. Nothing was sent again. Use another name or another preset.';
+    if (!answer) return 'The pedal did not confirm the save as preset ' + n + '. Nothing was sent again: look at preset ' + n + ' once the list was read again.';
     state.presetNames.set(n, name);
     state.emptyPresets.delete(n);
     if (ui.demo) demo.store(n);
@@ -3616,6 +3618,15 @@
     if (go) { goingOut.delete(payload); go(); }
     return true;
   };
+  // The link refused it: the pedal has no such save to answer. (Unless an answer came all the same.)
+  const coreRefused = fxReads.refused;
+  fxReads.refused = (payload) => {
+    if (saves.earlier.has(payload)) {
+      const index = fieldValue(framePayloadFields(payload), 3), missing = saves.earlier.get(payload);
+      if ((saves.missing.get(index) || 0) > missing) saves.missing.set(index, missing);
+    }
+    return coreRefused(payload);
+  };
   const fieldValue = (f, n) => (f && f[n] && f[n][0] ? f[n][0].value : 0);
   const coreOnC305ForReplies = window.onC305;
   window.onC305 = function (event, ...rest) {
@@ -3725,7 +3736,8 @@
     }
     if (!connected && /disconnect/i.test(text)) {
       ui.links++;
-      saves.missing.clear();
+      saves.missing.clear(); saves.earlier = new WeakMap();
+      for (const end of [...replyWaiters.values()]) end(null);   // no answer to anything sent on this connection can come any more
       ui.slotsLost = false;
       ui.usage = null;   // (a scan of that pedal's presets)
       releaseLink();
@@ -4452,6 +4464,7 @@
       const reply = await writeAndAwait('Move preset ' + (source + 1) + ' to position ' + (destination + 1), presetMoveFrame(source, destination), MSG_PRESET_MOVE_REPLY);
       const ackOk = Boolean(reply) && fieldValue(reply, 5) === 1 && fieldValue(reply, 3) === source && fieldValue(reply, 4) === destination;
       log('Preset reorder ' + (ackOk ? 'acknowledged' : 'NOT confirmed') + ': type 144 ' + (reply ? 'source=' + fieldValue(reply, 3) + ' destination=' + fieldValue(reply, 4) + ' status=' + fieldValue(reply, 5) : 'no reply'));
+      if (!state.connected) { toast('The connection to the pedal was lost, so the editor could not confirm the move.'); return false; }
       // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
       const { listed, read } = await rereadPresetsAfterMove();
       log('Preset reorder read-back: list=' + listed + ', state=' + read);

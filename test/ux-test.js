@@ -4166,7 +4166,44 @@ async function run() {
         await ready('fakeX4'); await js(`state.presetDirty = false; document.getElementById("presetList").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })); ${row(1)}; 0`); await sleep(500);
         loads['the current row after an arrow key'] = (await js('fakeX4.writes.filter(x => / 1D 00 00 00$/.test(x))')).length;
         check('a preset chosen while the list is read again is not loaded once something else was chosen, also the current row, or the pedal loaded another', JSON.stringify(loads) === JSON.stringify({ 'the current row': [], 'another row': [7], 'another preset on the pedal': [], 'the current row after an arrow key': 0 }), JSON.stringify(loads));
-        await leave('fakeX4'); await js('window.requestLibraryContent = __library; ["__library", "fakeX1", "fakeX2", "fakeX3", "fakeX4", "__let"].forEach(k => delete window[k]); 0');
+        await leave('fakeX4'); await js('["fakeX1", "fakeX2", "fakeX3", "fakeX4", "__let"].forEach(k => delete window[k]); 0');
+      };
+
+      // Save as into a preset where an earlier save was not answered: only the pedal's own word confirms it, on this connection.
+      const saveAsConfirmed = async () => {
+        const yes = 'window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 6, 0x20, 1], 4).buffer } } }); 0', entry = (name) => len(18, [...len(1, name), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])]);
+        const saveAs = async (k, name, ms) => {
+          const before = await wrote(k, SAVE), tried = await js('__ui.logs.filter(l => /^TX save preset 7/.test(l.text)).length');
+          await js(`window.__saveAsMs(${ms}); state.presetDirty = false; window.__saved = __agent.run('save_as', ${JSON.stringify({ number: 7, name })}, 'Test').then(r => window.__said = r); 0`);
+          await waitFor('!!document.querySelector(".modal .btn.primary")'); await js('document.querySelector(".modal .btn.primary").click(); 0');
+          await waitFor(async () => (await js('__ui.logs.filter(l => /^TX save preset 7/.test(l.text)).length')) > tried); return before;
+        };
+        const unanswered = async (k) => { await ready(k); await saveAs(k, 'Older Name', 300); const first = await js('__saved'); await answerAll(); return first; };
+        const lost = {};
+        // The names are gone with the connection, and a preset without one is shown as "Preset 7".
+        for (const k of ['fakeY1', 'fakeY2']) {
+          const first = await unanswered(k); await saveAs(k, 'Preset 7', 4000); await js(`${k}.device.gatt.disconnect()`); await waitFor('!state.connected');
+          if (k === 'fakeY2') { await ready('fakeY3'); await js(yes); }   // an answer on the next connection is none for it either
+          lost[k] = [first.error, await js('__saved')]; if (k === 'fakeY2') await leave('fakeY3');
+        }
+        check('Save as again: a lost connection confirms nothing, also when the name asked for is the one shown without a list, or an answer comes on the next connection', Object.values(lost).every(([first, r]) => /did not confirm/.test(first) && r.ok === false && /^The connection to the pedal was lost, so the editor could not confirm the save as preset 7/.test(r.error)), JSON.stringify(lost));
+        // A list in which that preset's name can't be read. Then one that has it.
+        await unanswered('fakeY4'); let asked = await wrote('fakeY4', LISTS); await saveAs('fakeY4', 'Preset 7', 2500); await waitFor(async () => (await wrote('fakeY4', LISTS)) > asked);
+        await send(lists('X', { 7: entry([0x41, 0x01, 0x42]) })); const unreadable = [await js('[state.presetNames.has(7), NanoLive.positionsKnown()]'), await js('__saved')]; await answerAll();
+        await leave('fakeY4'); await unanswered('fakeY4'); asked = await wrote('fakeY4', LISTS); await saveAs('fakeY4', 'Preset 7', 4000); await waitFor(async () => (await wrote('fakeY4', LISTS)) > asked);
+        await send(lists('X', { 7: entry(str('Preset 7')) })); await waitFor(() => wrote('fakeY4', ASSIGN)); const readable = await js('__saved');
+        check('… only the name in the list does, not the one shown for a preset whose name can’t be read', unreadable[0].join() === 'false,true' && unreadable[1].ok === false && /can’t tell whether/.test(unreadable[1].error) && readable.ok === true && readable.result.sent === true, JSON.stringify([unreadable, readable]));
+        await leave('fakeY4');
+        // A save the link refused: the pedal has none to answer, so the next answer is the next one's.
+        await ready('fakeY5'); await js('fakeY5.fail = "GATT operation failed for unknown reason."; 0'); await saveAs('fakeY5', 'Same Name', 4000); const refusedSave = await js('__saved'); await js('fakeY5.fail = ""; 0'); await answerAll();
+        await saveAs('fakeY5', 'Same Name', 1500); await waitFor(() => wrote('fakeY5', SAVE)); await js(yes); const afterRefused = await js('__saved');
+        check('… and a save the link refused leaves no answer missing: the next one is confirmed by its own', /write did not go through/.test(refusedSave.error) && afterRefused.ok === true && afterRefused.result.number === 7, JSON.stringify([refusedSave, afterRefused]));
+        await leave('fakeY5');
+        // A move whose answer can't come any more.
+        await ready('fakeY6'); await js('state.presetDirty = false; toast("-"); window.__moved = __movePresetOrder(4, 9); 0'); await waitFor(() => wrote('fakeY6', '/ 8F 00 00 00$/')); const t0 = Date.now(); await leave('fakeY6'); await js('__moved');
+        const ended = [Date.now() - t0 < 5000, await toasted(), await js('__ui.presetReorderBusy')];
+        check('a move that waits for its answer ends with the connection, and the editor says so', ended[0] && /^The connection to the pedal was lost, so the editor could not confirm the move\./.test(ended[1]) && !ended[2], JSON.stringify(ended));
+        await js('window.__saveAsMs(10000); ["fakeY1", "fakeY2", "fakeY3", "fakeY4", "fakeY5", "fakeY6", "__saved", "__said"].forEach(k => delete window[k]); 0');
       };
 
       // One answer that never comes. The page counts here as it does with a pedal; nothing is taken back, as the demo pedal does.
@@ -4246,7 +4283,7 @@ async function run() {
         await js('fakeW.writes.length = 0; document.getElementById("linkNoticeConnect").click()'); await waitFor(() => wrote('fakeW', LISTS), 6000); await send(whole('U', 1, after)); await waitFor(() => wrote('fakeW', STATE)); await send(stateOn(1)); await settle();
         check('… and “Connect again” makes one, with everything known again', (await js('state.connected && fakeW.device.gatt.connected')) && (await unread()) === '' && (await js('fakeW.disconnects')) > 0 && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([await unread(), await js('fakeW.disconnects')]));
         await leave('fakeW');
-        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice();
+        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice(); await saveAsConfirmed(); await js('window.requestLibraryContent = __library; delete window.__library; 0');
         await js('Object.assign(__reorderTimeouts, __waits); delete __ui.answerMissingMs; delete window.__waits; delete window.__moved; delete window.fakeU; delete window.fakeV; delete window.fakeW; 0');
       };
       await join('fakeP'); await send(lists('P')); await waitFor(() => wrote('fakeP', STATE)); await send(stateOf(2, [3, 4, 5, 6])); await settle();
