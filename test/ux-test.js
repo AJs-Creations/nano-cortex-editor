@@ -4065,16 +4065,17 @@ async function run() {
       const leave = async (k) => { await js(`${k}.device.gatt.disconnect()`); await waitFor('!state.connected'); await frame(); };
 
       // A pedal that was read: the lists and preset 1. The library is left out (a request of an earlier connection can still come).
-      const ready = async (k, tag = 'X') => { await js('if (!window.__library) { window.__library = window.requestLibraryContent; window.requestLibraryContent = () => {}; } 0'); await join(k); await send(lists(tag)); await waitFor(() => wrote(k, STATE)); await js('state.library.requested = true; 0'); await send(stateOf(1, [3, 4, 5, 6])); await readsIdle(); await settle(); await js('state.presetDirty = false; toast("-"); 0'); };
+      const ready = async (k, tag = 'X') => { await js('if (!window.__library) { window.__library = window.requestLibraryContent; window.requestLibraryContent = () => {}; } 0'); await join(k); await send(lists(tag)); await waitFor(() => wrote(k, STATE)); await js('state.library.requested = true; 0'); await answerAll(tag); await js('state.presetDirty = false; toast("-"); 0'); };   // (all of it: a preset load that was under way on the last connection asks once more on this one)
       // Answers everything the editor asks for, until it asks for nothing more (after an assignment it asks half a second later).
-      const answerAll = async (tag = 'X', n = 1) => {
+      const answerAll = async (tag = 'X', n = 1, again = 3) => {
         for (let i = 0, quiet = 0; i < 40 && quiet < 5; i++) {
           const [plain, withLists, known] = await js('[fxReads.kinds.state.asked.length, fxReads.kinds.lists.asked.length, NanoLive.positionsKnown() && state.stateMode === "idle"]');
           quiet = !plain && !withLists && known ? quiet + 1 : 0;
           if (withLists) await send([...lists(tag).slice(0, -4), ...stateOf(n, [3, 4, 5, 6])]); else if (plain) await send(stateOf(n, [3, 4, 5, 6]));
           await sleep(150);
         }
-        await readsIdle(); await settle();
+        await settle(); if (again && await js('fxReads.owed > 0')) return answerAll(tag, n, again - 1);   // (asked while this settled)
+        await readsIdle();
       };
       const toasted = () => js('document.getElementById("toast").textContent'), connectsAgain = 'document.getElementById("linkNoticeConnect").click()';
       // An answer in pieces: the bytes from i to j, with the marks of its start and its end where they are in it.
