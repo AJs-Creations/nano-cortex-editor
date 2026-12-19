@@ -29,6 +29,7 @@
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
     positions: () => {},                           // where the presets are became unknown, or known again
+    moved: () => {},                               // a preset move goes out: the loaded preset may get another number
     moving: () => false,                           // a preset move runs: it reads the list itself
     listMissing: () => {},                         // the list did not come back after a change
     listQuietMs: 4000,
@@ -231,6 +232,12 @@
     if (type === PARAM_READ || type === EXPRESSION_READ) askedAt[type] = Date.now();
     if (type === 1 && payload.length === 8) lists.asked.push(lists.change);
     if (MOVERS.has(type)) positionsChange();
+    if (type === 143) {   // the list alone doesn't tell where the loaded preset is now: a state asked for after this does
+      noteLoadStarted();
+      dropQueuedEdits();
+      fxReads.change++;
+      hooks.moved();
+    }
     const key = editKey(payload, arguments[2]);
     const written = coreWrite.apply(this, arguments);
     return key ? edits.write(key, written) : written;

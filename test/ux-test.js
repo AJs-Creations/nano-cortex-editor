@@ -1188,6 +1188,20 @@ async function run() {
     check('… and after it, as soon as its list was read, they do', (await isKnown()) && (await js('__nanoAgentUI.pedalUnread()')) === '');
     await js('__demo.hooks.moveReplyDelay = 0; __movePresetOrder(6, 4)'); await settle();
 
+    // The loaded preset itself is moved, and only the state is held back: the list doesn't tell its new number.
+    const saves = async (from) => (await txSince(from)).filter(t => /^TX save preset/.test(t)), slotsAt = await js('JSON.stringify(state.presetSlots)');
+    await js('__demo.hooks.dropStateReads = true; __reorderTimeouts.state = 1500'); m = await mark();
+    await js(`window.__move = __movePresetOrder(${here - 1}, 24); 0`); await txWait(m, t => t.some(x => /^TX Current preset state request/.test(x)));
+    const listFirst = await js(`(async () => { const known = [state.protocol.metadataLoaded, NanoLive.positionsKnown(), __ui.presetReorderBusy]; state.presetDirty = true; const r = await __nanoAgentUI.doSave(); return [known, r.ok, r.text]; })()`);
+    await js('window.__move'); const late = { save: await js('__nanoAgentUI.doSave()'), list: await js('__agent.run("list_presets", {}, "Test")'), current: await js('__agent.run("get_current_preset", {}, "Test")'), status: await js('__agent.run("get_status", {}, "Test")'), strip: await js('document.getElementById("fsGrid").textContent') };
+    check('a move of the loaded preset, its list read but not the state: Save does not go to the old number', JSON.stringify(listFirst[0]) === '[true,true,true]' && listFirst[1] === false && late.save.ok === false && (await saves(m)).length === 0, JSON.stringify([listFirst, late.save, await saves(m)]));
+    check('… and neither an assistant nor the strip is given a current preset or assignments', !late.list.ok && !late.current.ok && late.status.result.preset === null && late.strip === 'IA…IB…IIA…IIB…', JSON.stringify(late));
+    await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; void NanoLive.readCurrentState(); 0');
+    await waitFor('!__ui.presetUnknown && !__ui.slotsLost');
+    check('… once the state was read, they are known again: the preset is where it was moved to', (await js('state.selectedPreset')) === 25 && (await js('__agent.run("list_presets", {}, "Test")')).result.current === 25 && (await js('__nanoAgentUI.pedalUnread()')) === '', JSON.stringify([await js('state.selectedPreset'), await js('__nanoAgentUI.pedalUnread()')]));
+    await js(`state.presetDirty = false; __movePresetOrder(24, ${here - 1})`); await settle();
+    check('… (moved back, with the footswitches)', (await js('state.selectedPreset')) === here && (await js('JSON.stringify(state.presetSlots)')) === slotsAt, JSON.stringify([await js('state.selectedPreset'), await js('state.presetSlots'), slotsAt]));
+
     // A rename is done at once; the list is read in the background. Here it does not come at first.
     const renamedTo = async (name) => { await js(`void (window.__renamed = __nanoAgentUI.doRename({ name: ${JSON.stringify(name)} })); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); const t = Date.now(); await click('.modal .btn.primary'); await js('window.__renamed'); return Date.now() - t; };
     const ownName = await js(`state.presetNames.get(${here})`);
@@ -3794,6 +3808,7 @@ async function run() {
   await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; __reorderTimeouts.list = 20000; state.presetDirty = false');
   { const t0 = Date.now(); const ok = await js('NanoLive.readCurrentState(6000)'); const ms = Date.now() - t0;
     const diag = await js('JSON.stringify({ unknown: __ui.presetUnknown, saveDisabled: document.getElementById("saveBtn").disabled, mode: state.stateMode, bytes: state.stateBytes.length, reads: NanoLive.stateReads, q: gattWriteQueue.length, pump: gattWritePumpRunning, pending: state.pendingParamBlock, rq: state.paramRefreshQueue, drain: state.paramRefreshDiscardPending, presetLoad: state.protocol.presetLoad, dirty: state.presetDirty, logs: __ui.logs.slice(-14).map(l => l.text.slice(0, 90)) })');
+    await waitFor('!__ui.presetUnknown');   // (a read that was mixed up with a lost one is asked for once more)
     check('a successful state read clears it', ok === true && await js('!__ui.presetUnknown && !document.getElementById("saveBtn").disabled'), 'ok=' + ok + ' ms=' + ms + ' ' + diag); }
   await checkSoon('the order is back as it was', async () => JSON.stringify(await allNames()) === JSON.stringify(namesBefore) && (await js('state.selectedPreset')) === mvFrom);
   win.setContentSize(1400, 900);

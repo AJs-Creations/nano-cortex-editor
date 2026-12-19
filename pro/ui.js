@@ -129,7 +129,7 @@
     bypassPointerClicks: new Map(),
     stageContextNativePending: false,
     connText: 'Not connected',
-    slotsLost: false,   // an assignment was not confirmed: which presets the footswitches load is unknown until the state was read
+    slotsLost: false,   // an assignment was not confirmed, or a preset moved: which presets the footswitches load is unknown until the state was read
     links: 0,   // how often the link ended: a question asked on one link doesn't count on the next
     connecting: false,
     connectError: '',
@@ -142,7 +142,7 @@
     renderAfterKnob: false,
     sideSig: '',
     presetReorderBusy: false,
-    presetUnknown: false,   // a read after a preset move failed: which preset the pedal is on isn't known
+    presetUnknown: false,   // a preset moved: which number the loaded one has is unknown until the state was read
     lastAction: '',
     logs: [],
     logSeq: 0,   // lines ever logged; each entry carries its number, so readers can index past the trim below
@@ -269,10 +269,11 @@
     if (link !== ui.links) return 'The pedal was connected again meanwhile, so nothing was sent.';
     if (!state.protocol.metadataLoaded) return LISTS_UNREAD;
     if (!NanoLive.positionsKnown()) return POSITIONS_UNKNOWN;
+    if (ui.presetUnknown) return ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN;
     return NanoLive.presetToken() === null ? presetUnread() : '';
   }
   // The footswitches' presets, for whoever shows or answers with them.
-  const FOOTSWITCHES_UNKNOWN = 'Which presets the footswitches load is not known: the pedal did not confirm an assignment. Click Refresh to read it again.';
+  const FOOTSWITCHES_UNKNOWN = 'Which presets the footswitches load is not known until the pedal was read again. Wait a moment, or click Refresh.';
   const footswitchesUnread = () => pedalUnread() || (ui.slotsLost ? FOOTSWITCHES_UNKNOWN : '');
   function refuseUnread(link) {
     const why = pedalUnread(link);
@@ -294,6 +295,7 @@
   }
   NanoLive.hooks.positions = () => { ui.sideSig = ''; render(); };
   NanoLive.hooks.moving = () => ui.presetReorderBusy;
+  NanoLive.hooks.moved = () => { dropTempoEdits(); beginExpressionBoundary(); ui.presetUnknown = ui.slotsLost = true; ui.sideSig = ''; render(); };
   NanoLive.hooks.listMissing = () => toast('The preset list could not be read again. Click Refresh to try again.');
   const presetEmpty = (n) => state.emptyPresets.has(n);   // by the pedal's own list, never by the name: a preset can be called "Empty"
   const captureSlotCount = () => Math.max(25, ...state.captureNames.keys());
@@ -571,7 +573,7 @@
   async function doSave(sound = currentSound()) {
     const no = (text) => { toast(text); render(); return { ok: false, text }; };
     if (!state.connected) return no('Connect your Nano Cortex to save');
-    if (ui.presetUnknown) return no(PRESET_UNKNOWN);
+    if (ui.presetUnknown) return no(ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN);
     if (pedalUnread() === POSITIONS_UNKNOWN && !ui.presetReorderBusy) await refuseStart({ ask: false });
     if (pedalUnread()) return no(pedalUnread());   // the save carries the preset's name
     if (!NanoLive.presetSettled()) return no(presetUnread());
@@ -1927,9 +1929,8 @@
   };
   NanoLive.hooks.expressionMoved = () => ui.expressionLocalOverrides.clear();
   NanoLive.hooks.stateRead = () => {
-    // Asked for after the assignment went out, and not mixed up with another answer (fxReads counts both).
-    if (ui.slotsLost && !fxReads.owed && fxReads.known === fxReads.change) { ui.slotsLost = false; ui.sideSig = ''; render(); }
-    if (ui.presetUnknown) { ui.presetUnknown = false; ui.sideSig = ''; render(); }
+    // Asked for after the assignment or the move went out, and not mixed up with another answer (fxReads counts both).
+    if ((ui.slotsLost || ui.presetUnknown) && !fxReads.owed && fxReads.known === fxReads.change) { ui.slotsLost = ui.presetUnknown = false; ui.sideSig = ''; render(); }
     // A pedal metronome setting that waited for this preset's tempo (taken from the same read, a moment later).
     if (scr.later && NanoLive.presetSettled()) setTimeout(() => {
       if (!scr.later) return;
@@ -4232,18 +4233,19 @@
     state.protocol.metadataLoaded = false;
     await syncMetadataAndState();
     const listed = await waitUntil(() => !state.connected || state.protocol.metadataLoaded, REORDER_TIMEOUTS.list) && state.connected && state.protocol.metadataLoaded;
-    const read = await waitUntil(() => !state.connected || (NanoLive.stateReads > before && !state.protocol.presetLoad), REORDER_TIMEOUTS.state + 1000) &&
-      state.connected && NanoLive.stateReads > before;
+    const read = await waitUntil(() => !state.connected || (NanoLive.stateReads > before && !state.protocol.presetLoad && !ui.presetUnknown), REORDER_TIMEOUTS.state + 1000) &&
+      state.connected && NanoLive.stateReads > before && !ui.presetUnknown;
     if (!read && state.stateMode === 'current' && !state.stateBytes.length) state.stateMode = 'idle';
     return { listed: !!listed, read: !!read };
   }
 
-  // Without a state read after a move the editor doesn't know which preset the pedal is on (a move can shift it), so
+  // From a move on (it can shift the loaded preset and the footswitches) the editor doesn't know which preset the pedal is
+  // on until a state that was asked for after it was read. The list, which comes first, doesn't tell. So
   // Save, Save as, Discard and Rename stay off until a read succeeds (Refresh, a preset switch, reconnecting).
   const PRESET_UNKNOWN = 'The editor doesn’t know which preset the pedal is on. Refresh (or pick a preset) to read it again.';
   function presetUnknownRefuses() {
     if (!ui.presetUnknown) return false;
-    toast(PRESET_UNKNOWN);
+    toast(ui.presetReorderBusy ? MOVING : PRESET_UNKNOWN);
     return true;
   }
 
@@ -4272,7 +4274,7 @@
       // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
       const { listed, read } = await rereadPresetsAfterMove();
       log('Preset reorder read-back: list=' + listed + ', state=' + read);
-      if (!read) { ui.presetUnknown = true; render(); }
+      if (!read) render();
       if (!ackOk) {
         toast('The pedal did not confirm the move. ' + (listed ? 'The list shows its order as it is now.' : 'Its order could not be read either: Refresh to see it.') + (read ? '' : ' ' + PRESET_UNKNOWN));
         return false;

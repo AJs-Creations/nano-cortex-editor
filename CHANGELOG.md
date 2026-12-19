@@ -51,7 +51,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **Moving, renaming, deleting and Save as:** the editor reads the preset list again after each of them, in the background.
   Until it has come, nothing that depends on it starts, and AI assistants are told that the list is not known. Before,
   Save as during a move could offer the place of the moved preset as free and save over it without a warning. A deleted
-  preset is free only once the pedal lists it as empty.
+  preset is free only once the pedal lists it as empty. When the loaded preset itself is moved, Save waits until the pedal
+  has said which number it has now; before, it could go to the old number, over another preset.
 - **Reconnecting:** nothing of the last connection is used on the next one, which may be another pedal or hold edits made on
   it meanwhile. Until the current preset has been read, the editor changes nothing on the pedal, also no preset. Save, Save
   as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
