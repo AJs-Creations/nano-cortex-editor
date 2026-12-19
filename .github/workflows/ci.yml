@@ -59,7 +59,7 @@ jobs:
 
   ux-test:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45   # it takes up to 30 on GitHub's macOS machines
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
