@@ -761,7 +761,10 @@ const fxReads = {
         if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
       },
       askAgain() {
-        if (!state.connected || !fxReads.again || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
+        if (!state.connected || !fxReads.again || state.presetLoadTimer) return;   // (a preset load asks itself)
+        const { asked } = fxReads.kinds.state;
+        if (asked.length && !fxReads.needsLists()) return;   // (its answer, or Refresh, goes on from there)
+        if (!asked.length && fxReads.kinds.lists.asked.length && !fxReads.overdue('lists')) return;
         if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
         state.feBytes = [];   // (an answer nobody waited for ended up here)
         requestCurrentPresetState();

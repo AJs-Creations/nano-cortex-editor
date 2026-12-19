@@ -34,7 +34,8 @@ function check(name, ok, detail = '') {
 // macOS VMs are several times slower than a desktop Mac and stall now and then, so the bound is generous.
 const TIMEOUT = Number(process.env.UX_TIMEOUT) || 5000;
 // Polls `cond` (an async function, or page JS as a string) until it is truthy; returns its last value.
-async function waitFor(cond, { timeout = TIMEOUT, interval = 20 } = {}) {
+async function waitFor(cond, opts = {}) {   // opts: { timeout, interval }, or the timeout alone
+  const { timeout = TIMEOUT, interval = 20 } = typeof opts === 'number' ? { timeout: opts } : opts;
   const t0 = Date.now();
   for (;;) {
     const v = await (typeof cond === 'string' ? js(cond) : cond());
@@ -160,6 +161,8 @@ const txCount = () => js('__ui.logSeq');
 const lastTx = () => js('(__ui.logs.filter(l => l.cls === "tx").slice(-1)[0] || {}).text || ""');
 const txSince = async (n) => js(`__ui.logs.filter(l => l.cls === "tx" && l.seq > ${n}).map(l => l.text)`);
 const lastTxSeq = () => js('(__ui.logs.filter(l => l.cls === "tx").slice(-1)[0] || { seq: 0 }).seq');
+// Nothing is being read either: a preset move starts only then (the editor says so otherwise).
+const readsIdle = () => waitFor('state.stateMode === "idle" && !state.protocol.presetLoad && !state.presetLoadTimer && !state.pendingParamBlock && !state.paramRefreshQueue.length && !gattWriteQueue.length && !gattWritePumpRunning && !(fxReads.again && !fxReads.owed) && !NanoLive.readingList', { timeout: 10000 });
 // The core's GATT write queue is empty and no FX parameter read is in flight.
 const writesIdle = () => js('gattWriteQueue.length === 0 && !gattWritePumpRunning && !state.pendingParamBlock && !state.paramRefreshQueue.length');
 // Waits until the writes have stopped: the queue is idle and no packet went out for `quiet` ms.
@@ -1201,7 +1204,7 @@ async function run() {
     await js('__demo.hooks.dropStateReads = false; __reorderTimeouts.state = 6000; void NanoLive.readCurrentState(); 0');
     await waitFor('!__ui.presetUnknown && !__ui.slotsLost');
     check('… once the state was read, they are known again: the preset is where it was moved to', (await js('state.selectedPreset')) === 25 && (await js('__agent.run("list_presets", {}, "Test")')).result.current === 25 && (await js('__nanoAgentUI.pedalUnread()')) === '', JSON.stringify([await js('state.selectedPreset'), await js('__nanoAgentUI.pedalUnread()')]));
-    await js(`state.presetDirty = false; __movePresetOrder(24, ${here - 1})`); await settle();
+    await readsIdle(); await js(`state.presetDirty = false; __movePresetOrder(24, ${here - 1})`); await settle();
     check('… (moved back, with the footswitches)', (await js('state.selectedPreset')) === here && (await js('JSON.stringify(state.presetSlots)')) === slotsAt, JSON.stringify([await js('state.selectedPreset'), await js('state.presetSlots'), slotsAt]));
 
     // A rename is done at once; the list is read in the background. Here it does not come at first.
@@ -1246,11 +1249,11 @@ async function run() {
     const waits = [await changed(), await isKnown()]; await js('__demo.hooks.dropListReads = false'); await waitFor(async () => (await changed()).length > 0, 6000); await settle();
     check('a row clicked while the list is read again after a rename loads its preset once the list is there', waits[0].length === 0 && waits[1] === false && (await changed()).join() === 'TX Preset change 12' && (await js('state.selectedPreset')) === 12, JSON.stringify([waits, await changed()]));
     // (What a delayed arrow key or an open question holds: the row as it was then.)
-    await js(`state.presetDirty = false; window.__then = document.querySelector('.preset-row[data-n="21"]').seen; 0`); await js('__movePresetOrder(20, 21)'); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList'); await settle(); m = await mark();
+    await js(`state.presetDirty = false; window.__then = document.querySelector('.preset-row[data-n="21"]').seen; 0`); await readsIdle(); await js('__movePresetOrder(20, 21)'); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList'); await settle(); m = await mark();
     await js('state.presetDirty = false; toast("-"); __nanoAgentUI.goToPreset(21, window.__then)'); await settle();
     const refusedRow = [await changed(), await unread()]; await row(21); await waitFor(async () => (await changed()).length > 0); await settle();
     check('… and none after a move, when another preset of the same name is there by then; chosen again, it loads', refusedRow[0].length === 0 && /^Preset 21 is another one now/.test(refusedRow[1]) && (await changed()).join() === 'TX Preset change 21', JSON.stringify([refusedRow, await changed()]));
-    await js('delete window.__then; state.presetDirty = false; __movePresetOrder(21, 20)'); await waitFor('!__ui.presetReorderBusy && NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
+    await readsIdle(); await js('delete window.__then; state.presetDirty = false; __movePresetOrder(21, 20)'); await waitFor('!__ui.presetReorderBusy && NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
     await js(`NanoLive.hooks.listQuietMs = ${quietMs}`);
     for (const [i, name] of twins.entries()) { await js(`renamePresetTo(${21 + i}, ${JSON.stringify(name)})`); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); }
 
@@ -4009,15 +4012,15 @@ async function run() {
         const unread = () => js('__nanoAgentUI.pedalUnread()'), idle = () => waitFor('!state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning');
         const start = async (k) => {
           await js('window.__waits = { ...__reorderTimeouts }; Object.assign(__reorderTimeouts, { list: 900, state: 300 }); 0');
-          await join(k); await send(whole('U', 1)); await waitFor(() => wrote(k, STATE)); await send(stateOn(1)); await waitFor(() => wrote(k, READ)); await settle();
-          await js('state.libraryRx = null; clearTimeout(state.libraryTimer); state.presetDirty = false; toast("-"); window.__moved = __movePresetOrder(4, 9); 0');
+          await join(k); await send(whole('U', 1)); await waitFor(() => wrote(k, STATE)); await js('state.library.requested = true; 0'); await send(stateOn(1)); await waitFor(() => wrote(k, READ)); await readsIdle(); await settle();
+          await js('state.presetDirty = false; toast("-"); window.__moved = __movePresetOrder(4, 9); 0');
           await waitFor(() => wrote(k, MOVE)); const at = await sent(k);
           await js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 4, 0x20, 9, 0x28, 1], 144).buffer } } })`);
           await waitFor(async () => (await from(k, at)).some(w => /^06 C0 08 03 01/.test(w)));
           return at;
         };
         const answer = async (k, at, what) => {   // the answer to the request that was written last
-          await waitFor(async () => (await from(k, at)).some(w => / 01 00 00 00$/.test(w)), 6000);
+          await waitFor(async () => (await from(k, at)).some(w => / 01 00 00 00$/.test(w)), { timeout: 6000 });
           const asked = (await from(k, at)).filter(w => / 01 00 00 00$/.test(w)).pop();
           await send(/^06/.test(asked) ? whole('U', what, after) : stateOn(what)); await idle(); await settle();
         };
@@ -4033,10 +4036,11 @@ async function run() {
         await js('__ui.answerMissingMs = 500; __ui.selected = "pre1"; render()'); await frame();
         const said = await js('[document.getElementById("linkNotice").hidden, document.getElementById("linkNotice").textContent, document.querySelector(".fx-read-status")?.textContent || ""]');
         check('… and the editor says so and offers to connect again', said[0] === false && /effect values can’t be read until you connect again\.Connect again$/.test(said[1]) && /can’t be read on this connection/.test(said[2]), JSON.stringify(said));
-        // It comes after all, from before the move, while a newer one is waited for.
-        at = await sent('fakeU'); await js('setAmpKnob("gain", 60); state.selectedPreset === 1 && writeC304("Assign", __footswitchFrame("b2", 7)); 0'); await waitFor(async () => (await from('fakeU', at)).some(w => /^0[6C] C0 08 03/.test(w)), 6000);
+        // After an assignment the state is asked for by the editor itself. The lost answer comes after all then, from before the move.
+        at = await sent('fakeU'); await js('setAmpKnob("gain", 60); state.selectedPreset === 1 && writeC304("Assign", __footswitchFrame("b2", 7)); 0'); const asksItself = await waitFor(async () => (await from('fakeU', at)).some(w => /^06 C0 08 03 01/.test(w)), { timeout: 6000 });
+        check('… after an assignment the editor asks for the state by itself, also while the lost answer is missing', Boolean(asksItself), JSON.stringify(await from('fakeU', at)));
         await send(stateOn(9)); const old = await js('[state.selectedPreset, fxReads.owed]');
-        await answer('fakeU', at, 1); await sleep(400); at = (await sent('fakeU')) - 1; await answer('fakeU', at, 1); await waitFor(async () => (await wrote('fakeU', READ)) > reads, 4000);
+        await answer('fakeU', at, 1); await sleep(400); at = (await sent('fakeU')) - 1; await answer('fakeU', at, 1); await waitFor(async () => (await wrote('fakeU', READ)) > reads, { timeout: 6000 });
         check('… the late answer itself is not taken over, and once all are in, the values are read again', old[0] === 1 && (await js('[state.selectedPreset, fxReads.owed].join()')) === '1,0' && (await wrote('fakeU', READ)) > reads && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([old, await js('[state.selectedPreset, fxReads.owed]'), reads, await wrote('fakeU', READ)]));
         await leave('fakeU');
         // The list is the one that gets lost; the state comes.
