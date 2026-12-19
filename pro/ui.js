@@ -1721,7 +1721,8 @@
   // state: closed | opening | open. pedalBpm / pedalGlobal: what the pedal has; global: the mode to write.
   var scr = { state: 'closed', want: null, openTimer: null, sendTimer: null, closeTimer: null, readTimer: null, lastSentAt: 0,
     held: false, later: false, closeWhenOpen: false, opened: null, openResolve: null, link: null,
-    pedalBpm: null, pedalGlobal: false, global: false, extClock: false };
+    pedalBpm: null, pedalGlobal: false, global: false, extClock: false,
+    closeWrite: null, closedAt: 0, readSince: 0 };   // readSince: when the state answer read now was asked for, or earlier
   const TEMPO_GAP = 120, TEMPO_OPEN_WAIT = 300, TEMPO_REREAD = 300;
   const modeName = (g) => (g ? 'global' : 'preset');
   // A new connection (or a demo restart) starts with the screen closed.
@@ -1729,6 +1730,7 @@
   function resetScreen() {
     for (const t of ['openTimer', 'sendTimer', 'closeTimer', 'readTimer']) { clearTimeout(scr[t]); scr[t] = null; }
     scr.state = 'closed'; scr.want = null; scr.closeWhenOpen = false; scr.later = false; scr.openWrite = null;
+    scr.closeWrite = null; scr.closedAt = 0;
     NanoLive.edits.done('tempo');
     const r = scr.openResolve; scr.openResolve = null; scr.opened = null; if (r) r();
   }
@@ -1794,7 +1796,10 @@
     writeTempoNow();
     scr.state = 'closed'; scr.openWrite = null;
     if (!state.connected) return;
-    writeC304('Tempo screen close', tempoCloseFrame(), 'tempo23-close');
+    // A state asked for before the pedal took this still says "open". Until then, none asked for is later.
+    scr.closedAt = Infinity;
+    const closing = scr.closeWrite = writeC304('Tempo screen close', tempoCloseFrame(), 'tempo23-close');
+    void closing.then(() => { if (scr.closeWrite === closing) scr.closedAt = Date.now(); });
     if (reread) scr.readTimer = setTimeout(() => { scr.readTimer = null; if (state.connected && scr.state === 'closed') requestCurrentPresetState(); }, TEMPO_REREAD);
   }
   // A preset change: pending tempo writes belong to the old preset. Drop them and close the screen (no state read:
@@ -1808,6 +1813,9 @@
     if (scr.state === 'open') closeScreen({ reread: false });
     else if (scr.state === 'opening') scr.closeWhenOpen = true;
   }
+  // An answer doesn't say which request it is for: it may be the oldest one's that is still to come (`at`).
+  const coreAnswered = fxReads.answered;
+  fxReads.answered = (kind = 'state', ...rest) => { scr.readSince = fxReads.kinds[kind].at; return coreAnswered(kind, ...rest); };
   // What a preset change (here or on the pedal) ends: everything begun for the last preset's tempo.
   function dropTempoEdits() {
     cancelTempoCommit();
@@ -1937,11 +1945,12 @@
       scr.extClock = Boolean(num(61));
       if (!busy) scr.global = scr.pedalGlobal = Boolean(num(55));
       // 60 tempoScreenActive: with no write in flight, the pedal's word on the screen wins (closed: the next write
-      // opens it again first; open: the next write needs no open).
+      // opens it again first; open: the next write needs no open). An "open" from before the last close isn't believed:
+      // the pedal would ignore the next tempo. Opening a screen that is open does no harm.
       if (!busy && !scr.readTimer) {
         const open = Boolean(num(60));
         if (!open && scr.state === 'open') { clearTimeout(scr.closeTimer); scr.closeTimer = null; scr.state = 'closed'; log('Tempo screen: the pedal reports it closed'); }
-        else if (open && scr.state === 'closed') { scr.state = 'open'; log('Tempo screen: the pedal reports it open'); }
+        else if (open && scr.state === 'closed' && scr.readSince > scr.closedAt) { scr.state = 'open'; log('Tempo screen: the pedal reports it open'); }
       }
       if (e && e.wire === 5 && !busy) {
         const v = f32(e.raw);
@@ -6897,15 +6906,15 @@
     // reportTempo() sends the state-dump fields after changing them.
     let screenOpen = false, globalTempo = 120, pedalMetro = { volume: 0, muted: true, timeSig: 2, note: 0, sound: 0 };
     const tempoNow = () => (hooks.globalTempo ? globalTempo : tempoRun);
-    const tempoDump = () => [0xB8, 0x03, hooks.globalTempo ? 1 : 0, 0xC5, 0x03, ...float32LE(tempoNow()), ...(screenOpen ? [0xE0, 0x03, 0x01] : []), 0xE8, 0x03, hooks.midiClock ? 1 : 0];
-    function reportTempo() { tempoFromDump(parseProtoFields(tempoDump())); }
+    const tempoDump = (open) => [0xB8, 0x03, hooks.globalTempo ? 1 : 0, 0xC5, 0x03, ...float32LE(tempoNow()), ...(open ? [0xE0, 0x03, 0x01] : []), 0xE8, 0x03, hooks.midiClock ? 1 : 0];
+    function reportTempo(open = screenOpen) { tempoFromDump(parseProtoFields(tempoDump(open))); }
     function tempoScreen23(f) {
       const num = (n) => (f[n] && f[n][0] && f[n][0].wire === 0 ? f[n][0].value : null);
       if (num(3) !== 1) { screenOpen = false; return; }
       // Every 3:1 frame replaces the metronome with fields 7–11; a missing field falls back to its protocol default
       // (the real pedal, 2026-11-18: a tempo frame without them reset the subdivision to 1/4).
       pedalMetro = { volume: f[7] && f[7][0] && f[7][0].wire === 5 ? f32(f[7][0].raw) : 0, muted: num(8) === 1, timeSig: num(9) || 0, note: num(10) || 0, sound: num(11) || 0 };
-      if (!screenOpen) { screenOpen = true; notify(buildFrame([0x08, 0x01, 0x18, 0x01, 0x2D, ...float32LE(tempoNow())], TEMPO_MSG)); return; }
+      if (!screenOpen) { screenOpen = true; if (hooks.openReply !== 'lost') notify(buildFrame([0x08, 0x01, 0x18, 0x01, 0x2D, ...float32LE(tempoNow())], TEMPO_MSG)); return; }
       hooks.globalTempo = num(4) === 1;
       if (!f[5] || !f[5][0] || f[5][0].wire !== 5 || hooks.midiClock) return;
       const v = clamp(f32(f[5][0].raw), 40, 240);
@@ -6965,7 +6974,7 @@
     const reply = (frame) => setTimeout(() => handleTypedMessage(frame), 30);
     const notify = (frame) => setTimeout(() => window.onC305({ target: { value: { buffer: frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) } } }), 30);
     const reassemble = NanoTransfer.makeReassembler();
-    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, saveReply, deleteReplyDelay, moveReplyDelay, dropStateReads, quiet115, writeDelay, refuseWrite, cabReplies
+    const hooks = {};   // test hooks (window.__demo.hooks): refuseStop, stopDelay, saveReply, deleteReplyDelay, moveReplyDelay, dropStateReads, stateDelay, openReply, quiet115, writeDelay, refuseWrite, cabReplies
     // A capture audition on the (demo) pedal. While it plays, a state read reports the previewed capture as the current
     // one, as the pedal does; after the stop the next read reports the preset's own capture again.
     const audition = { capture: '', presetCapture: null };
@@ -7028,6 +7037,7 @@
       if (type === 1 && !stateAsked) setTimeout(() => fxReads.answered('lists'), 20);
       if (stateAsked && hooks.dropStateReads) unanswered++;
       else if (stateAsked) {
+        const screenThen = screenOpen;   // the answer tells what was when it was asked for, however late it comes
         setTimeout(() => {
           if (state.stateMode === 'current') state.stateMode = 'idle';
           state.protocol.presetLoad = false;
@@ -7041,10 +7051,10 @@
           fxReads.answered(withLists ? 'lists' : 'state');
           fxStateRead();
           NanoLive.noteStateRead({ tempo: false });
-          if (fwAtLeast23()) reportTempo();   // 55 / 56 / 61, as the pedal's dump carries them
+          if (fwAtLeast23()) reportTempo(screenThen);   // 55 / 56 / 61, as the pedal's dump carries them
           else tempoFromDump(parseProtoFields([0xC5, 0x03, ...float32LE(tempoBuf)]));   // 56: the stored one
           render();
-        }, 20);
+        }, hooks.stateDelay || 20);
       }
       const turned = fxReads.switchOf(bytes);
       if (turned) fx.on[turned.key] = turned.on;
@@ -7396,7 +7406,7 @@
     const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };
     const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
     return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
-      reportTempo: () => { state.stateAskedAt = Date.now(); reportTempo(); },   // a whole read: asked for and answered
+      reportTempo: () => { state.stateAskedAt = scr.readSince = Date.now(); reportTempo(); },   // a whole read: asked for and answered
       setScreen: (open) => { screenOpen = Boolean(open); }, get pedalTempo() { return { open: screenOpen, global: Boolean(hooks.globalTempo), globalTempo, clock: Boolean(hooks.midiClock), now: tempoNow(), metro: pedalMetro }; } };
   })();
   window.__demo = demo;

@@ -4655,9 +4655,10 @@ async function run() {
     const own = await js('state.presetTempo');
     await js('__demo.hooks.dropStateReads = true');
     await before();
-    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+    // (counted from the change itself: what the drag wrote until then is right)
+    const m = await js(`(() => { const m = (__ui.logs.slice(-1)[0] || { seq: 0 }).seq; ${devicePreset(to)}; return m; })()`);
     const sent = async () => tempoFrames(await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`));
-    await js(devicePreset(to)); await waitFor(() => js('state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning'));
+    await waitFor(() => js('state.protocol.presetLoad && !state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning'));
     await unread();
     await js(`(() => { ${gateState(to, 158)} })()`); await frame();
     const read = await js('state.presetTempo');
@@ -5049,6 +5050,42 @@ async function run() {
     const q = await tempoRace({ unread: () => js('__pedalMetro.set({ volume: -3 }); 0') });
     check('2.3.0: a pedal metronome setting changed before the new preset was read goes out after it, with its tempo', q.read === 120 && q.now === 120 && q.sent.length >= 1 && q.sent.every(t => /^TX Tempo 120 BPM/.test(t)) && /on|off/.test(q.sent[0]) && /-3\.0 dB|metronome off/.test(q.sent.at(-1)), JSON.stringify(q));
     await js(`__pedalMetro.set({ volume: ${pmc.vol} }); 0`); await sleep(1000); await settle();
+    // A state asked for just before the screen is closed still says that it is open. Believed, the next tempo would go out
+    // without opening the screen, and the pedal ignores that one.
+    const crossed = async (name, begin) => {
+      await js(`selectPreset(4).then(() => __demo.load(4))`); await loaded(); await settle({ quiet: 700 }); await cleanSlate(); await frame();
+      const m = await mark();
+      await begin();
+      const all = await txWait(m, closed), asked = all.findIndex(t => /^TX Current preset state request/.test(t)), close = all.findIndex(t => t.endsWith(closeHex));
+      await waitFor(() => js('__crossed')); await frame();
+      const screen = await js('__tempo.screen.state'), b = await fieldTempo(), n = await mark();
+      await js('__demo.hooks.stateDelay = 0; __demo.hooks.openReply = ""');
+      await click('[data-fk="tempo-up"]');
+      const t = t23(await txWait(n, closed)), now = await js('__demo.pedalTempo.now');
+      check('2.3.0: ' + name, asked >= 0 && asked < close && screen === 'closed' && JSON.stringify(t) === JSON.stringify([tempoHex23(b), tempoHex23(b + 1), closeHex]) && now === b + 1, JSON.stringify({ asked, close, screen, b, t, now }));
+      await settle({ quiet: 700 });
+    };
+    // (__crossed: the first state answer after this came)
+    const watchAnswer = `window.__crossed = false; { const was = fxReads.answered; fxReads.answered = (...a) => { fxReads.answered = was; setTimeout(() => { __crossed = true; }, 0); return was(...a); }; }`;
+    await crossed('a tempo screen that another preset closes while it opens is not taken for open from the answer asked for before', () =>
+      js(`${watchAnswer} __demo.hooks.openReply = 'lost'; __demo.hooks.stateDelay = 600; __tempo.commit(93); ${devicePreset(7)}; 0`));
+    await crossed('… nor one that closes by itself just after a state was asked for', async () => {
+      await js('__demo.hooks.stateDelay = 600; __tempo.live(93); 0'); await waitFor('__tempo.screen.state === "open" && !__tempo.screen.want');
+      await js(`${watchAnswer} requestCurrentPresetState(); __tempo.flush(); 0`);
+    });
+    // Asked for after the close, the same answer is right (the screen is opened on the pedal, say). The next tempo goes out at
+    // once then. Behind an opening that the pedal doesn't answer, it would go out 300 ms later, into a preset that a
+    // footswitch has loaded meanwhile and that the editor hasn't heard of yet.
+    await js('__tempo.live(97); 0'); await waitFor('__tempo.screen.state === "open" && !__tempo.screen.want');
+    await js(devicePreset(7)); await loaded(); await settle({ quiet: 700 });
+    const shut = await js('__tempo.screen.state');
+    await js('__demo.setScreen(true); requestCurrentPresetState(); 0'); await loaded(); await waitFor('__tempo.screen.state === "open"', 2000);
+    const opened = await js('__tempo.screen.state'), m = await mark();
+    await js('__tempo.live(151); 0'); await sleep(260);
+    const before = t23(await txWait(m, (tx) => t23(tx).length > 0)), pressed = await mark();
+    await sleep(80); await js(devicePreset(10)); await loaded(); await settle({ quiet: 700 });
+    const late = t23(await txWait(pressed, closed));
+    check('2.3.0: a screen that is open after a load is taken for open, and a tempo set just before a footswitch is pressed does not go to the next preset', shut === 'closed' && opened === 'open' && JSON.stringify(before) === JSON.stringify([tempoHex23(151)]) && JSON.stringify(late) === JSON.stringify([closeHex]), JSON.stringify({ shut, opened, before, late }));
     await js(`selectPreset(${origin}).then(() => __demo.load(${origin}))`); await loaded(); await settle(); await cleanSlate(); await frame();
   }
   // Save flushes pending tempo writes and closes before the save frame.
