@@ -446,6 +446,21 @@ read) and the state. The pedal sent 115 dirty then clean around one move; the ed
 outstanding and takes the dirty state from the state read after it. Observed moves: 5 → 3 and 36 → 6. How footswitch
 assignments and the current preset follow a move is read from the pedal afterwards, not assumed.
 
+**Preset list entries** (field 18 of the metadata reply, always 64, the same form on 2.2.1 and 2.3.0; two real lists,
+2026-12-18). An empty preset is exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. One in use has 1 name,
+4 author, 5 capture slot from 0, 6 cab slot from 1 (−1: straight from the library), 7 capture name, 8 its hash, 9 cab name,
+10 `name/mic/position − 1`; without a capture and a cab 5–10 are left out, so a named preset can be as short as an empty one.
+The editor counts a preset as free only when its entry is those eight bytes (`state.emptyPresets`,
+`editor/patches/0004-empty-presets.patch`), never by its name. An entry that can't be read keeps its place and counts as used.
+Empty does not mean a blank sound: an emptied preset can still load the names of an old capture and cab, bypassed (seen on a
+pedal, 2026-12-18). It is free to offer, but don't call it blank.
+
+The lists and the state come in answers of the same type (2), and an answer doesn't say which request it is for. The lists are
+taken only from a whole answer: 64 preset entries, the captures, the cabs and the type at the end
+(`editor/patches/0005-lists-from-their-answer.patch`). Anything else leaves the old ones, and the user is told.
+After a move, a rename, a delete or a Save as into another preset, the editor asks for the lists again. An answer to a request
+sent before the change does not count: answers come in the order of the requests.
+
 What the editor checks (from the contributor's spec): a 158 carries the exact index and name type 77 listed, in
 field 3 or 4 by kind, and never comes with a 78, 80 or a save; the stop sends 148 and accepts only a 149 with the same
 transaction and status 1; the keep-alive runs only between an accepted 151/159 and a confirmed 149 (or a disconnect);
@@ -456,7 +471,20 @@ from the pedal, never an assumed one.
 
 The current-state response reports each FX slot's model and bypass state, but not the effect's parameter floats.
 Parameter values arrive through a separate refresh response. The editor requests those refreshes for active FX only;
-querying a bypassed block has been unstable on the Nano. Enabling a block triggers a readback.
+querying a bypassed block has crashed a Nano. Enabling a block triggers a readback.
+
+Each request (137) is checked right before it is written, in the one place every packet passes (`pumpGattWriteQueue`,
+`editor/patches/0003-effect-reads.patch`): it was not cancelled, the state of the loaded preset has been read, and the
+effect is on as the pedal has it (last switched, reported or read), which the screen can be ahead of. Otherwise it is
+dropped. The reply (138) does not say which effect it is for. The editor therefore counts the 900 ms time-out from the
+write, and waits another 1.2 s before the next request; a reply later than that would still be taken for the next effect's.
+
+A state answer (type 2) does not say which request it is for either, so one that comes late could be taken for the newest
+request's, also when the same preset was loaded again with other effects on. The editor counts the type-1 requests it has
+written and the type-2 answers that came. While one is still to come it sends no 137. Once two were to come at the same
+time, none of them counts, whatever their order: when all are in, the state is asked for once more, and only that answer
+allows reads again. A new connection starts at zero. The pedal answered every one of 66 requests in the trace (`TRACE-2026-10-09.md` §2.2). If one answer never came, the values
+would stay unread until the next connection.
 
 The editor caches complete readbacks (and imported parameter values) locally by device, preset, slot and model. This
 cache is only a display fallback: a bypassed block shows cached values with a stale-data note, and a missing cache is
