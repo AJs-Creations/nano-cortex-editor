@@ -4035,7 +4035,7 @@ async function run() {
       const lists = (tag, odd = {}) => [...Array.from({ length: 25 }, (_, i) => len(17, len(2, str(tag + ' cap ' + (i + 1))))).flat(),
         ...Array.from({ length: 64 }, (_, i) => odd[i + 1] || len(18, i >= 40 ? EMPTY : [...len(1, str(tag + ' sound ' + (i + 1))), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])])).flat(),
         ...Array.from({ length: 5 }, (_, i) => len(19, len(1, str(tag + ' cab ' + (i + 1))))).flat(), 2, 0, 0, 0];
-      const stateOf = (n, [a1, b1, a2, b2]) => [...num(1, 1), ...num(3, 127), ...num(9, 1), ...num(11, 1), ...num(12, 1), ...num(13, n - 1), ...num(14, a1 - 1), ...num(15, b1 - 1), ...num(38, a2 - 1), ...num(39, b2 - 1), ...len(31, [1, 1, 1, 1, 1]), 2, 0, 0, 0];
+      const stateOf = (n, [a1, b1, a2, b2]) => [...num(1, 1), ...num(3, 127), ...num(9, 1), ...num(11, 1), ...num(12, 1), ...num(13, n - 1), ...num(14, a1 - 1), ...num(15, b1 - 1), ...len(24, str('2.3.0')), ...len(31, [1, 1, 1, 1, 1]), ...num(38, a2 - 1), ...num(39, b2 - 1), 2, 0, 0, 0];
       const send = (b) => js(`(() => { const b = ${JSON.stringify(b)}, rx = (d) => window.onC305({ target: { value: { buffer: Uint8Array.from(d).buffer } } });
         const size = Math.min(240, Math.ceil(b.length / 2)); for (let i = 0; i < b.length; i += size) { const p = b.slice(i, i + size), last = i + size >= b.length; rx([last ? p.length : 0xFE, (i ? 0 : 0x40) | (last ? 0x80 : 0), ...p]); } })()`);
       const wrote = (k, re) => js(`${k}.writes.filter(x => ${re}.test(x)).length`);
@@ -4045,6 +4045,78 @@ async function run() {
       const join = async (k) => { await js(`window.${k} = __fakePedal(); __bt.offer(${k}); 0`); await waitFor('!__ui.connecting && !state.connected && !!document.querySelector(\'[data-fk="veil-connect"]\')'); await frame(); await js('document.querySelector(\'[data-fk="veil-connect"]\').click()'); await waitFor(`state.connected && state.device === ${k}.device`); await waitFor(() => wrote(k, LISTS)); };
       const leave = async (k) => { await js(`${k}.device.gatt.disconnect()`); await waitFor('!state.connected'); await frame(); };
 
+      // One answer that never comes. The page counts here as it does with a pedal; nothing is taken back, as the demo pedal does.
+      // The list is in order from 1, the preset 5 is moved to 10 with 1 loaded.
+      const answersMissing = async () => {
+        const on = len(31, [0, 1, 1, 1, 1]), green = num(48, 27);   // Pre FX 1 is on, with an effect that has values to read
+        const stateOn = (n) => { const s = stateOf(n, [3, 4, 5, 6]), off = len(31, [1, 1, 1, 1, 1]).join(), at = s.findIndex((_, i) => s.slice(i, i + on.length).join() === off); return [...s.slice(0, at), ...on, ...s.slice(at + on.length, -4), ...green, 2, 0, 0, 0]; };
+        const whole = (tag, n, odd) => [...lists(tag, odd).slice(0, -4), ...stateOn(n)];   // the lists come with the state
+        const MOVE = '/ 8F 00 00 00$/', READ = '/ 89 00 00 00$/', sent = (k) => js(`${k}.writes.length`), from = (k, at) => js(`${k}.writes.slice(${at})`);
+        const moved = [...Array.from({ length: 64 }, (_, i) => i + 1)], order = moved.slice(); order.splice(4, 1); order.splice(9, 0, 5);
+        const after = Object.fromEntries(order.slice(0, 40).map((n, i) => [i + 1, len(18, n > 40 ? EMPTY : [...len(1, str('U sound ' + n)), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])])]));
+        const unread = () => js('__nanoAgentUI.pedalUnread()'), idle = () => waitFor('!state.presetLoadTimer && gattWriteQueue.length === 0 && !gattWritePumpRunning');
+        const start = async (k) => {
+          await js('window.__waits = { ...__reorderTimeouts }; Object.assign(__reorderTimeouts, { list: 900, state: 300 }); 0');
+          await join(k); await send(whole('U', 1)); await waitFor(() => wrote(k, STATE)); await send(stateOn(1)); await waitFor(() => wrote(k, READ)); await settle();
+          await js('state.libraryRx = null; clearTimeout(state.libraryTimer); state.presetDirty = false; toast("-"); window.__moved = __movePresetOrder(4, 9); 0');
+          await waitFor(() => wrote(k, MOVE)); const at = await sent(k);
+          await js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 4, 0x20, 9, 0x28, 1], 144).buffer } } })`);
+          await waitFor(async () => (await from(k, at)).some(w => /^06 C0 08 03 01/.test(w)));
+          return at;
+        };
+        const answer = async (k, at, what) => {   // the answer to the request that was written last
+          await waitFor(async () => (await from(k, at)).some(w => / 01 00 00 00$/.test(w)), 6000);
+          const asked = (await from(k, at)).filter(w => / 01 00 00 00$/.test(w)).pop();
+          await send(/^06/.test(asked) ? whole('U', what, after) : stateOn(what)); await idle(); await settle();
+        };
+        // The state is the one that gets lost.
+        let at = await start('fakeU'); await send(whole('U', 1, after)); await waitFor(async () => (await from('fakeU', at)).some(w => /^0C C0 08 03 18 01/.test(w)));
+        await js('__moved'); const then = [await unread(), await js('state.presetNames.get(10)')]; await sleep(3100);
+        const reads = await wrote('fakeU', READ), tries = [];
+        for (let i = 0; i < 3 && (i === 0 || tries[i - 1]); i++) { at = await sent('fakeU'); await js('void refreshLists(); 0'); await answer('fakeU', at, 1); tries.push(await unread()); }
+        check('a state answer lost after a move: Refresh settles which preset is loaded all the same', /doesn’t know which preset/.test(then[0]) && then[1] === 'U sound 5' && tries[tries.length - 1] === '' && tries.length === 1 && (await js('JSON.stringify(Object.values(state.presetSlots))')) === '[2,3,4,5]', JSON.stringify([then, tries]));
+        await js('state.presetDirty = true; void __nanoAgentUI.doSave(); 0'); await waitFor(() => wrote('fakeU', SAVE)); at = await sent('fakeU'); await answer('fakeU', at, 1); await settle();
+        check('… and an edit can be saved, to the right preset', (await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))')).join().startsWith('13 C0 08 01 18 00 ') && (await js('document.getElementById("toast").textContent')) === 'Saved to preset 1, U sound 1', JSON.stringify([await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))'), await js('document.getElementById("toast").textContent')]));
+        check('… but no effect values are read while the lost answer may still come', (await wrote('fakeU', READ)) === reads, JSON.stringify([reads, await wrote('fakeU', READ)]));
+        await js('__ui.answerMissingMs = 500; __ui.selected = "pre1"; render()'); await frame();
+        const said = await js('[document.getElementById("linkNotice").hidden, document.getElementById("linkNotice").textContent, document.querySelector(".fx-read-status")?.textContent || ""]');
+        check('… and the editor says so and offers to connect again', said[0] === false && /effect values can’t be read until you connect again\.Connect again$/.test(said[1]) && /can’t be read on this connection/.test(said[2]), JSON.stringify(said));
+        // It comes after all, from before the move, while a newer one is waited for.
+        at = await sent('fakeU'); await js('setAmpKnob("gain", 60); state.selectedPreset === 1 && writeC304("Assign", __footswitchFrame("b2", 7)); 0'); await waitFor(async () => (await from('fakeU', at)).some(w => /^0[6C] C0 08 03/.test(w)), 6000);
+        await send(stateOn(9)); const old = await js('[state.selectedPreset, fxReads.owed]');
+        await answer('fakeU', at, 1); await sleep(400); at = (await sent('fakeU')) - 1; await answer('fakeU', at, 1); await waitFor(async () => (await wrote('fakeU', READ)) > reads, 4000);
+        check('… the late answer itself is not taken over, and once all are in, the values are read again', old[0] === 1 && (await js('[state.selectedPreset, fxReads.owed].join()')) === '1,0' && (await wrote('fakeU', READ)) > reads && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([old, await js('[state.selectedPreset, fxReads.owed]'), reads, await wrote('fakeU', READ)]));
+        await leave('fakeU');
+        // The list is the one that gets lost; the state comes.
+        at = await start('fakeV'); await waitFor(async () => (await from('fakeV', at)).some(w => /^0C C0 08 03 18 01/.test(w)), 9000); await send(stateOn(1)); await js('__moved'); await settle();
+        await js('NanoLive.hooks.listQuietMs = 300'); await waitFor('!NanoLive.readingList', 9000); await settle();
+        const stale = await js('[document.querySelector(\'.preset-row[data-n="9"] .t\').textContent, NanoLive.positionsKnown(), __ui.presetUnknown]');
+        const ways = {
+          'a row': 'document.querySelector(\'.preset-row[data-n="9"]\').click()', 'its menu': `document.querySelector('.preset-row[data-n="9"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ${ctxItem('Load')}.click()`,
+          'the footswitch strip': 'document.querySelector(\'[data-fk="fs-a1"]\').click()', 'its menu, a footswitch': `document.querySelector('.preset-row[data-n="9"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ${ctxItem('Assign to footswitch IA')}.click()`,
+          'the filter': 'document.getElementById("presetFilter").value = "U sound 9"; document.getElementById("presetFilter").dispatchEvent(new Event("input")); document.getElementById("presetFilter").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); document.getElementById("presetFilter").value = ""; document.getElementById("presetFilter").dispatchEvent(new Event("input"))',
+          'an arrow key in the list': 'document.getElementById("presetList").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }))',
+          'an arrow key': `document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", ${MOD === 'meta' ? 'metaKey' : 'ctrlKey'}: true, bubbles: true, cancelable: true }))`,
+        }, loads = {};
+        for (const [way, run] of Object.entries(ways)) { at = await sent('fakeV'); await js(`state.presetDirty = false; toast("-"); ${run}; 0`); await sleep(400); loads[way] = [(await from('fakeV', at)).filter(w => / 1D 00 00 00$/.test(w)).length, await js('document.getElementById("toast").textContent'), await js('state.selectedPreset')]; await js('document.querySelector(".ctx-bg")?.remove(); 0'); if (loads[way][0]) { await js('void requestCurrentPresetState(); 0'); await send(stateOn(1)); await settle(); } }
+        check('the list lost after a move: the old rows load and assign nothing', stale[0] === 'U sound 9' && stale[1] === false && stale[2] === false && Object.entries(loads).every(([way, r]) => r[0] === 0 && r[2] === 1 && /^The preset list (is being read again|has not been read)/.test(r[1])), JSON.stringify([stale, loads]));
+        at = await sent('fakeV'); await js('NanoLive.hooks.listQuietMs = 4000; void refreshLists(); 0'); await answer('fakeV', at, 1);
+        for (let i = 0; i < 3 && !(await js('NanoLive.positionsKnown()')); i++) { at = (await sent('fakeV')) - 1; await answer('fakeV', at, 1); }
+        await waitFor(async () => (await unread()) === '', 4000);
+        const back = [await unread(), await js('document.querySelector(\'.preset-row[data-n="9"] .t\').textContent')]; at = await sent('fakeV');
+        await js('state.presetDirty = false; document.querySelector(\'.preset-row[data-n="9"]\').click()'); await waitFor(async () => (await from('fakeV', at)).some(w => / 1D 00 00 00$/.test(w)));
+        check('… Refresh brings the new order, and with it Save and the rows', back[0] === '' && back[1] === 'U sound 10' && (await js('state.selectedPreset')) === 9, JSON.stringify(back));
+        await leave('fakeV');
+        // Both get lost: nothing asked for on this connection can be told from them.
+        at = await start('fakeW'); await waitFor(async () => (await from('fakeW', at)).some(w => /^0C C0 08 03 18 01/.test(w)), 9000); await js('__moved'); await sleep(3100);
+        at = await sent('fakeW'); await js('void refreshLists(); 0'); await answer('fakeW', at, 1); at = await sent('fakeW'); await sleep(3100); await js('render()'); await frame();
+        const lost = await js('[__nanoAgentUI.pedalUnread(), document.getElementById("linkNotice").hidden, document.getElementById("linkNotice").textContent]'), save = await js('__nanoAgentUI.doSave().then(r => r.text)');
+        check('the list and the state lost: the editor says that only a new connection helps', /Click Connect again\.$/.test(save) && lost[1] === false && /can’t save\. Connect again to go on\.Connect again$/.test(lost[2]), JSON.stringify([lost, save]));
+        await js('fakeW.writes.length = 0; document.getElementById("linkNoticeConnect").click()'); await waitFor(() => wrote('fakeW', LISTS), 6000); await send(whole('U', 1, after)); await waitFor(() => wrote('fakeW', STATE)); await send(stateOn(1)); await settle();
+        check('… and “Connect again” makes one, with everything known again', (await js('state.connected && fakeW.device.gatt.connected')) && (await unread()) === '' && (await js('fakeW.disconnects')) > 0 && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([await unread(), await js('fakeW.disconnects')]));
+        await leave('fakeW');
+        await js('Object.assign(__reorderTimeouts, __waits); delete __ui.answerMissingMs; delete window.__waits; delete window.__moved; delete window.fakeU; delete window.fakeV; delete window.fakeW; 0');
+      };
       await join('fakeP'); await send(lists('P')); await waitFor(() => wrote('fakeP', STATE)); await send(stateOf(2, [3, 4, 5, 6])); await settle();
       const known = await knows();
       await js('state.library = { factory: [{ name: "P amp" }], user: [], irFactory: [], irUser: [], loaded: true, requested: true }; 0');
@@ -4137,6 +4209,7 @@ async function run() {
       check('a state answer that is not whole does not count as preset 1 with four footswitches', Object.values(parts).every(p => p[0][0] !== 1 && p[0][1] === '-1,-1,-1,-1' && p[1] !== ''), JSON.stringify(parts));
       check('… the state is asked for again, and a whole one counts', parts['without a state'][2] === 5, JSON.stringify(parts));
       await js('delete window.fakeX; 0');
+      await answersMissing();
       await js('delete window.__scan; delete window.fakeT; delete window.fakeP; delete window.fakeQ; delete window.fakeR; delete window.fakeS; 0');
     }
     await js(`localStorage.removeItem("settings.autoConnect"); __ui.connectError = ""; __ble.requestDevice = __bt.browserRequest; delete window.__fakePedal; delete window.fakeA; delete window.fakeB; delete window.fakeC; delete window.fakeD; delete window.fakeE; delete window.fakeF; delete window.fakeG; ${addedBluetooth ? 'delete navigator.bluetooth;' : ''} render()`); await frame();

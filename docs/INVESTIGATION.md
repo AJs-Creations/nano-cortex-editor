@@ -483,8 +483,15 @@ A state answer (type 2) does not say which request it is for either, so one that
 request's, also when the same preset was loaded again with other effects on. The editor counts the type-1 requests it has
 written and the type-2 answers that came. While one is still to come it sends no 137. Once two were to come at the same
 time, none of them counts, whatever their order: when all are in, the state is asked for once more, and only that answer
-allows reads again. A new connection starts at zero. The pedal answered every one of 66 requests in the trace (`TRACE-2026-10-09.md` §2.2). If one answer never came, the values
-would stay unread until the next connection.
+allows reads again. A new connection starts at zero. The pedal answered every one of 66 requests in the trace (`TRACE-2026-10-09.md` §2.2). If one answer never comes, the values
+stay unread until the next connection, and the editor says so.
+
+Which preset is loaded must be settled all the same, or nothing could be saved after a move. An answer with the lists
+(17 to 19) can be told from one without, so the two kinds are counted apart (`fxReads.kinds`,
+`editor/patches/0006-lost-answers.patch`): an answer is certain when it is whole and its kind owed only the one. When a state
+answer is missing for 3 s, the next state request asks for the lists as well, and the state in that answer is taken. When
+answers of both kinds are missing, only a new connection helps; the editor offers one. A missing answer is never
+forgiven, and one that may be from before the last change of preset is not taken over.
 
 The editor caches complete readbacks (and imported parameter values) locally by device, preset, slot and model. This
 cache is only a display fallback: a bypassed block shows cached values with a stale-data note, and a missing cache is
