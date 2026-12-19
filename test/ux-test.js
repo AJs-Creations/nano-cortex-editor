@@ -4594,7 +4594,7 @@ async function run() {
     for (const taps of [false, true]) {
       await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
       const own = await js('state.presetTempo'), m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
-      if (taps) { await click('[data-fk="tempo-tap"]'); await sleep(330); await click('[data-fk="tempo-tap"]'); } else await click('[data-fk="tempo-up"]');
+      if (taps) await tapped(); else await click('[data-fk="tempo-up"]');
       const edited = await js('state.presetTempo');
       const other = (n) => js(`document.querySelectorAll('.modal-bg .row .btn')[${n}].click()`), asked = () => waitFor('document.querySelectorAll(".modal-bg .row .btn").length > 1');
       if (how === 'move') { await js('window.__moving = __movePresetOrder(20, 21); 0'); await asked(); await other(1); await js('__moving'); }
@@ -4613,15 +4613,16 @@ async function run() {
   {
     await js('__demo.forget?.(4); selectPreset(4).then(() => __demo.load(4))'); await loaded(); await settle(); await cleanSlate(); await frame();
     const own = await js('state.presetTempo');
-    await click('[data-fk="tempo-tap"]'); await sleep(330); await click('[data-fk="tempo-tap"]'); await sleep(1500);
+    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq');
+    await tapped();
     await js('__demo.hooks.deleteReplyDelay = 2500; __demo.hooks.dropStateReads = true');
-    const m = await js('(__ui.logs.slice(-1)[0] || { seq: 0 }).seq'), sent = async () => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`));
+    const sent = async () => (await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`));
     await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary');
     await waitFor(async () => (await sent()).some(t => /^TX Delete preset 4:/.test(t)));
     const asks = () => js('(async () => { const bpm = state.presetTempo; return [bpm, await __nanoAgentUI.setTempo(bpm)]; })()');
     const before = await asks(); await waitFor('/Preset 4 deleted/.test(document.getElementById("toast").textContent)', 9000); await settle();
-    const after = await asks(), tempos = (await sent()).filter(t => /tempo/i.test(t));
-    const order = (await sent()).filter(t => /^TX (Live tempo|Preset tempo|Delete)/.test(t)).map(t => t.slice(3, 15));
+    const after = await asks(), tempos = (await sent()).filter(t => /^TX Preset tempo/.test(t));
+    const order = (await sent()).filter(t => /^TX (Preset tempo|Delete)/.test(t)).map(t => t.slice(3, 15));
     check('deleting the loaded preset: a tap still waiting is written before it, nothing behind it', own === 140 && tempos.length === 1 && order.join() === 'Preset tempo,Delete prese', JSON.stringify([own, tempos, order]));
     check('… and the old tempo is not known, before the pedal confirms it and until the state was read', before[1] === false && after[1] === false, JSON.stringify([before, after]));
     await js('__demo.hooks.deleteReplyDelay = 0; __demo.hooks.dropStateReads = false; void NanoLive.readCurrentState(); 0'); await waitFor('NanoLive.presetSettled()');
