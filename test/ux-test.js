@@ -4097,6 +4097,12 @@ async function run() {
         at = await sent('fakeU'); await js('state.presetDirty = true; void __nanoAgentUI.doSave(); 0'); await waitFor(() => wrote('fakeU', SAVE)); await answer('fakeU', at, 1); await settle();
         check('… and an edit can be saved, to the right preset', (await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))')).join().startsWith('13 C0 08 01 18 00 ') && (await js('document.getElementById("toast").textContent')) === 'Saved to preset 1, U sound 1', JSON.stringify([await js('fakeU.writes.filter(w => / 03 00 00 00$/.test(w))'), await js('document.getElementById("toast").textContent')]));
         check('… but no effect values are read while the lost answer may still come', (await wrote('fakeU', READ)) === reads, JSON.stringify([reads, await wrote('fakeU', READ)]));
+        // The library is asked for a moment after each connect. Its answer can still be missing when the state comes with the lists.
+        const asks = await wrote('fakeU', '/ 4C 00 00 00$/'); await js('requestLibraryContent(); 0'); await waitFor(async () => (await wrote('fakeU', '/ 4C 00 00 00$/')) > asks, 12000);
+        const saves = await wrote('fakeU', SAVE); at = await sent('fakeU'); await js('toast("-"); state.presetDirty = true; void __nanoAgentUI.doSave(); 0'); await waitFor(async () => (await wrote('fakeU', SAVE)) > saves); await answer('fakeU', at, 1); await settle();
+        const told = await js('[document.getElementById("toast").textContent, state.libraryRx, state.stateMode]');
+        check('… nor does it keep a save from being confirmed while the library is still waited for', told.join('|') === 'Saved to preset 1, U sound 1|waiting|idle', JSON.stringify(told));
+        await js('clearTimeout(state.libraryTimer); state.libraryRx = null; 0');
         await js('__ui.answerMissingMs = 500; __ui.selected = "pre1"; render()'); await frame();
         const said = await js('[document.getElementById("linkNotice").hidden, document.getElementById("linkNotice").textContent, document.querySelector(".fx-read-status")?.textContent || ""]');
         check('… and the editor says so and offers to connect again', said[0] === false && /effect values can’t be read until you connect again\.Connect again$/.test(said[1]) && /can’t be read on this connection/.test(said[2]), JSON.stringify(said));

@@ -6,6 +6,7 @@ however often Refresh was answered, because the answers were counted together.
   too, and can't be the missing one. Nothing that is missing is ever forgiven.
 - No 137 goes out while any answer is missing, as before. An answer nobody asked for no longer counts for a missing one of
   the other kind.
+- Such an answer counts as the state's also when it comes while the library is waited for.
 - A state answer that may be from before the last change of preset is not taken over; it is asked for once more.
 Applies on top of 0005.
 
@@ -117,8 +118,8 @@ Applies on top of 0005.
 +      fxReads.withLists = fxReads.needsLists();
 +      if (fxReads.withLists) await writeC304('Current preset state request, with the lists (an answer is missing)', bytesFromHex('06 C0 08 03 01 00 00 00'));
 +      else await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
-+    }
-+
+     }
+ 
 +    // Whether these are the fields of a state answer that came whole. Zeros are left out, so the number of the loaded preset
 +    // can be missing; the firmware (24) and the switches of the five effects (31) are in every one, after the lists.
 +    function isWholeState(fields) {
@@ -141,8 +142,8 @@ Applies on top of 0005.
 +        if (![17, 18, 19].includes(tag.value >> 3)) for (const b of bytes.slice(start, i)) out.push(b);
 +      }
 +      return [...out, ...bytes.slice(-4)];
-     }
- 
++    }
++
 +    // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
 +    // asked for once more, or the one still to come is the right one.
 +    function takeStateAnswer() {
@@ -174,12 +175,18 @@ Applies on top of 0005.
            } else {
              scheduleCurrentStateParse();
            }
-@@ -6161,7 +6249,7 @@
+@@ -6160,8 +6248,12 @@
+         state.libraryBytes = [];
          state.libraryRx = 'waiting';
          state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
-         if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
+-        if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
 -        else { state.stateBytes = bytes; parseBufferedCurrentState(); }
-+        else { state.stateBytes = bytes; takeStateAnswer(); }
++        if (parseProtoFields(bytes)[18]) {
++          state.feBytes = bytes;
++          parseBufferedFE();
++          state.stateMode = mode;
++          if (mode === 'current' && fxReads.withLists) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }   // the state was asked for with them
++        } else { state.stateBytes = bytes; takeStateAnswer(); }
          return true;
        }
        if (last) finishLibrary(true);
