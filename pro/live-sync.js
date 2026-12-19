@@ -299,8 +299,8 @@
     for (let tries = 0, last = ''; tries < 2; tries++) {
       const now = lists.change + '/' + lists.heard;   // changed again, or answered to an older request: not a try without an answer
       if (last !== now) { last = now; tries = 0; }
-      const since = Date.now();   // (a state answer that got lost is not waited for for ever)
-      if (!(await waitUntil(() => over() || (free() && (!fxReads.owed || Date.now() - since > 3000)), 30000)) || over()) break;
+      // (An answer still on its way is waited for, one that got lost is not.)
+      if (!(await waitUntil(() => over() || (free() && (!fxReads.kinds.state.asked.length || fxReads.overdue('state')) && (!fxReads.kinds.lists.asked.length || fxReads.overdue('lists'))), 30000)) || over()) break;
       if (!state.protocol.metadataLoaded) break;   // no list at all: Refresh, or whoever asked for it, reads it
       state.stateMode = 'lists';
       state.feBytes = [];
