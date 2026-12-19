@@ -315,6 +315,7 @@
   NanoLive.hooks.moved = () => { dropTempoEdits(); beginExpressionBoundary(); ui.presetUnknown = ui.slotsLost = true; ui.sideSig = ''; render(); };
   NanoLive.hooks.listMissing = () => toast('The preset list could not be read again. Click Refresh to try again.');
   const presetEmpty = (n) => state.emptyPresets.has(n);   // by the pedal's own list, never by the name: a preset can be called "Empty"
+  const storedName = (n) => (presetEmpty(n) ? null : state.presetNames.get(n));   // the pedal's own: a free one has none, it is only shown as "Empty"
   const captureSlotCount = () => Math.max(25, ...state.captureNames.keys());
   const irSlotCount = () => Math.max(5, ...state.irNames.keys());
   const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
@@ -727,16 +728,17 @@
     // While an earlier save there is unanswered, this one is confirmed only once every answer is in, all of them good, or by the
     // list that is read after it on this connection: the pedal has the new name there, and had not before. (By the name in the
     // list, not by the one shown: one that can't be read shows as "Preset 7". The positions are known again only from a whole
-    // list that was asked for after the save went out.)
+    // list that was asked for after the save went out.) The list also decides about an answer that names no preset.
     let answer = null;
-    const link = ui.links, before = state.presetNames.get(n), earlier = () => saves.earlier.get(packet) || 0;
+    const mine = ownAnswer(n - 1, saves, packet);
+    const link = ui.links, before = storedName(n), earlier = () => saves.earlier.get(packet) || 0;
     const listed = async (over) => {
-      while (!over() && !(earlier() && link === ui.links && before !== name && NanoLive.positionsKnown() && state.presetNames.get(n) === name)) await new Promise(r => setTimeout(r, 50));
+      while (!over() && !((earlier() || mine.unsure) && link === ui.links && before !== name && NanoLive.positionsKnown() && storedName(n) === name)) await new Promise(r => setTimeout(r, 50));
       return over() ? null : { 4: [{ value: 1 }] };
     };
     const { sent, why, covers } = await NanoLive.saveFor(sound, async () => {
       let over = false;
-      const answered = writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, ownAnswer(saves, packet, n - 1)).then((f) => { over = true; return f; });
+      const answered = writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, mine).then((f) => { over = true; return f; });
       answer = await Promise.race([answered, listed(() => over).then((f) => f || answered)]);
     });
     ui.lastAction = '';
@@ -798,8 +800,13 @@
     render();
   }
   async function deletePresetOnPedal(n) {
-    const f = await writeAndAwait('Delete preset ' + n, new Uint8Array([0x08, 0xC0, 0x08, 0x02, 0x18, n - 1, 0x32, 0x00, 0x00, 0x00]), 51);
-    return f ? fieldValue(f, 4) === 1 : null;   // null: no answer
+    const link = ui.links, mine = ownAnswer(n - 1);
+    let over = false;
+    const answered = writeAndAwait('Delete preset ' + n, new Uint8Array([0x08, 0xC0, 0x08, 0x02, 0x18, n - 1, 0x32, 0x00, 0x00, 0x00]), 51, undefined, undefined, mine)
+      .then((f) => { over = true; return f ? fieldValue(f, 4) === 1 : null; });   // null: no answer
+    // (One that names no preset: the list that is read after it decides.)
+    const listed = await Promise.race([answered.then(() => false), waitUntil(() => over || (mine.unsure && link === ui.links && NanoLive.positionsKnown()), 20000 + EDITS_MS)]);
+    return listed && !over ? presetEmpty(n) || null : answered;
   }
 
   // Footswitch assignment (docs/INVESTIGATION.md §8): the four 4-Preset-mode slots IA, IB, IIA, IIB live in the
@@ -914,7 +921,8 @@
     return error ? { error } : { number: n, name };
   }
   // '' once the pedal has confirmed it, else why not. (The core's own takes the write for the answer.) The pedal answers with
-  // type 112 { 3: index, 4: 1 } (docs/INVESTIGATION.md §4), or the list that is read after it has the new name.
+  // type 112 { 3: index, 4: 1 } (docs/INVESTIGATION.md §4), or the list that is read after it has the new name. That list decides
+  // as well when an answer names no preset.
   let renameRunning = false;
   window.renamePresetTo = async function (n, entered) {
     const name = String(entered).trim(), bytes = Array.from(new TextEncoder().encode(name));
@@ -929,10 +937,11 @@
       const link = ui.links, placed = NanoLive.placed, went = () => renames.earlier.has(frame);
       const samePlace = () => link === ui.links && NanoLive.placed === placed && !NanoLive.shifted;   // (no preset was moved since)
       const listed = () => went() && samePlace() && NanoLive.positionsKnown();   // a whole list that was asked for after it
-      const inList = () => listed() && state.presetNames.get(n) === name;
+      const inList = () => listed() && storedName(n) === name;
+      const mine = ownAnswer(n - 1, renames, frame);
       let over = false;
-      const answered = writeAndAwait('Rename preset ' + n + ' to "' + name + '"', frame, MSG.RenamePresetResponse, SAVE_AS_MS, undefined, ownAnswer(renames, frame, n - 1)).then((f) => { over = true; return f; });
-      const answer = await Promise.race([answered, waitUntil(() => over || inList(), 2 * SAVE_AS_MS + EDITS_MS).then((found) => (found && !over ? { 4: [{ value: 1 }] } : answered))]);
+      const answered = writeAndAwait('Rename preset ' + n + ' to "' + name + '"', frame, MSG.RenamePresetResponse, SAVE_AS_MS, undefined, mine).then((f) => { over = true; return f; });
+      const answer = await Promise.race([answered, waitUntil(() => over || inList() || (mine.unsure && listed()), 2 * SAVE_AS_MS + EDITS_MS).then((decided) => (decided && !over ? null : answered))]);
       if (!answer && link === ui.links) {
         if (!went()) return 'Rename failed: the Bluetooth write did not go through.';
         await waitUntil(() => link !== ui.links || NanoLive.positionsKnown() || !NanoLive.readingList, SAVE_AS_MS);
@@ -941,8 +950,8 @@
       if (answer ? fieldValue(answer, 4) !== 1 : !inList()) {
         log('Rename FAILED: ' + (answer ? 'the pedal refused it' : 'no reply'));
         if (answer) return 'The pedal refused the new name, so preset ' + n + ' was not renamed.';
-        const now = listed() && state.presetNames.get(n);
-        return 'The pedal did not confirm the new name of preset ' + n + '. ' + (now ? 'Read again, the preset is called ' + now + '.' : 'It could not be read again either: look at it once the list was read again.') + ' Nothing was sent again.';
+        const now = listed() && (presetEmpty(n) ? 'empty' : storedName(n) && 'called ' + storedName(n));
+        return 'The pedal did not confirm the new name of preset ' + n + '. ' + (now ? 'Read again, the preset is ' + now + '.' : 'It could not be read again either: look at it once the list was read again.') + ' Nothing was sent again.';
       }
       log('Rename confirmed');
       if (samePlace()) {
@@ -3646,15 +3655,20 @@
   // frame -> how many were missing when it went out; none for one that did not go out.
   const saves = { missing: new Map(), earlier: new WeakMap() }, renames = { missing: new Map(), earlier: new WeakMap() };
   const asksFor = { 3: saves, [MSG.RenamePresetRequest]: renames }, answersTo = { 4: saves, [MSG.RenamePresetResponse]: renames };
-  // For writeAndAwait: whether an answer is this frame's. While an earlier one is missing, only once every answer is in, all good.
-  function ownAnswer(sent, frame, index) {
+  // For writeAndAwait: whether an answer is for the preset at `index`. While an earlier one to a frame like this is missing, only
+  // once every answer is in, all good. `unsure`: one came that names no preset. The pedal leaves zeros out of its state, so it can
+  // be preset 1's, but no recording shows one: it counts for nothing here, whoever waits looks at the list.
+  function ownAnswer(index, sent, frame) {
     let doubt = false;
-    return (f) => {
+    const mine = (f) => {
+      if (!f[3]) { mine.unsure = true; return false; }
       if (fieldValue(f, 3) !== index) return false;
-      if (!sent.earlier.get(frame)) return true;
+      if (!sent || !sent.earlier.get(frame)) return true;
       doubt = doubt || fieldValue(f, 4) !== 1;
       return !doubt && !sent.missing.get(index);
     };
+    mine.unsure = false;
+    return mine;
   }
   const coreMayGo = fxReads.mayGo;
   fxReads.mayGo = (payload) => {
@@ -3693,7 +3707,8 @@
       if (d && d.length >= 6 && (d[1] & 0xC0) === 0xC0) {
         const type = d[d.length - 4] | (d[d.length - 3] << 8) | (d[d.length - 2] << 16) | (d[d.length - 1] << 24);
         const sent = answersTo[type];
-        if (sent) { const index = fieldValue(parseProtoFields(d.slice(2, d.length - 4)), 3); sent.missing.set(index, Math.max(0, (sent.missing.get(index) || 0) - 1)); }
+        const named = sent && parseProtoFields(d.slice(2, d.length - 4));
+        if (named && named[3]) { const index = fieldValue(named, 3); sent.missing.set(index, Math.max(0, (sent.missing.get(index) || 0) - 1)); }
         const waiter = replyWaiters.get(type);
         if (waiter) { waiter(parseProtoFields(d.slice(2, d.length - 4))); return; }
       }
@@ -4515,13 +4530,18 @@
       if (!(await askBeforePresetReorder(sound)) || !state.connected || refuseUnread()) return false;
       ui.usage = null;   // it names presets by their number
       presetMoveProtocolPending = true;   // the pedal reports 115 dirty, then clean, around a move: not an edit
+      const order = () => Array.from({ length: 64 }, (_, i) => [presetEmpty(i + 1), storedName(i + 1)].join());
+      const before = order(), expected = before.slice();
+      expected.splice(destination, 0, ...expected.splice(source, 1));
       const reply = await writeAndAwait('Move preset ' + (source + 1) + ' to position ' + (destination + 1), presetMoveFrame(source, destination), MSG_PRESET_MOVE_REPLY);
-      const ackOk = Boolean(reply) && fieldValue(reply, 5) === 1 && fieldValue(reply, 3) === source && fieldValue(reply, 4) === destination;
+      let ackOk = Boolean(reply) && fieldValue(reply, 5) === 1 && fieldValue(reply, 3) === source && fieldValue(reply, 4) === destination;
       log('Preset reorder ' + (ackOk ? 'acknowledged' : 'NOT confirmed') + ': type 144 ' + (reply ? 'source=' + fieldValue(reply, 3) + ' destination=' + fieldValue(reply, 4) + ' status=' + fieldValue(reply, 5) : 'no reply'));
       if (!state.connected) { toast('The connection to the pedal was lost, so the editor could not confirm the move.'); return false; }
       // Read back whatever happened, confirmed or not: the pedal's order and its current preset are the truth.
       const { listed, read } = await rereadPresetsAfterMove();
       log('Preset reorder read-back: list=' + listed + ', state=' + read);
+      // An answer that leaves a position out can be for position 1 or for anything: then the list has to show the move.
+      if (ackOk && !(reply[3] && reply[4])) ackOk = listed && order().join('\n') === expected.join('\n') && expected.join('\n') !== before.join('\n');
       if (!read) render();
       if (!ackOk) {
         toast('The pedal did not confirm the move. ' + (listed ? 'The list shows its order as it is now.' : 'Its order could not be read either: Refresh to see it.') + (read ? '' : ' ' + PRESET_UNKNOWN));

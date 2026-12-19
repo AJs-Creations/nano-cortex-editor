@@ -4067,14 +4067,14 @@ async function run() {
       // A pedal that was read: the lists and preset 1. The library is left out (a request of an earlier connection can still come).
       const ready = async (k, tag = 'X') => { await js('if (!window.__library) { window.__library = window.requestLibraryContent; window.requestLibraryContent = () => {}; } 0'); await join(k); await send(lists(tag)); await waitFor(() => wrote(k, STATE)); await js('state.library.requested = true; 0'); await answerAll(tag); await js('state.presetDirty = false; toast("-"); 0'); };   // (all of it: a preset load that was under way on the last connection asks once more on this one)
       // Answers everything the editor asks for, until it asks for nothing more (after an assignment it asks half a second later).
-      const answerAll = async (tag = 'X', n = 1, again = 3) => {
+      const answerAll = async (tag = 'X', n = 1, again = 3, odd = {}) => {
         for (let i = 0, quiet = 0; i < 40 && quiet < 5; i++) {
           const [plain, withLists, known] = await js('[fxReads.kinds.state.asked.length, fxReads.kinds.lists.asked.length, NanoLive.positionsKnown() && state.stateMode === "idle"]');
           quiet = !plain && !withLists && known ? quiet + 1 : 0;
-          if (withLists) await send([...lists(tag).slice(0, -4), ...stateOf(n, [3, 4, 5, 6])]); else if (plain) await send(stateOf(n, [3, 4, 5, 6]));
+          if (withLists) await send([...lists(tag, odd).slice(0, -4), ...stateOf(n, [3, 4, 5, 6])]); else if (plain) await send(stateOf(n, [3, 4, 5, 6]));
           await sleep(150);
         }
-        await settle(); if (again && await js('fxReads.owed > 0')) return answerAll(tag, n, again - 1);   // (asked while this settled)
+        await settle(); if (again && await js('fxReads.owed > 0')) return answerAll(tag, n, again - 1, odd);   // (asked while this settled)
         await readsIdle();
       };
       const toasted = () => js('document.getElementById("toast").textContent'), connectsAgain = 'document.getElementById("linkNoticeConnect").click()';
@@ -4287,7 +4287,48 @@ async function run() {
         check('an answer that can be the one to an older rename does not confirm the new one', [both, single].every(([one]) => one.join() === 'waits,X sound 1') && both[1][0] === true && both[1][3] === 'Newer Name' && single[1][0] === false && /is called Older Name\./.test(single[1][1]) && single[1][3] === 'Older Name', JSON.stringify(again));
         await js('fakeR.fail = "GATT operation failed for unknown reason."; toast("-"); 0'); const refused = await js('renamePresetTo(1, "Fresh Name")'); await js('fakeR.fail = ""; 0');
         check('… and one that the link refused did not go through', refused === 'Rename failed: the Bluetooth write did not go through.' && (await js('state.presetNames.get(1)')) === 'X sound 1', JSON.stringify(refused));
-        await leave('fakeR'); await js('window.__saveAsMs(10000); ["fakeR", "__renamed", "__said"].forEach(k => delete window[k]); 0');
+        // A free preset is shown as "Empty", which is not its name. (No other one is free: a name that is shown twice is refused before.)
+        const sound = (name) => len(18, [...len(1, str(name)), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])]), used = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [i + 41, sound('X sound ' + (i + 41))]));
+        const whole = (odd, n = 1) => [...lists('X', odd).slice(0, -4), ...stateOf(n, [3, 4, 5, 6])], free = { ...used, 1: len(18, EMPTY) };
+        const again1 = async (odd = {}, n = 1) => { await leave('fakeR'); await ready('fakeR'); await js('state.protocol.metadataLoaded = false; void refreshLists(); 0'); await answerAll('X', n, 3, odd); };
+        const calledEmpty = {};
+        for (const [what, odd] of [['still free', free], ['named that', { ...used, 1: sound('Empty') }]]) {
+          await again1(free); const before = await js('__nanoAgentUI.presetEmpty(1)'); await rename('fakeR', 'Empty', 300); await js('window.__saveAsMs(4000)'); await send(whole(odd));
+          calledEmpty[what] = [before, await ended(), await js('__nanoAgentUI.presetEmpty(1)')];
+        }
+        const [stillFree, namedThat] = Object.values(calledEmpty);
+        check('a free preset is not renamed to “Empty” because it is shown like that, and it stays free', stillFree[0] && stillFree[1][0] === false && /Read again, the preset is empty\. Nothing was sent again\.$/.test(stillFree[1][1]) && stillFree[1][2] && stillFree[2], JSON.stringify(stillFree));
+        check('… and the list confirms it once the preset is really called “Empty”', namedThat[0] && namedThat[1][0] === true && namedThat[1][1].renamed === true && namedThat[1][2] && !namedThat[2], JSON.stringify(namedThat));
+        // An answer that names no preset may be preset 1's, or not: the list decides.
+        const bare = (type, fields) => js(`window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, ${fields}], ${type}).buffer } } }); 0`), YES = '0x20, 1', NO = '0x20, 0', unnamed = {};
+        for (const [what, says1, name] of [['yes, new name', YES, 'Fresh Name'], ['no, new name', NO, 'Fresh Name'], ['yes, old name', YES, 'X sound 1'], ['yes, no list', YES, '']]) {
+          await again1(); if (!name) await js('NanoLive.hooks.listQuietMs = 300; 0');
+          await rename('fakeR', 'Fresh Name', name ? 4000 : 300); await bare(112, says1); const waits = await now();
+          if (name) await send(named(name)); unnamed[what] = [waits.join(), await ended()]; await js('NanoLive.hooks.listQuietMs = 4000; 0');
+        }
+        const [yesNew, noNew, yesOld, yesNone] = Object.values(unnamed), waited = (r) => r[0] === 'waits,X sound 1' && r[1][2];
+        check('an answer to a rename that names no preset decides nothing: the new name in the list confirms it', [yesNew, noNew].every(r => waited(r) && r[1][0] === true && r[1][1].renamed === true && r[1][3] === 'Fresh Name'), JSON.stringify([yesNew, noNew]));
+        check('… with the old name in the list it is not confirmed', waited(yesOld) && yesOld[1][0] === false && /Read again, the preset is called X sound 1\./.test(yesOld[1][1]) && yesOld[1][3] === 'X sound 1', JSON.stringify(yesOld));
+        check('… nor without a list', yesNone[1][0] === false && /did not confirm the new name of preset 1\. It could not be read again either/.test(yesNone[1][1]) && yesNone[1][3] === 'X sound 1', JSON.stringify(yesNone));
+        // The same for Save as, a delete and a move.
+        const saveAs = async (number, name, ms) => {
+          const before = await wrote('fakeR', SAVE), asked = await wrote('fakeR', LISTS); await js(`window.__saveAsMs(${ms}); state.presetDirty = false; delete window.__said; window.__renamed = __agent.run('save_as', ${JSON.stringify({ number, name })}, 'Test').then(r => window.__said = r); 0`);
+          await waitFor('!!document.querySelector(".modal .btn.primary")'); await js('document.querySelector(".modal .btn.primary").click(); 0'); await waitFor(async () => (await wrote('fakeR', SAVE)) > before && (await wrote('fakeR', LISTS)) > asked);
+        }, stored = {};
+        for (const name of ['Fresh Name', 'X sound 1']) { await again1({}, 2); await saveAs(1, 'Fresh Name', 1500); await bare(4, YES); const waits = (await now())[0]; await send(whole({ 1: sound(name) }, 2)); stored[name] = [waits, await js('__renamed')]; }
+        check('… the same for Save as as preset 1', stored['Fresh Name'][0] === 'waits' && stored['Fresh Name'][1].ok === true && stored['X sound 1'][0] === 'waits' && stored['X sound 1'][1].ok === false && /did not confirm the save as preset 1/.test(stored['X sound 1'][1].error), JSON.stringify(stored));
+        await again1(); await saveAs(7, 'Older Name', 300); await js('__renamed'); await answerAll(); await saveAs(7, 'Empty', 1500); await send(whole({ 7: len(18, EMPTY) })); const label = await js('__renamed');
+        check('… and a free preset shown as “Empty” confirms no Save as with that name', label.ok === false && /can’t tell whether/.test(label.error), JSON.stringify(label));
+        const erase = `document.querySelector('.preset-row[data-n="12"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ${ctxItem('Delete')}.click(); setTimeout(() => document.querySelector(".modal .btn.primary").click(), 100); 0`, gone = {};
+        for (const [what, fields, odd] of [['no preset, gone', YES, { 12: len(18, EMPTY) }], ['no preset, there', YES, {}], ['another preset', '0x18, 4, ' + YES, null]]) {
+          await again1(); const asked = await wrote('fakeR', LISTS); await js('toast("-"); ' + erase); await waitFor(() => wrote('fakeR', '/ 32 00 00 00$/')); await waitFor(async () => (await wrote('fakeR', LISTS)) > asked); await bare(51, fields); await sleep(250);
+          const waits = await toasted(); if (odd) await send(whole(odd)); else await bare(51, '0x18, 11, ' + YES); await waitFor(async () => (await toasted()) !== '-'); gone[what] = [waits, await toasted()];
+        }
+        check('… a delete: one that names no preset is decided by the list, one for another preset is not its answer', Object.values(gone).every(r => r[0] === '-') && gone['no preset, gone'][1] === 'Preset 12 deleted' && /did not confirm deleting preset 12/.test(gone['no preset, there'][1]) && gone['another preset'][1] === 'Preset 12 deleted', JSON.stringify(gone));
+        const moves = {}, shifted = Object.fromEntries([2, 3, 4, 5, 1].map((n, i) => [i + 1, sound('X sound ' + n)]));
+        for (const [what, odd, n] of [['moved', shifted, 5], ['not moved', {}, 1]]) { await again1(); await js('state.presetDirty = false; toast("-"); window.__moved = __movePresetOrder(0, 4); 0'); await waitFor(() => wrote('fakeR', '/ 8F 00 00 00$/')); await bare(144, '0x20, 4, 0x28, 1'); await answerAll('X', n, 3, odd); moves[what] = [await js('__moved'), await toasted()]; }
+        check('… and a move whose answer leaves out position 1: the order in the list tells', moves.moved[0] === true && moves.moved[1] === 'Moved preset 1 to position 5.' && moves['not moved'][0] === false && /^The pedal did not confirm the move\. The list shows its order as it is now\./.test(moves['not moved'][1]), JSON.stringify(moves));
+        await leave('fakeR'); await js('window.__saveAsMs(10000); ["fakeR", "__renamed", "__said", "__moved"].forEach(k => delete window[k]); 0');
       };
 
       // Save asks for the state to check it. The connection is lost, and the next one has the same preset loaded, without unsaved changes.
