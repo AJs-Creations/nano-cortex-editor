@@ -1261,6 +1261,36 @@ async function run() {
       await js(`__demo.hooks.saveReply = ''; selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
       if (!savedAs[reply || 'yes'].free) { await js('document.querySelector(\'.preset-row[data-n="40"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ' + ctxItem('Delete') + '.click(); 0'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary'); await waitFor(() => free(40)); await settle(); }
     }
+    // Again into the same preset, after a save there that was not answered: its answer may still come. `late`: when it does,
+    // `reply`: what the pedal does with the second one.
+    const again = {};
+    const firstAnswer = `window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 39, 0x20, 1], 4).buffer } } })`;
+    for (const [what, { late, reply, name = 'New Name', held }] of Object.entries({
+      'held back, the late answer comes meanwhile': { late: 'before', reply: 'none', held: true }, 'not stored, the late answer comes': { late: 'after', reply: 'lost' },
+      'stored, no answer comes': { reply: 'none' }, 'stored under the same name, one answer comes': { late: 'after', reply: 'none', name: 'Old Name' },
+      'stored under the same name, both answers come': { late: 'after', reply: '', name: 'Old Name' },
+    })) {
+      const go = async (as) => { await js(`state.presetDirty = true; toast("-"); window.__saved = __nanoAgentUI.doSaveAs(40, { name: ${JSON.stringify(as)} }); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); const at = await mark(); await click('.modal .btn.primary'); return at; };
+      await js(`__demo.hooks.saveReply = 'none'; window.__saveAsMs?.(400); 0`); await go('Old Name');
+      const first = await js('window.__saved'); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
+      await js(`__demo.hooks.saveReply = '${reply}'; window.__saveAsMs?.(1500); 0`);
+      if (held) await js(`(() => { const hooks = NanoLive.hooks, real = hooks.beforeSave; hooks.beforeSave = async () => { hooks.beforeSave = real; ${firstAnswer}; await new Promise(r => setTimeout(r, 80)); return 'An edit did not reach the pedal.'; }; })()`);
+      const at = await go(name), out = async () => (await txSince(at)).filter(t => /^TX save preset 40:/.test(t)).length;
+      if (late === 'after') { await waitFor(async () => (await out()) > 0); await js(firstAnswer); }
+      const result = await js('window.__saved'), toasted = await unread(), on = await js('state.selectedPreset');
+      await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
+      again[what] = { first: first.error || first, result, toasted, on, out: await out(), name: await js('state.presetNames.get(40)') };
+      // (The missing answers come in, so that the next round starts with none.)
+      await js(`for (let i = 0; i < 3; i++) ${firstAnswer}; __demo.hooks.saveReply = ''; selectPreset(${here}).then(() => __demo.load(${here}))`); await settle();
+      await js('document.querySelector(\'.preset-row[data-n="40"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ' + ctxItem('Delete') + '.click(); 0'); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary'); await waitFor(() => free(40), 9000); await settle();
+    }
+    {
+      const [held, lost, stored, one, both] = Object.values(again), all = JSON.stringify(again);
+      check('Save as again after a missing answer: one that is held back is not confirmed by the late answer to the first', /did not confirm/.test(held.first) && held.out === 0 && /An edit did not reach the pedal/.test(held.result.error) && held.on === here && held.name === 'Old Name', all);
+      check('… nor is one that went out and was not stored', lost.out === 1 && /can’t tell whether/.test(lost.result.error) && lost.on === here && lost.name === 'Old Name', JSON.stringify(lost));
+      check('… the list confirms it when the new name is there', stored.result.number === 40 && stored.on === 40 && stored.name === 'New Name', JSON.stringify(stored));
+      check('… under the same name only a second answer does', /can’t tell whether/.test(one.result.error) && one.on === here && both.result.number === 40 && both.on === 40, JSON.stringify([one, both]));
+    }
     await js('window.__saveAsMs?.(10000); delete window.__saved; state.presetDirty = false; render()');
     const { yes, refused, none, other } = savedAs;
     check('Save as goes to the new preset once the pedal has confirmed it', yes.result.number === 40 && yes.result.name === 'Asked For' && !yes.result.error && yes.on === 40 && /^Saved as preset 40, Asked For$/.test(yes.toasted) && yes.saves === 1, JSON.stringify(yes));
@@ -4086,8 +4116,27 @@ async function run() {
       const meanwhile = [await wrote('fakeT', STATE) - stated, await js('NanoLive.positionsKnown()')];
       await send(lists('T')); await waitFor(async () => (await wrote('fakeT', STATE)) > stated);
       check('the list is read again by itself after a rename, and a state asked for meanwhile is asked for after it', meanwhile[0] === 0 && meanwhile[1] === false && (await js('NanoLive.positionsKnown()')) && (await js('state.presetNames.get(9)')) === 'T sound 9' && (await wrote('fakeT', LISTS)) === listed2 + 1, JSON.stringify([meanwhile, await js('[NanoLive.positionsKnown(), state.presetNames.get(9)]'), await wrote('fakeT', LISTS) - listed2]));
-      await send(stateOf(4, [3, 4, 5, 6]));
+      await send(stateOf(4, [3, 4, 5, 6])); await settle();
+      // Lists that are not whole, again and again: the editor gives up and says so.
+      await js('state.stateMode = "idle"; NanoLive.hooks.listQuietMs = 200; toast("-"); 0'); const partly = await wrote('fakeT', LISTS);
+      await js('renamePresetTo(4, "Fresh Again")'); const cut = lists('T', { 64: [] });
+      for (let i = 0, seen = partly; i < 8; i++) { if (!(await waitFor(async () => (await wrote('fakeT', LISTS)) > seen || !(await js('NanoLive.readingList')), 6000)) || (await wrote('fakeT', LISTS)) === seen) break; seen = await wrote('fakeT', LISTS); await send(cut); }
+      check('lists that are never whole do not keep the requests going', (await wrote('fakeT', LISTS)) - partly === 2 && !(await js('NanoLive.readingList')) && /could not be read again/.test(await js('document.getElementById("toast").textContent')), JSON.stringify([(await wrote('fakeT', LISTS)) - partly, await js('document.getElementById("toast").textContent')]));
+      await js('NanoLive.hooks.listQuietMs = 4000; 0');
       await leave('fakeT');
+      // A state answer that says nothing about the preset, and one whose end never comes.
+      const parts = {};
+      for (const [what, answer] of Object.entries({ 'without a state': [...num(1, 1), ...num(3, 127), 2, 0, 0, 0], 'cut short': null })) {
+        await join('fakeX'); await send(lists('X')); await waitFor(() => wrote('fakeX', STATE)); await frame();
+        if (answer) await send(answer);
+        else { await js(`(() => { const b = ${JSON.stringify(stateOf(5, [3, 4, 5, 6]))}.slice(0, 8); window.onC305({ target: { value: { buffer: Uint8Array.from([0xFE, 0x40, ...b]).buffer } } }); })()`); await sleep(2300); }
+        await sleep(100); parts[what] = [await js('[state.selectedPreset, Object.values(state.presetSlots).join()]'), await js('__nanoAgentUI.pedalUnread()')];
+        if (answer) { await waitFor(async () => (await wrote('fakeX', STATE)) > 1, 6000); await send(stateOf(5, [3, 4, 5, 6])); await settle(); parts[what].push(await js('state.selectedPreset')); }
+        await leave('fakeX');
+      }
+      check('a state answer that is not whole does not count as preset 1 with four footswitches', Object.values(parts).every(p => p[0][0] !== 1 && p[0][1] === '-1,-1,-1,-1' && p[1] !== ''), JSON.stringify(parts));
+      check('… the state is asked for again, and a whole one counts', parts['without a state'][2] === 5, JSON.stringify(parts));
+      await js('delete window.fakeX; 0');
       await js('delete window.__scan; delete window.fakeT; delete window.fakeP; delete window.fakeQ; delete window.fakeR; delete window.fakeS; 0');
     }
     await js(`localStorage.removeItem("settings.autoConnect"); __ui.connectError = ""; __ble.requestDevice = __bt.browserRequest; delete window.__fakePedal; delete window.fakeA; delete window.fakeB; delete window.fakeC; delete window.fakeD; delete window.fakeE; delete window.fakeF; delete window.fakeG; ${addedBluetooth ? 'delete navigator.bluetooth;' : ''} render()`); await frame();
@@ -4670,6 +4719,16 @@ async function run() {
     await js(`__assignFootswitch("b1", ${b1})`); await quiet();
 
     m = await start();
+    // The step does not reach the pedal: then nothing follows it.
+    for (const [what, follow, sentence] of [['a delete', async () => { await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); }, 'nothing was deleted'],
+      ['an assignment', () => js('window.__assigned = __assignFootswitch("b1", 11); 0'), 'preset 12 was not assigned to footswitch IB']]) {
+      await js('__demo.hooks.refuseWrite = "Preset tempo"'); await click('[data-fk="tempo-up"]'); await follow();
+      await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); await press(what === 'a delete' ? 'Delete' : 'Don\u2019t save');
+      await waitFor('/did not reach the pedal/.test(document.getElementById("toast").textContent)'); await sleep(300);
+      const out = [await js('document.getElementById("toast").textContent'), (await sent(m)).filter(t => /Delete|Assign/.test(t))];
+      check('2.2.1: a tempo step that does not reach the pedal stops ' + what, out[0] === 'The tempo did not reach the pedal, so ' + sentence + '. The editor reads the pedal again.' && out[1].length === 0, JSON.stringify(out));
+      await js('__demo.hooks.refuseWrite = ""'); m = await start();
+    }
     await js('__demo.hooks.dropDeleteReply = true');
     await click('[data-fk="tempo-up"]'); const edited = await js('state.presetTempo');
     await rightClick('.preset-row[data-n="4"]'); await js(ctxItem('Delete') + '.click()'); await waitFor('!!document.querySelector(".modal-bg .btn.primary")'); await press('Delete');

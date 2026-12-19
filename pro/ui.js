@@ -701,11 +701,30 @@
     packet[i++] = 0x03; packet[i++] = 0x00; packet[i++] = 0x00; packet[i++] = 0x00;
     ui.lastAction = 'Saving as preset ' + n + '\u2026'; renderStatus();
     // The pedal answers with type 4 { 3: index, 4: 1 } (docs/TRACE-2026-10-09.md §2.5). An answer for another preset is not for this one.
-    let answer = null;
-    const { sent, why, covers } = await NanoLive.saveFor(sound, async () => { answer = await writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, (f) => fieldValue(f, 3) === n - 1); });
+    // While an earlier save there is unanswered, this one is confirmed only once every answer is in, all of them good, or by the
+    // list that is read after it: the new name is there, and was not before.
+    let answer = null, doubt = false;
+    const before = presetName(n), earlier = () => saves.earlier.get(packet) || 0;
+    const mine = (f) => {
+      if (fieldValue(f, 3) !== n - 1) return false;
+      if (!earlier()) return true;
+      doubt = doubt || fieldValue(f, 4) !== 1;
+      return !doubt && !saves.missing.get(n - 1);
+    };
+    const listed = async (over) => {
+      while (!over() && !(earlier() && before !== name && NanoLive.positionsKnown() && presetName(n) === name)) await new Promise(r => setTimeout(r, 50));
+      return over() ? null : { 4: [{ value: 1 }] };
+    };
+    const { sent, why, covers } = await NanoLive.saveFor(sound, async () => {
+      let over = false;
+      const answered = writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, mine).then((f) => { over = true; return f; });
+      answer = await Promise.race([answered, listed(() => over).then((f) => f || answered)]);
+    });
     ui.lastAction = '';
-    if (!sent && !answer) return why || 'Save failed: the Bluetooth write did not go through.';
+    if (why) return why;   // (held back: no answer can be for it)
+    if (!sent && !answer) return 'Save failed: the Bluetooth write did not go through.';
     if (answer && fieldValue(answer, 4) !== 1) return 'The pedal refused to save preset ' + n + ', so nothing was saved there.';
+    if (!answer && state.connected && earlier()) return 'The editor can\u2019t tell whether the pedal saved this as preset ' + n + ': an earlier save there was not answered either. Nothing was sent again. Use another name or another preset.';
     if (!answer) return state.connected ? 'The pedal did not confirm the save as preset ' + n + '. Nothing was sent again: look at preset ' + n + ' once the list was read again.'
       : 'The connection to the pedal was lost, so the editor could not confirm the save as preset ' + n + '.';
     state.presetNames.set(n, name);
@@ -739,7 +758,7 @@
     });
     if (choice !== 'ok') { render(); return; }
     if (!(await stopAnyAudition('Delete'))) return;
-    if (n === state.selectedPreset) await settleTempo();   // (the pedal can refuse: then it plays and has the same tempo)
+    if (n === state.selectedPreset && !(await settleTempo('nothing was deleted'))) return;   // (the pedal can refuse: then it plays and has the same tempo)
     if (refuseUnread(link)) return;
     if (presetName(n) !== name) { toast('Preset ' + n + ' changed on the pedal meanwhile, so nothing was deleted.'); render(); return; }
     const loaded = n === state.selectedPreset;
@@ -811,7 +830,10 @@
     if (dirty && movedAway(sound, undone)) return false;
     const covered = dirty && choice === 'save' ? await savedFirst(sound, undone) : () => true;
     const drops = dirty && choice === 'discard';   // the pedal goes back to the stored preset
-    if (covered && drops) { await settleTempo(); if (movedAway(sound, undone)) return false; }
+    if (covered && drops) {
+      if (!(await settleTempo(undone))) { if (opts.onProblem) opts.onProblem('The tempo did not reach the pedal, so ' + undone + '.'); return false; }
+      if (movedAway(sound, undone)) return false;
+    }
     if (!covered || unread()) return false;
     if (drops) soundGoes();
     let went = false;
@@ -1873,13 +1895,19 @@
     else closeScreen();
   }
   // Before the pedal is told to drop the sound on screen: what is still settling is written to it first, so what the pedal
-  // plays and what it has are the same, whatever it answers.
-  async function settleTempo() {
-    const link = ui.links, until = Date.now() + 3000;
+  // plays and what it has are the same, whatever it answers. False (and the user is told) when that did not work: then
+  // `undone`, and the pedal is read again.
+  async function settleTempo(undone) {
+    const link = ui.links, until = Date.now() + 3000, token = NanoLive.presetToken();
     while (link === ui.links && state.connected && NanoLive.edits.pending('tempo') && Date.now() < until) {
       await flushTempo();
       await waitUntil(() => !NanoLive.edits.pending('tempo') || NanoLive.edits.waiting('tempo'), 1000);
     }
+    if (link !== ui.links || token !== NanoLive.presetToken() || !NanoLive.edits.open('tempo')) return true;   // (what follows looks at the first two itself)
+    recoverEdits();
+    toast('The tempo did not reach the pedal, so ' + undone + '. The editor reads the pedal again.');
+    render();
+    return false;
   }
   // State dump field 56 (f32): the preset's stored tempo.
   // ≥ 2.3 also: 55 tempoIsGlobal, 61 externalMidiClockRunning (24, the firmware, is read before this).
@@ -3523,18 +3551,34 @@
   const replyWaiters = new Map(); // message type -> resolve(fields | null)
   // onSent: called when the write went out, so that no answer can be told from nothing sent.
   // mine: false for an answer of that type that belongs to something else.
+  // An answer counts from the moment the frame is written, not from when it was handed over: it can wait in the queue, and a
+  // save waits for edits first and may not go out at all. An answer that comes in that time is for an earlier one.
   function writeAndAwait(label, frame, replyType, ms = 10000, onSent = () => {}, mine = () => true) {
     return new Promise((resolve) => {
-      const done = (f) => { if (f && !mine(f)) return; clearTimeout(timer); if (replyWaiters.get(replyType) === done) replyWaiters.delete(replyType); resolve(f ? written.then(() => f) : null); };   // (an answer can come before the write is reported as done)
+      // (An answer can come before the write is reported as done. A write that is never reported holds nobody up.)
+      const done = (f) => { if (f && !mine(f)) return; clearTimeout(timer); if (replyWaiters.get(replyType) === done) replyWaiters.delete(replyType); resolve(f ? Promise.race([written, new Promise(r => setTimeout(r, ms))]).then(() => f) : null); };
       let timer = setTimeout(() => done(null), ms + EDITS_MS);
-      replyWaiters.set(replyType, done);
-      const written = writeC304(label, frame).then((sent) => {
-        if (!sent) { done(null); return; }
-        onSent();
-        if (replyWaiters.get(replyType) === done) { clearTimeout(timer); timer = setTimeout(() => done(null), ms); }   // counts from here: a save waits for edits first
-      });
+      goingOut.set(frame, () => { replyWaiters.set(replyType, done); clearTimeout(timer); timer = setTimeout(() => done(null), ms); });
+      const written = writeC304(label, frame).then((sent) => { goingOut.delete(frame); if (sent) onSent(); else done(null); });
     });
   }
+  const goingOut = new WeakMap();   // a frame -> what to do right before it is written
+  // Saves (type 3) that went out and were not answered (type 4) yet, by the preset's index. An answer names the preset but not
+  // the save, so while an earlier one is missing, the next answer can be that one's. `earlier`: a save's frame -> how many
+  // were missing when it went out.
+  const saves = { missing: new Map(), earlier: new WeakMap() };
+  const coreMayGo = fxReads.mayGo;
+  fxReads.mayGo = (payload) => {
+    if (!coreMayGo(payload)) return false;
+    if (frameType(payload) === 3) {
+      const index = fieldValue(framePayloadFields(payload), 3), missing = saves.missing.get(index) || 0;
+      saves.earlier.set(payload, missing);
+      saves.missing.set(index, missing + 1);
+    }
+    const go = goingOut.get(payload);
+    if (go) { goingOut.delete(payload); go(); }
+    return true;
+  };
   const fieldValue = (f, n) => (f && f[n] && f[n][0] ? f[n][0].value : 0);
   const coreOnC305ForReplies = window.onC305;
   window.onC305 = function (event, ...rest) {
@@ -3545,8 +3589,9 @@
         log('Ignoring transient preset-dirty notification during preset reorder.');
         return;
       }
-      if (d && d.length >= 6 && (d[1] & 0xC0) === 0xC0 && replyWaiters.size) {
+      if (d && d.length >= 6 && (d[1] & 0xC0) === 0xC0) {
         const type = d[d.length - 4] | (d[d.length - 3] << 8) | (d[d.length - 2] << 16) | (d[d.length - 1] << 24);
+        if (type === 4) { const index = fieldValue(parseProtoFields(d.slice(2, d.length - 4)), 3); saves.missing.set(index, Math.max(0, (saves.missing.get(index) || 0) - 1)); }
         const waiter = replyWaiters.get(type);
         if (waiter) { waiter(parseProtoFields(d.slice(2, d.length - 4))); return; }
       }
@@ -3643,6 +3688,7 @@
     }
     if (!connected && /disconnect/i.test(text)) {
       ui.links++;
+      saves.missing.clear();
       ui.slotsLost = false;
       ui.usage = null;   // (a scan of that pedal's presets)
       releaseLink();
@@ -6973,9 +7019,11 @@
       else if (type === 3) {
         const f = framePayloadFields(bytes);
         const index = f[3] ? f[3][0].value : 0;
-        // Test hooks: hooks.saveReply 'refused' (4: 0, nothing stored), 'none' (stored, no answer), 'other' (only for another preset).
+        // Test hooks: hooks.saveReply 'refused' (4: 0, nothing stored), 'none' (stored, no answer), 'other' (only for another preset),
+        // 'lost' (nothing stored, no answer).
         const reply4 = (at, ok) => notify(buildFrame([0x08, 0x06, 0x18, at, ...(ok ? [0x20, 0x01] : [])], 4));
         if (hooks.saveReply === 'refused') { reply4(index, false); return; }
+        if (hooks.saveReply === 'lost') return;
         presetList[index] = textField(f, 5);
         if (fwAtLeast23()) tempoBuf = tempoRun;
         if (hooks.saveReply === 'other') reply4((index + 1) % 64, true);

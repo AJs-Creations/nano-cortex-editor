@@ -282,10 +282,10 @@
   window.parseBufferedFE = function () {
     const loaded = state.protocol.metadataLoaded, names = state.presetNames;
     const answer = Boolean(parseProtoFields(state.feBytes)[18]), at = answer ? lists.asked.shift() : undefined;   // answers come in order
-    if (answer) lists.heard++;
     if (loaded && !positionsKnown()) state.protocol.metadataLoaded = false;   // the core takes the lists only once
     const result = coreParseLists.apply(this, arguments);
     if (state.presetNames === names) { state.protocol.metadataLoaded = loaded; return result; }   // not the whole lists
+    lists.heard++;   // (only whole lists: others that keep coming must not keep the requests going)
     if (positionsKnown()) return result;
     if (at === lists.change) { lists.known = at; hooks.positions(); }
     // Counted for an older request, maybe because an answer got lost: the next ones are asked for until the right one comes.
