@@ -3880,7 +3880,7 @@ async function run() {
       window.__fakePedal = (opts = {}) => {
         const f = { name: opts.name || 'Neural DSP Nano Cortex', disconnects: 0, writes: [], fail: '', stubborn: opts.stubborn || 0, services: opts.services !== false };
         const listeners = new Set();
-        const c304 = { uuid: C304_UUID, writeValueWithResponse: async (b) => { if (f.fail) throw new Error(f.fail); f.writes.push(hex(b)); } };
+        const c304 = { uuid: C304_UUID, writeValueWithResponse: async (b) => { if (f.hold) await f.hold; if (f.fail) throw new Error(f.fail); f.writes.push(hex(b)); } };   // hold: a promise the write waits for
         const c305 = { uuid: C305_UUID, startNotifications: async () => c305, addEventListener() {}, removeEventListener() {} };
         const service = { getCharacteristic: async (u) => { if (u === C304_UUID) return c304; if (u === C305_UUID) return c305; throw new Error('No Characteristics matching UUID ' + u); }, getCharacteristics: async () => [] };
         const id = 'FAKE-' + (__bt.fakes.length + 1);
@@ -4000,6 +4000,111 @@ async function run() {
       const join = async (k) => { await js(`window.${k} = __fakePedal(); __bt.offer(${k}); 0`); await waitFor('!__ui.connecting && !state.connected && !!document.querySelector(\'[data-fk="veil-connect"]\')'); await frame(); await js('document.querySelector(\'[data-fk="veil-connect"]\').click()'); await waitFor(`state.connected && state.device === ${k}.device`); await waitFor(() => wrote(k, LISTS)); };
       const leave = async (k) => { await js(`${k}.device.gatt.disconnect()`); await waitFor('!state.connected'); await frame(); };
 
+      // A pedal that was read: the lists and preset 1. The library is left out (a request of an earlier connection can still come).
+      const ready = async (k, tag = 'X') => { await js('if (!window.__library) { window.__library = window.requestLibraryContent; window.requestLibraryContent = () => {}; } 0'); await join(k); await send(lists(tag)); await waitFor(() => wrote(k, STATE)); await js('state.library.requested = true; 0'); await send(stateOf(1, [3, 4, 5, 6])); await readsIdle(); await settle(); await js('state.presetDirty = false; toast("-"); 0'); };
+      // Answers everything the editor asks for, until it asks for nothing more (after an assignment it asks half a second later).
+      const answerAll = async (tag = 'X', n = 1) => {
+        for (let i = 0, quiet = 0; i < 40 && quiet < 5; i++) {
+          const [plain, withLists, known] = await js('[fxReads.kinds.state.asked.length, fxReads.kinds.lists.asked.length, NanoLive.positionsKnown() && state.stateMode === "idle"]');
+          quiet = !plain && !withLists && known ? quiet + 1 : 0;
+          if (withLists) await send([...lists(tag).slice(0, -4), ...stateOf(n, [3, 4, 5, 6])]); else if (plain) await send(stateOf(n, [3, 4, 5, 6]));
+          await sleep(150);
+        }
+        await readsIdle(); await settle();
+      };
+      const toasted = () => js('document.getElementById("toast").textContent'), connectsAgain = 'document.getElementById("linkNoticeConnect").click()';
+      // An answer in pieces: the bytes from i to j, with the marks of its start and its end where they are in it.
+      const piece = (b, i, j = b.length) => js(`window.onC305({ target: { value: { buffer: Uint8Array.from([0xFE, ${(i ? 0 : 0x40) | (j === b.length ? 0x80 : 0)}, ...${JSON.stringify(b.slice(i, j))}]).buffer } } }); 0`);
+
+      // "Connect again" gives the connection up only when nothing is lost with it.
+      const connectsAgainSafely = async () => {
+        await ready('fakeX1');
+        const links = () => js('[fakeX1.disconnects, state.connected, document.getElementById("toast").textContent]');
+        await js(`fakeX1.hold = new Promise(r => { window.__let = r; }); setAmpKnob("gain", 60); ${connectsAgain}; 0`); await sleep(100);
+        await js('fakeX1.fail = "GATT operation failed for unknown reason."; __let(); fakeX1.hold = null; 0'); await waitFor('NanoLive.edits.failed().length > 0 || fakeX1.disconnects > 0'); await sleep(300);
+        const refused = await links();
+        check('Connect again keeps the connection when an edit was refused, and says which', refused[0] === 0 && refused[1] && /^Gain did not reach the pedal, so the connection was kept\./.test(refused[2]), JSON.stringify(refused));
+        if (refused[0]) { await leave('fakeX1'); return; }
+        await js('fakeX1.fail = ""; setAmpKnob("gain", 61); 0'); await waitFor('!NanoLive.edits.open()');
+        // An edit made, and refused, while a preview stops.
+        const STOP = '/ 94 00 00 00$/';
+        await js(`toast("-"); __ui.previewing = true; ${connectsAgain}; 0`); await waitFor(() => wrote('fakeX1', STOP));
+        await js('fakeX1.fail = "GATT operation failed for unknown reason."; setAmpKnob("bass", 70); 0'); await waitFor('NanoLive.edits.failed().length > 0');
+        await js(`fakeX1.fail = ""; { const b = fakeX1.writes.filter(w => ${STOP}.test(w)).pop().split(" ").map(x => parseInt(x, 16)); window.onC305({ target: { value: { buffer: buildFrame([0x08, 1, ...b.slice(2, -6), 0x18, 1], 149).buffer } } }); } 0`);
+        // (The pedal is read again then. Its answer closes the record of the refused edit.)
+        await waitFor('!__ui.previewing && !__ui.previewBusy'); await waitFor('state.stateMode === "current"'); await send(stateOf(1, [3, 4, 5, 6])); await sleep(300);
+        const during = await links();
+        check('… also when that edit was made while a preview stopped', during[0] === 0 && during[1] && /^Bass did not reach the pedal/.test(during[2]), JSON.stringify(during));
+        if (during[0]) { await leave('fakeX1'); return; }
+        await js('setAmpKnob("bass", 71); 0'); await waitFor('!NanoLive.edits.open()');
+        // Not while something else is under way, which would end without an outcome.
+        const under = {
+          'a save': ['state.presetDirty = true; void __nanoAgentUI.doSave()', SAVE, async () => { await answerAll(); await waitFor('!__saving()'); }],
+          'an assignment': ['state.presetDirty = false; void __nanoAgentUI.assignFootswitch("b2", 7)', ASSIGN, () => js('window.onC305({ target: { value: { buffer: buildFrame([0x08, 1, 0x20, 1], 30).buffer } } }); 0')],
+          'a delete': [`document.querySelector('.preset-row[data-n="12"]').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })); ${ctxItem('Delete')}.click(); setTimeout(() => document.querySelector(".modal .btn.primary").click(), 100)`, '/ 32 00 00 00$/', () => js('window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 11, 0x20, 1], 51).buffer } } }); 0')],
+          'a move': ['state.presetDirty = false; void __movePresetOrder(4, 9)', '/ 8F 00 00 00$/', () => js('window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 4, 0x20, 9, 0x28, 1], 144).buffer } } }); 0')],
+        }, kept = {};
+        for (const [what, [run, re, end]] of Object.entries(under)) {
+          const before = await wrote('fakeX1', re), gone = await js('fakeX1.disconnects');
+          await js(`toast("-"); ${run}; 0`); await waitFor(async () => (await wrote('fakeX1', re)) > before);
+          await js(connectsAgain + '; 0'); await sleep(250);
+          kept[what] = [(await js('fakeX1.disconnects')) - gone, await toasted()];
+          if (kept[what][0]) break;
+          await end(); await answerAll();
+        }
+        check('… and it waits for a save, an assignment, a delete or a move under way', Object.keys(kept).length === 4 && Object.values(kept).every(([n, text]) => n === 0 && /^Wait for the current pedal operation/.test(text)), JSON.stringify(kept));
+        await waitFor('!__ui.presetReorderBusy && !__saving()', 15000); await leave('fakeX1');
+      };
+
+      // An answer that breaks off, and a new one right behind it.
+      const brokenOff = async (start, answer, whole, stateOn) => {
+        let at = await start('fakeX2'); await send(whole('U', 1)); await waitFor(async () => (await js(`fakeX2.writes.slice(${at})`)).some(w => /^0C C0 08 03 18 01/.test(w))); await js('__moved'); await sleep(3100);
+        at = await js('fakeX2.writes.length'); await js('void refreshLists(); 0'); await waitFor(async () => (await js(`fakeX2.writes.slice(${at})`)).some(w => /^06 C0 08 03 01/.test(w)));
+        await piece(stateOn(3), 0, 16); await send(whole('U', 9)); await settle();
+        check('an answer that breaks off is no part of the one that comes right behind it: the loaded preset is the new one’s', (await js('[state.selectedPreset, fxReads.settled === fxReads.change].join()')) === '9,true', JSON.stringify(await js('[state.selectedPreset, fxReads.settled === fxReads.change]')));
+        await leave('fakeX2');
+        await ready('fakeX3');
+        await js('void requestCurrentPresetState(); 0'); await waitFor(async () => (await wrote('fakeX3', STATE)) > 1); await piece(lists('X'), 0, 20); await send(stateOf(4, [3, 4, 5, 6])); await settle();
+        const afterList = await js('state.selectedPreset');
+        // A new request while an answer comes in: the answer is still read whole.
+        const asked = await wrote('fakeX3', STATE), five = stateOf(5, [3, 4, 5, 6]);
+        await js('void requestCurrentPresetState(); 0'); await waitFor(async () => (await wrote('fakeX3', STATE)) > asked); await piece(five, 0, 16); await js('void requestCurrentPresetState(); 0'); await waitFor(async () => (await wrote('fakeX3', STATE)) > asked + 1); await piece(five, 16); await frame();
+        const cut = await js('state.selectedPreset'); await answerAll('X', 5);   // (asked again by itself, because two were to come)
+        check('… the same for a list that breaks off before a state, and an answer is read whole also when the state is asked for again while it comes in', afterList === 4 && cut === 5, JSON.stringify([afterList, cut]));
+        // Nobody asked: with the library still to come every such answer is looked at.
+        await js('__library(); 0'); await waitFor(() => wrote('fakeX3', '/ 4C 00 00 00$/')); await send(stateOf(7, [3, 4, 5, 6])); await frame();
+        const unasked = await js('[state.selectedPreset, fxReads.usable, fxReads.certain]'); await js('clearTimeout(state.libraryTimer); state.libraryRx = null; state.stateMode = "idle"; 0');
+        // A state answer is missing, and the request with the lists that would settle it is refused.
+        const last = await wrote('fakeX3', STATE); await js('void requestCurrentPresetState(); 0'); await waitFor(async () => (await wrote('fakeX3', STATE)) > last); await sleep(3100);
+        await js('fakeX3.fail = "refused"; requestCurrentPresetState().then(() => { fakeX3.fail = ""; window.__refused = true; }); 0'); await waitFor('window.__refused'); await send(whole('U', 8)); await frame();
+        const unaskedList = await js('[state.selectedPreset, fxReads.usable, fxReads.certain]');
+        check('a state or a list that nobody asked for is not taken over', unasked.join() === '5,false,-1' && unaskedList.join() === '5,false,-1', JSON.stringify([unasked, unaskedList]));
+        await js('delete window.__refused; 0'); await leave('fakeX3');
+      };
+
+      // A row chosen while the list is read again waits for it, unless something else is chosen or loaded meanwhile.
+      const waitingChoice = async () => {
+        const row = (n) => `document.querySelector('.preset-row[data-n="${n}"]').click()`, then = {
+          'the current row': [row(1), []], 'another row': [row(7), [7]], 'another preset on the pedal': [devicePreset(9), []],
+        }, loads = {};
+        for (const [what, [run]] of Object.entries(then)) {
+          await ready('fakeX4'); const listed = await wrote('fakeX4', LISTS);
+          await js('void renamePresetTo(20, "Fresh Name"); 0'); await waitFor(async () => (await wrote('fakeX4', LISTS)) > listed);
+          await js(`state.presetDirty = false; ${row(4)}; 0`); await sleep(100); await js(`${run}; 0`); await sleep(100);
+          await send(lists('X', { 20: len(18, [...len(1, str('Fresh Name')), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])]) })); await sleep(700);
+          loads[what] = (await js('fakeX4.writes.filter(x => / 1D 00 00 00$/.test(x))')).map(x => parseInt(x.split(' ')[5], 16) + 1);
+          await leave('fakeX4');
+        }
+        await ready('fakeX4'); { const listed = await wrote('fakeX4', LISTS); await js('void renamePresetTo(20, "Fresh Name"); 0'); await waitFor(async () => (await wrote('fakeX4', LISTS)) > listed); }
+        await js(`state.presetDirty = false; toast("-"); ${row(4)}; 0`); await sleep(100); await leave('fakeX4'); await sleep(200);
+        check('… and when the connection is lost meanwhile, the editor says that', (await toasted()) === 'The connection to the pedal was lost, so preset 4 was not loaded.', await toasted());
+        // An arrow key in the list loads its preset a moment later.
+        await ready('fakeX4'); await js(`state.presetDirty = false; document.getElementById("presetList").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })); ${row(1)}; 0`); await sleep(500);
+        loads['the current row after an arrow key'] = (await js('fakeX4.writes.filter(x => / 1D 00 00 00$/.test(x))')).length;
+        check('a preset chosen while the list is read again is not loaded once something else was chosen, also the current row, or the pedal loaded another', JSON.stringify(loads) === JSON.stringify({ 'the current row': [], 'another row': [7], 'another preset on the pedal': [], 'the current row after an arrow key': 0 }), JSON.stringify(loads));
+        await leave('fakeX4'); await js('window.requestLibraryContent = __library; ["__library", "fakeX1", "fakeX2", "fakeX3", "fakeX4", "__let"].forEach(k => delete window[k]); 0');
+      };
+
       // One answer that never comes. The page counts here as it does with a pedal; nothing is taken back, as the demo pedal does.
       // The list is in order from 1, the preset 5 is moved to 10 with 1 loaded.
       const answersMissing = async () => {
@@ -4077,6 +4182,7 @@ async function run() {
         await js('fakeW.writes.length = 0; document.getElementById("linkNoticeConnect").click()'); await waitFor(() => wrote('fakeW', LISTS), 6000); await send(whole('U', 1, after)); await waitFor(() => wrote('fakeW', STATE)); await send(stateOn(1)); await settle();
         check('… and “Connect again” makes one, with everything known again', (await js('state.connected && fakeW.device.gatt.connected')) && (await unread()) === '' && (await js('fakeW.disconnects')) > 0 && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([await unread(), await js('fakeW.disconnects')]));
         await leave('fakeW');
+        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice();
         await js('Object.assign(__reorderTimeouts, __waits); delete __ui.answerMissingMs; delete window.__waits; delete window.__moved; delete window.fakeU; delete window.fakeV; delete window.fakeW; 0');
       };
       await join('fakeP'); await send(lists('P')); await waitFor(() => wrote('fakeP', STATE)); await send(stateOf(2, [3, 4, 5, 6])); await settle();

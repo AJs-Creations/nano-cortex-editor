@@ -597,7 +597,8 @@ restrict unprivileged user namespaces (Ubuntu 24.04 and later), start it from a 
 use the deb instead.
 
 **"An answer from the pedal is missing."** The pedal didn't answer one request. Everything else works, but effect values
-can't be read until you click **Connect again**. If the editor can't tell which preset the pedal is on either, it doesn't
+can't be read until you click **Connect again**. The connection is kept when an edit did not reach the pedal: the editor
+names it, so you can set it again. If the editor can't tell which preset the pedal is on either, it doesn't
 save until then.
 
 **Something on screen doesn't match the pedal.** Click **Refresh** in the header to re-read everything. If the problem
