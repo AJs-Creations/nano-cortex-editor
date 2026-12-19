@@ -606,10 +606,11 @@
       const open = await editsDone(sound);
       if (open) { window.showSaveResult('Not saved', 'error', open); return { ok: false, text: open }; }
       ui.lastSave = null;
+      const link = ui.links;
       const { sent, why, covers } = await NanoLive.saveFor(sound, savePreset); // the outcome arrives through showSaveResult()
       const told = ui.lastSave;
       if (told && told.kind === 'ok' && told.token === sound.token) return { ok: true, text: told.text, covers };
-      const text = why ? why : !state.connected ? 'The connection to the pedal was lost, so the editor could not confirm the save of preset ' + sound.n + '.'
+      const text = why ? why : link !== ui.links ? 'The connection to the pedal was lost, so the editor could not confirm the save of preset ' + sound.n + '.'
         : !stillOn(sound) ? 'The pedal went to another preset, so ' + (sent ? 'the editor could not confirm the save of preset ' + sound.n + '.' : 'preset ' + sound.n + ' was not saved.')
           : told && told.kind === 'error' ? told.text : 'The pedal did not confirm the save.';
       if (!told || told.text !== text) window.showSaveResult(sent ? 'Not confirmed' : 'Not saved', 'error', text);
@@ -713,7 +714,7 @@
   }
   // '' when the pedal has confirmed it, else why not.
   let SAVE_AS_MS = 10000;
-  window.__saveAsMs = (ms) => { SAVE_AS_MS = ms; };   // the UX test shortens it
+  window.__saveAsMs = (ms) => { SAVE_AS_MS = ms; };   // (also a rename's) the UX test shortens it
   async function savePresetAs(n, name, sound) {
     const nameBytes = new TextEncoder().encode(name);
     const packet = new Uint8Array(12 + nameBytes.length);
@@ -727,21 +728,15 @@
     // list that is read after it on this connection: the pedal has the new name there, and had not before. (By the name in the
     // list, not by the one shown: one that can't be read shows as "Preset 7". The positions are known again only from a whole
     // list that was asked for after the save went out.)
-    let answer = null, doubt = false;
+    let answer = null;
     const link = ui.links, before = state.presetNames.get(n), earlier = () => saves.earlier.get(packet) || 0;
-    const mine = (f) => {
-      if (fieldValue(f, 3) !== n - 1) return false;
-      if (!earlier()) return true;
-      doubt = doubt || fieldValue(f, 4) !== 1;
-      return !doubt && !saves.missing.get(n - 1);
-    };
     const listed = async (over) => {
       while (!over() && !(earlier() && link === ui.links && before !== name && NanoLive.positionsKnown() && state.presetNames.get(n) === name)) await new Promise(r => setTimeout(r, 50));
       return over() ? null : { 4: [{ value: 1 }] };
     };
     const { sent, why, covers } = await NanoLive.saveFor(sound, async () => {
       let over = false;
-      const answered = writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, mine).then((f) => { over = true; return f; });
+      const answered = writeAndAwait('save preset ' + n, packet, 4, SAVE_AS_MS, undefined, ownAnswer(saves, packet, n - 1)).then((f) => { over = true; return f; });
       answer = await Promise.race([answered, listed(() => over).then((f) => f || answered)]);
     });
     ui.lastAction = '';
@@ -912,13 +907,52 @@
     if (!(await stopAnyAudition('Rename'))) return { error: 'The pedal did not confirm stopping the preview, so the preset was not renamed.' };
     { const error = refuseUnread(); if (error) return { error }; }
     if (!stillOn(sound)) { const error = 'The pedal went to another preset, so nothing was renamed.'; toast(error); render(); return { error }; }
-    const link = ui.links, sent = await renamePresetTo(n, input.value), err = link === ui.links ? sent : lostBeforeAnswer('the new name of preset ' + n);
-    if (err) { toast(err); return { error: err }; }
+    const name = input.value.trim(), error = await renamePresetTo(n, name);
     ui.sideSig = '';
-    toast('Renamed preset ' + n + ' to ' + input.value.trim());
+    toast(error || 'Renamed preset ' + n + ' to ' + name);
     render();
-    return { number: n, name: input.value.trim() };
+    return error ? { error } : { number: n, name };
   }
+  // '' once the pedal has confirmed it, else why not. (The core's own takes the write for the answer.) The pedal answers with
+  // type 112 { 3: index, 4: 1 } (docs/INVESTIGATION.md §4), or the list that is read after it has the new name.
+  let renameRunning = false;
+  window.renamePresetTo = async function (n, entered) {
+    const name = String(entered).trim(), bytes = Array.from(new TextEncoder().encode(name));
+    if (name.length < 4) return 'Preset name must have at least 4 characters.';
+    if ([...state.presetNames].some(([i, other]) => i !== n && String(other).trim().toLowerCase() === name.toLowerCase())) return 'This preset name already exists.';
+    if (bytes.length > 64) return 'Preset name is too long.';
+    if (renameRunning) return 'A rename is already running. Try again when it is done.';
+    renameRunning = true;
+    ui.lastAction = 'Renaming preset ' + n + '\u2026'; renderStatus();
+    try {
+      const frame = buildFrame([0x08, 0x01, 0x18, ...encodeVarint(n - 1), 0x22, bytes.length, ...bytes], MSG.RenamePresetRequest);
+      const link = ui.links, placed = NanoLive.placed, went = () => renames.earlier.has(frame);
+      const samePlace = () => link === ui.links && NanoLive.placed === placed && !NanoLive.shifted;   // (no preset was moved since)
+      const listed = () => went() && samePlace() && NanoLive.positionsKnown();   // a whole list that was asked for after it
+      const inList = () => listed() && state.presetNames.get(n) === name;
+      let over = false;
+      const answered = writeAndAwait('Rename preset ' + n + ' to "' + name + '"', frame, MSG.RenamePresetResponse, SAVE_AS_MS, undefined, ownAnswer(renames, frame, n - 1)).then((f) => { over = true; return f; });
+      const answer = await Promise.race([answered, waitUntil(() => over || inList(), 2 * SAVE_AS_MS + EDITS_MS).then((found) => (found && !over ? { 4: [{ value: 1 }] } : answered))]);
+      if (!answer && link === ui.links) {
+        if (!went()) return 'Rename failed: the Bluetooth write did not go through.';
+        await waitUntil(() => link !== ui.links || NanoLive.positionsKnown() || !NanoLive.readingList, SAVE_AS_MS);
+      }
+      if (!answer && link !== ui.links) return lostBeforeAnswer('the new name of preset ' + n);
+      if (answer ? fieldValue(answer, 4) !== 1 : !inList()) {
+        log('Rename FAILED: ' + (answer ? 'the pedal refused it' : 'no reply'));
+        if (answer) return 'The pedal refused the new name, so preset ' + n + ' was not renamed.';
+        const now = listed() && state.presetNames.get(n);
+        return 'The pedal did not confirm the new name of preset ' + n + '. ' + (now ? 'Read again, the preset is called ' + now + '.' : 'It could not be read again either: look at it once the list was read again.') + ' Nothing was sent again.';
+      }
+      log('Rename confirmed');
+      if (samePlace()) {
+        if (levelStore.marks[n]) { levelStore.marks[n].name = name; saveLevelStore(); }   // the levelled mark goes with the name
+        state.presetNames.set(n, name);
+        state.emptyPresets.delete(n);
+      }
+      return '';
+    } finally { renameRunning = false; ui.lastAction = ''; }
+  };
 
   // ------------------------------------------------------------------ tuner
   function toggleTuner() {
@@ -3607,28 +3641,42 @@
     });
   }
   const goingOut = new WeakMap();   // a frame -> what to do right before it is written
-  // Saves (type 3) that went out and were not answered (type 4) yet, by the preset's index. An answer names the preset but not
-  // the save, so while an earlier one is missing, the next answer can be that one's. `earlier`: a save's frame -> how many
-  // were missing when it went out.
-  const saves = { missing: new Map(), earlier: new WeakMap() };
+  // Saves (type 3) and renames (111) that went out and were not answered (type 4, 112) yet, by the preset's index. An answer
+  // names the preset but not the save, so while an earlier one is missing, the next answer can be that one's. `earlier`: the
+  // frame -> how many were missing when it went out; none for one that did not go out.
+  const saves = { missing: new Map(), earlier: new WeakMap() }, renames = { missing: new Map(), earlier: new WeakMap() };
+  const asksFor = { 3: saves, [MSG.RenamePresetRequest]: renames }, answersTo = { 4: saves, [MSG.RenamePresetResponse]: renames };
+  // For writeAndAwait: whether an answer is this frame's. While an earlier one is missing, only once every answer is in, all good.
+  function ownAnswer(sent, frame, index) {
+    let doubt = false;
+    return (f) => {
+      if (fieldValue(f, 3) !== index) return false;
+      if (!sent.earlier.get(frame)) return true;
+      doubt = doubt || fieldValue(f, 4) !== 1;
+      return !doubt && !sent.missing.get(index);
+    };
+  }
   const coreMayGo = fxReads.mayGo;
   fxReads.mayGo = (payload) => {
     if (!coreMayGo(payload)) return false;
-    if (frameType(payload) === 3) {
-      const index = fieldValue(framePayloadFields(payload), 3), missing = saves.missing.get(index) || 0;
-      saves.earlier.set(payload, missing);
-      saves.missing.set(index, missing + 1);
+    const sent = asksFor[frameType(payload)];
+    if (sent) {
+      const index = fieldValue(framePayloadFields(payload), 3), missing = sent.missing.get(index) || 0;
+      sent.earlier.set(payload, missing);
+      sent.missing.set(index, missing + 1);
     }
     const go = goingOut.get(payload);
     if (go) { goingOut.delete(payload); go(); }
     return true;
   };
-  // The link refused it: the pedal has no such save to answer. (Unless an answer came all the same.)
+  // The link refused it: the pedal has no such save or rename to answer. (Unless an answer came all the same.)
   const coreRefused = fxReads.refused;
   fxReads.refused = (payload) => {
-    if (saves.earlier.has(payload)) {
-      const index = fieldValue(framePayloadFields(payload), 3), missing = saves.earlier.get(payload);
-      if ((saves.missing.get(index) || 0) > missing) saves.missing.set(index, missing);
+    const sent = asksFor[frameType(payload)];
+    if (sent && sent.earlier.has(payload)) {
+      const index = fieldValue(framePayloadFields(payload), 3), missing = sent.earlier.get(payload);
+      if ((sent.missing.get(index) || 0) > missing) sent.missing.set(index, missing);
+      sent.earlier.delete(payload);
     }
     return coreRefused(payload);
   };
@@ -3644,7 +3692,8 @@
       }
       if (d && d.length >= 6 && (d[1] & 0xC0) === 0xC0) {
         const type = d[d.length - 4] | (d[d.length - 3] << 8) | (d[d.length - 2] << 16) | (d[d.length - 1] << 24);
-        if (type === 4) { const index = fieldValue(parseProtoFields(d.slice(2, d.length - 4)), 3); saves.missing.set(index, Math.max(0, (saves.missing.get(index) || 0) - 1)); }
+        const sent = answersTo[type];
+        if (sent) { const index = fieldValue(parseProtoFields(d.slice(2, d.length - 4)), 3); sent.missing.set(index, Math.max(0, (sent.missing.get(index) || 0) - 1)); }
         const waiter = replyWaiters.get(type);
         if (waiter) { waiter(parseProtoFields(d.slice(2, d.length - 4))); return; }
       }
@@ -3741,7 +3790,7 @@
     }
     if (!connected && /disconnect/i.test(text)) {
       ui.links++;
-      saves.missing.clear(); saves.earlier = new WeakMap();
+      for (const sent of [saves, renames]) { sent.missing.clear(); sent.earlier = new WeakMap(); }
       for (const end of [...replyWaiters.values()]) end(null);   // no answer to anything sent on this connection can come any more
       ui.slotsLost = false;
       ui.usage = null;   // (a scan of that pedal's presets)
@@ -7155,8 +7204,9 @@
       }
       else if (type === MSG.RenamePresetRequest) {
         const f = framePayloadFields(bytes);
-        presetList[f[3] ? f[3][0].value : 0] = textField(f, 4);
-        reply(buildFrame([0x20, 0x01], MSG.RenamePresetResponse));
+        const index = fieldValue(f, 3);
+        presetList[index] = textField(f, 4);
+        notify(buildFrame([0x18, index, 0x20, 0x01], MSG.RenamePresetResponse));   // via onC305, where the answer is read
       }
       else if (type === MSG_PRESET_MOVE) {
         // 143 { 1: 4, 3: from, 4: to } → 144 { 1: 6, 3: from, 4: to, 5: 1 }: the demo pedal moves the preset (and what

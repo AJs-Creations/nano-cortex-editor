@@ -1,0 +1,58 @@
+The check after a save belongs to the connection the save went out on. After a lost connection, a clean state of the next one
+confirmed it and cleared the edits made there.
+- `fxReads.links` counts the connections. Once the connection is another one, the save ends without a word of its own: it is
+  not known then, and whoever asked for it says so.
+Applies on top of 0007.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3508,6 +3508,7 @@
+       // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
+       // for once more, and only that answer, or a new link, allows reads.
+       owed: 0, again: false, tail: [], turning: null,
++      links: 0,   // counts the connections: what waited on one is not for the next
+       // Answers with the lists can be told from those without, so what one kind still owes doesn't touch the other. An answer
+       // that can only be the one to its request is certain, whatever else is missing (`settled`: the `change` of the last such
+       // one). It tells which preset is loaded; no 137 goes out for it while any answer is missing. `asked`: each kind's
+@@ -3517,6 +3518,7 @@
+       cut: { change: 0, times: 0 },     // answers that were not whole, since the last change
+       connected() {
+         clearTimeout(fxReads.askTimer);
++        fxReads.links++;
+         Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
+           kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } } });
+         fxReads.change++;
+@@ -7986,7 +7988,7 @@
+       if (!state.connected) { showSaveResult('Not connected', 'error', 'Connect to the Nano first.'); return; }
+       if (state.saveBusy) return;
+       state.saveBusy = true;
+-      const preset = state.selectedPreset;
++      const preset = state.selectedPreset, link = fxReads.links, lost = () => !state.connected || fxReads.links !== link;
+       showSaveResult('Saving…', '', 'Saving preset ' + preset);
+       try {
+         const name = state.presetNames.get(preset);
+@@ -7995,16 +7997,21 @@
+           return;
+         }
+         const mic = await storeCabMic();   // a mic that was tried out goes into the cab slot first
+-        if (!state.connected) return;
+-        if (!await writeC304('save preset ' + preset, savePresetFrame(preset, name))) {
++        if (lost()) return;
++        const sent = await writeC304('save preset ' + preset, savePresetFrame(preset, name));
++        if (lost()) return;   // (not known then; whoever asked for the save says so)
++        if (!sent) {
+           showSaveResult('Save failed', 'error', 'The Bluetooth write failed: preset ' + preset + ' was not saved.');
+           return;
+         }
+         state.emptyPresets.delete(preset);   // also when the check below fails: it may be in use now
+         await new Promise(r => setTimeout(r, 150));
++        if (lost()) return;
+         const checked = waitForPresetState(preset, 5000);
+         requestCurrentPresetState();
+-        if (!await checked) { showSaveResult('Not confirmed', 'error', 'The Nano did not answer the check after saving preset ' + preset + '.'); return; }
++        const answered = await checked;
++        if (lost()) return;
++        if (!answered) { showSaveResult('Not confirmed', 'error', 'The Nano did not answer the check after saving preset ' + preset + '.'); return; }
+         if (state.presetDirty) { showSaveResult('Not confirmed', 'error', 'The Nano still reports unsaved changes in preset ' + preset + '.'); return; }
+         const micLeft = mic && mic.problem ? state.cabIR.micPending : null;
+         clearLocalEdit();

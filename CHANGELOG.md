@@ -79,6 +79,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   pedal again and tells which preset the footswitch loads. Until that is known, no old assignment is shown. When the
   connection is lost right after an assignment, a rename or a save went out, the editor no longer says that it wasn't sent,
   or that it worked: it says that it could not be confirmed.
+- **Rename:** a preset counts as renamed only once the pedal has confirmed it. When the pedal refuses the name, or doesn't
+  answer and the list read after it has another one, the editor and AI assistants say so. Before, they reported it as done.
 - **Slot usage:** only a complete scan says which slots are in use. After one that stopped early no slot is called free any
   more, also not in the question before a slot is overwritten. A scan interrupted by a lost connection leaves no result.
 

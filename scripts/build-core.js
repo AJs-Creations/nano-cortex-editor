@@ -63,7 +63,7 @@ const ENTRY = [
   'state', 'MSG', 'FX_BLOCK_KEYS', '$', 'connectAll', 'disconnect', 'refreshLists', 'onC305',
   'syncMetadataAndState', 'requestCurrentPresetState', 'waitForPresetState',
   // presets
-  'selectPreset', 'savePreset', 'renamePresetTo', 'presetChangeFrame', 'PRESET_CHANGE_ACK',
+  'selectPreset', 'savePreset', 'presetChangeFrame', 'PRESET_CHANGE_ACK',
   // capture / cab
   'setCapture', 'selectCaptureSlot', 'selectCabIRSlot', 'setCaptureVolumeDb',
   'setCabIRLevelDb', 'setCabIRHighPassHz', 'setCabIRLowPassHz', 'setCabIRMicPosition', 'isFactoryCabIR',
