@@ -4169,6 +4169,47 @@ async function run() {
         await leave('fakeX4'); await js('["fakeX1", "fakeX2", "fakeX3", "fakeX4", "__let"].forEach(k => delete window[k]); 0');
       };
 
+      // The connection is lost after a frame went out: the pedal may have taken it, so it is never called not sent.
+      const lostWhileSending = async () => {
+        const GONE = 'GATT Server is disconnected. Cannot perform GATT operations.', orders = {
+          'the link goes before the write is reported as done': { hold: true }, 'the link goes before the write is reported as failed': { hold: true, fail: GONE },
+          'the link goes after the write is reported as done': {}, 'the failed write is the first sign of it': { fail: GONE, silent: true },
+        }, actions = {
+          assign_footswitch: [{ footswitch: 'IA', preset: 7 }, /^TX Assign preset 7/, Object.keys(orders)],
+          rename: [{ name: 'Fresh Name' }, /^TX Rename preset 1/, Object.keys(orders).filter(o => !/after/.test(o))],   // (reported as done on the link is all a rename gets)
+          save: [{}, /^TX save preset 1/, Object.keys(orders).filter(o => /failed/.test(o))],
+          save_as: [{ number: 7, name: 'Fresh Name' }, /^TX save preset 7/, Object.keys(orders)],
+        };
+        // `answer`: the pedal's answer, which comes before the link goes. What the editor says, and what it has of the pedal after that.
+        const run = async (tool, { hold, fail = '', silent }, answer = '') => {
+          const [args, label] = actions[tool], out = () => js(`__ui.logs.filter(l => ${label}.test(l.text)).length`);
+          await ready('fakeZ'); const before = await out();
+          await js(`state.presetDirty = ${tool === 'save'}; window.__done = __agent.run('${tool}', ${JSON.stringify(args)}, 'Test'); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")');
+          if (hold) await js('fakeZ.hold = new Promise(r => { window.__let = r; }); 0');
+          if (silent) await js(`fakeZ.device.gatt.connected = false; fakeZ.fail = ${JSON.stringify(fail)}; 0`);
+          await js('document.querySelector(".modal .btn.primary").click(); 0'); await waitFor(async () => (await out()) > before);
+          if (!hold && !fail) await waitFor('!gattWritePumpRunning');
+          if (answer) { await js(answer); await sleep(50); }
+          if (!silent) await js(`fakeZ.device.gatt.disconnect(); fakeZ.fail = ${JSON.stringify(fail)}; ${hold ? 'setTimeout(__let, 10);' : ''} 0`);
+          const r = await js('__done'), seen = await js('[document.getElementById("toast").textContent, state.connected, state.presetNames.size, Object.values(state.presetSlots).join()]');
+          if (seen[1]) await leave('fakeZ');
+          return { r, seen };
+        };
+        for (const [tool, [, , which]] of Object.entries(actions)) {
+          const said = {};
+          for (const o of which) { const { r, seen } = await run(tool, orders[o]); said[o] = [r.ok, r.error || r.result, seen[0] === r.error]; }
+          check('the connection is lost after ' + { assign_footswitch: 'a footswitch assignment', rename: 'a rename', save: 'a save', save_as: 'a Save as' }[tool] + ' went out: the editor and the assistant are told that it could not be confirmed', Object.values(said).every(([ok, why, toasted]) => ok === false && /^The connection to the pedal was lost, so the editor could not confirm /.test(why) && toasted), JSON.stringify(said));
+        }
+        // Refused with the link up is the one case in which it did not reach the pedal.
+        await ready('fakeZ'); await js('fakeZ.fail = "GATT operation failed for unknown reason."; state.presetDirty = false; 0'); await js('__nanoAgentUI.assignFootswitch("a1", 6)');
+        check('… an assignment that the link refused did not reach the pedal', (await toasted()) === 'The assignment of footswitch IA did not reach the pedal.', await toasted()); await js('fakeZ.fail = ""; 0'); await leave('fakeZ');
+        // The answer came, then the link went before the write was reported: it was done, but nothing of it is written into what belongs to the next connection.
+        const yes = (type, field) => `window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, ${field}0x20, 1], ${type}).buffer } } }); 0`;
+        const assigned = await run('assign_footswitch', orders['the link goes before the write is reported as done'], yes(30, '')), saved = await run('save_as', orders['the link goes before the write is reported as done'], yes(4, '0x18, 6, '));
+        check('an action confirmed right before the connection is lost leaves nothing in the state of the next one', assigned.r.ok && saved.r.ok && [assigned, saved].every(({ seen }) => seen[1] === false && seen[2] === 0 && seen[3] === '-1,-1,-1,-1'), JSON.stringify([assigned, saved]));
+        await js('["fakeZ", "__let", "__done"].forEach(k => delete window[k]); 0');
+      };
+
       // Save as into a preset where an earlier save was not answered: only the pedal's own word confirms it, on this connection.
       const saveAsConfirmed = async () => {
         const yes = 'window.onC305({ target: { value: { buffer: buildFrame([0x08, 6, 0x18, 6, 0x20, 1], 4).buffer } } }); 0', entry = (name) => len(18, [...len(1, name), ...len(4, [...len(1, str('x')), ...len(2, str('x'))])]);
@@ -4283,7 +4324,7 @@ async function run() {
         await js('fakeW.writes.length = 0; document.getElementById("linkNoticeConnect").click()'); await waitFor(() => wrote('fakeW', LISTS), 6000); await send(whole('U', 1, after)); await waitFor(() => wrote('fakeW', STATE)); await send(stateOn(1)); await settle();
         check('… and “Connect again” makes one, with everything known again', (await js('state.connected && fakeW.device.gatt.connected')) && (await unread()) === '' && (await js('fakeW.disconnects')) > 0 && (await js('document.getElementById("linkNotice").hidden')), JSON.stringify([await unread(), await js('fakeW.disconnects')]));
         await leave('fakeW');
-        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice(); await saveAsConfirmed(); await js('window.requestLibraryContent = __library; delete window.__library; 0');
+        await connectsAgainSafely(); await brokenOff(start, answer, whole, stateOn); await waitingChoice(); await saveAsConfirmed(); await lostWhileSending(); await js('window.requestLibraryContent = __library; delete window.__library; 0');
         await js('Object.assign(__reorderTimeouts, __waits); delete __ui.answerMissingMs; delete window.__waits; delete window.__moved; delete window.fakeU; delete window.fakeV; delete window.fakeW; 0');
       };
       await join('fakeP'); await send(lists('P')); await waitFor(() => wrote('fakeP', STATE)); await send(stateOf(2, [3, 4, 5, 6])); await settle();

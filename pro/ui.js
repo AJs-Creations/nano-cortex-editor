@@ -526,6 +526,9 @@
     return true;
   }
 
+  // Something went out and the connection was lost before its answer: the pedal may have taken it or not.
+  const lostBeforeAnswer = (what) => 'The connection to the pedal was lost, so the editor could not confirm ' + what + '. Check it after connecting again.';
+
   // What is on screen is what gets saved, so every edit has to be on the pedal first (NanoLive.edits), also one made while
   // this waits. '' when they are, else why nothing can be saved.
   const EDITS_MS = 10000;
@@ -748,8 +751,7 @@
     if (answer && fieldValue(answer, 4) !== 1) return 'The pedal refused to save preset ' + n + ', so nothing was saved there.';
     if (!answer && earlier()) return 'The editor can\u2019t tell whether the pedal saved this as preset ' + n + ': an earlier save there was not answered either. Nothing was sent again. Use another name or another preset.';
     if (!answer) return 'The pedal did not confirm the save as preset ' + n + '. Nothing was sent again: look at preset ' + n + ' once the list was read again.';
-    state.presetNames.set(n, name);
-    state.emptyPresets.delete(n);
+    if (link === ui.links) { state.presetNames.set(n, name); state.emptyPresets.delete(n); }
     if (ui.demo) demo.store(n);
     ui.sideSig = '';
     const told = 'Saved as preset ' + n + ', ' + name;
@@ -786,7 +788,7 @@
     if (loaded) soundGoes();
     const ok = await deletePresetOnPedal(n);
     if (!ok) { toast(ok === false ? 'The pedal refused to delete preset ' + n : 'The pedal did not confirm deleting preset ' + n + '. The list shows it as it is once it was read again.'); if (loaded && state.connected) requestCurrentPresetState(); render(); return; }
-    state.presetNames.set(n, 'Empty');   // (free again only once the pedal lists it as empty)
+    if (link === ui.links) state.presetNames.set(n, 'Empty');   // (free again only once the pedal lists it as empty)
     if (ui.demo) demo.erase(n);
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
@@ -862,7 +864,8 @@
     const lostBefore = ui.slotsLost;
     ui.slotsLost = true;
     const f = await writeAndAwait('Assign preset ' + n + ' to footswitch ' + fs.label, footswitchFrame(slotKey, presetIndex), MSG.SetPresetSlotsResponse, REORDER_TIMEOUTS.assign, () => { went = true; });
-    if (f || !went) ui.slotsLost = ui.slotsLost && lostBefore;   // (a state read meanwhile settled it)
+    if (!f && link !== ui.links) return problem(lostBeforeAnswer('the assignment of footswitch ' + fs.label));
+    if ((f || !went) && link === ui.links) ui.slotsLost = ui.slotsLost && lostBefore;   // (a state read meanwhile settled it)
     if (fieldValue(f, 4) !== 1) {
       window.log('Footswitch assignment FAILED: ' + (f ? 'the pedal refused it' : went ? 'no reply' : 'not sent'));
       if (drops && !went && state.connected && link === ui.links) requestCurrentPresetState();   // (one that went out: the core asks)
@@ -881,7 +884,7 @@
       const now = state.presetSlots[slotKey] + 1;
       return problem(told + 'Read again, the footswitch loads preset ' + now + ', ' + presetName(now) + '. Nothing was sent again.');
     }
-    state.presetSlots = { ...state.presetSlots, [slotKey]: presetIndex };
+    if (link === ui.links) state.presetSlots = { ...state.presetSlots, [slotKey]: presetIndex };
     if (dirty && ui.demo) demo.load(state.selectedPreset);   // the pedal is back on the stored preset
     window.log('Assigned preset ' + n + ' to footswitch ' + fs.label);
     toast('Preset ' + n + ' on footswitch ' + fs.label);
@@ -909,7 +912,7 @@
     if (!(await stopAnyAudition('Rename'))) return { error: 'The pedal did not confirm stopping the preview, so the preset was not renamed.' };
     { const error = refuseUnread(); if (error) return { error }; }
     if (!stillOn(sound)) { const error = 'The pedal went to another preset, so nothing was renamed.'; toast(error); render(); return { error }; }
-    const err = await renamePresetTo(n, input.value);
+    const link = ui.links, sent = await renamePresetTo(n, input.value), err = link === ui.links ? sent : lostBeforeAnswer('the new name of preset ' + n);
     if (err) { toast(err); return { error: err }; }
     ui.sideSig = '';
     toast('Renamed preset ' + n + ' to ' + input.value.trim());
@@ -2110,7 +2113,9 @@
   function trackEditWrites() { const list = trackedWrites = []; return () => { trackedWrites = null; return Promise.all(list); }; }
   const coreWriteC304 = window.writeC304;
   window.writeC304 = function (label, payload) {
-    if (!NanoLive.editKey(payload, arguments[2])) return coreWriteC304.apply(this, arguments);
+    // One that failed because the link is gone is reported once the disconnect is known: the pedal may have it, so whoever
+    // waits for it must not take it for refused.
+    if (!NanoLive.editKey(payload, arguments[2])) return coreWriteC304.apply(this, arguments).then((ok) => (ok || !writeFailPending ? ok : new Promise(r => setTimeout(() => r(ok), 0))));
     // A cab value set here is known from now on; unless the pedal doesn't take it: what it has then isn't known either.
     const cabValue = frameType(payload) === 94 ? CAB_PARAMS[payload[2]] : null;
     if (cabValue) cabTone.note([cabValue]);
@@ -2620,7 +2625,7 @@
       toast('Finish the current pedal action before deleting an IR.');
       return;
     }
-    const slots = irSlotsHolding(item.name);
+    const link = ui.links, slots = irSlotsHolding(item.name);
     const playing = activeIRSlot();
     const where = state.cabIR.fromLibrary && sameName(state.currentIR.shortName, item.name)
       ? ' The current preset plays it straight from the library.'
@@ -2668,7 +2673,7 @@
     state.library.loaded = false;
     state.library.requested = false;
     const refreshed = await ensureLibrary();
-    if (!refreshed) {
+    if (!refreshed && link === ui.links) {
       state.library.irUser = state.library.irUser.filter(candidate => candidate.index !== current.index);
     }
     render();
