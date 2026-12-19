@@ -701,7 +701,7 @@ const fxReads = {
       // one). It tells which preset is loaded; no 137 goes out for it while any answer is missing. `asked`: each kind's
       // `change` at its requests that may still be answered.
       kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
-      settled: -1, certain: -1, usable: true, bytes: [], withLists: false, askTimer: null,
+      settled: -1, certain: -1, usable: true, bytes: [], answer: [], withLists: false, askTimer: null,
       cut: { change: 0, times: 0 },     // answers that were not whole, since the last change
       connected() {
         clearTimeout(fxReads.askTimer);
@@ -720,21 +720,22 @@ const fxReads = {
         const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
         if (!(first && last)) {   // (a short message between the packets of a long one)
           fxReads.tail = last ? [] : tail;
-          if (first) { fxReads.bytes = []; fxReads.certain = -1; fxReads.usable = true; }
+          // A new answer: what came of one before it, which broke off, is no part of it.
+          if (first) { fxReads.bytes = []; fxReads.certain = -1; fxReads.usable = true; state.stateBytes = []; state.feBytes = []; }
           for (const b of data.slice(2)) fxReads.bytes.push(b);
         }
         if (last && tail.join() === '2,0,0,0') {
           const fields = parseProtoFields(first ? Array.from(data.slice(2)) : fxReads.bytes);
           fxReads.answered(fields[17] || fields[18] || fields[19] ? 'lists' : 'state', isWholeState(fields));
         }
-        if (last && !first) fxReads.bytes = [];
+        if (last && !first) { fxReads.answer = fxReads.bytes; fxReads.bytes = []; }
       },
       answered(kind = 'state', whole = true) {
         const k = fxReads.kinds[kind];
         // Which of several requests it is for can't be told. It is worth nothing then, unless all were asked since the last change.
         fxReads.usable = k.asked.every(change => change === fxReads.change);
         fxReads.certain = k.asked.length === 1 && k.clean && whole ? k.asked[0] : -1;
-        if (!k.asked.length) return;   // nobody asked for it
+        if (!k.asked.length) { fxReads.usable = false; return; }   // nobody asked for it
         k.asked.shift();
         if (fxReads.owed && --fxReads.owed === 0 && fxReads.again) setTimeout(fxReads.askAgain, 50);
       },
@@ -1203,6 +1204,7 @@ function onC305(event) {
         if (state.stateMode === 'current') {
           appendCurrentStatePayload(data);
           if (last) {
+            state.stateBytes = fxReads.answer;   // all of it, also when a new request was made while it came
             if (state.stateTimer) clearTimeout(state.stateTimer);
             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
               const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
@@ -1221,6 +1223,7 @@ function onC305(event) {
           appendFEStreamPayload(data);
           state.feLastPacketAt = Date.now();
           if (last) {
+            state.feBytes = fxReads.answer;
             if (state.feTimer) clearTimeout(state.feTimer);
             parseBufferedFE();
           } else {

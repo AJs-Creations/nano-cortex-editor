@@ -10,12 +10,12 @@ Applies on top of 0006.
 @@ -3514,6 +3514,7 @@
        // `change` at its requests that may still be answered.
        kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
-       settled: -1, certain: -1, usable: true, bytes: [], withLists: false, askTimer: null,
+       settled: -1, certain: -1, usable: true, bytes: [], answer: [], withLists: false, askTimer: null,
 +      cut: { change: 0, times: 0 },     // answers that were not whole, since the last change
        connected() {
          clearTimeout(fxReads.askTimer);
          Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
-@@ -3945,13 +3946,23 @@
+@@ -3946,13 +3947,23 @@
      // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
      // asked for once more, or the one still to come is the right one.
      function takeStateAnswer() {
@@ -42,7 +42,7 @@ Applies on top of 0006.
      // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
      // footswitches and the current preset come with the first lists and state.
      function forgetPedal() {
-@@ -4093,7 +4104,7 @@
+@@ -4096,7 +4107,7 @@
  
      function scheduleCurrentStateParse() {
        if (state.stateTimer) clearTimeout(state.stateTimer);
