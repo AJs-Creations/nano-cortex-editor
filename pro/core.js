@@ -696,14 +696,17 @@ const fxReads = {
       // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
       // for once more, and only that answer, or a new link, allows reads.
       owed: 0, again: false, tail: [], turning: null,
+      links: 0,   // counts the connections: what waited on one is not for the next
       // Answers with the lists can be told from those without, so what one kind still owes doesn't touch the other. An answer
       // that can only be the one to its request is certain, whatever else is missing (`settled`: the `change` of the last such
       // one). It tells which preset is loaded; no 137 goes out for it while any answer is missing. `asked`: each kind's
       // `change` at its requests that may still be answered.
       kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
       settled: -1, certain: -1, usable: true, bytes: [], answer: [], withLists: false, askTimer: null,
+      cut: { change: 0, times: 0 },     // answers that were not whole, since the last change
       connected() {
         clearTimeout(fxReads.askTimer);
+        fxReads.links++;
         Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
           kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } } });
         fxReads.change++;
@@ -1091,11 +1094,19 @@ function stateWithoutLists(bytes) {
     }
 
 function takeStateAnswer() {
-      if (fxReads.usable) { parseBufferedCurrentState(); return; }
-      log('Ignored a state answer that may be from before the last change.');
+      const fields = parseProtoFields(state.stateBytes), whole = isWholeState(fields) || Boolean(fields[23]);   // (23: capture mode)
+      if (whole && fxReads.usable) { parseBufferedCurrentState(); return; }
+      log(whole ? 'Ignored a state answer that may be from before the last change.' : 'Ignored a state answer that is not whole: it does not tell which preset is loaded.');
       state.stateBytes = [];
       if (!fxReads.kinds[fxReads.withLists ? 'lists' : 'state'].asked.length) state.stateMode = 'idle';
-      fxReads.askUseful();
+      if (fxReads.cut.change !== fxReads.change) fxReads.cut = { change: fxReads.change, times: 0 };
+      if (whole || ++fxReads.cut.times < 3) fxReads.askUseful();   // (one that is never whole isn't asked for without end)
+    }
+
+function dropStateAnswer() {
+      log('Ignored a state answer whose end did not come.');
+      state.stateBytes = [];
+      state.stateMode = 'idle';
     }
 
 function forgetPedal() {
@@ -1236,7 +1247,7 @@ const presetStateWaiters = [];
 
 function scheduleCurrentStateParse() {
       if (state.stateTimer) clearTimeout(state.stateTimer);
-      state.stateTimer = setTimeout(parseBufferedCurrentState, 2000);   // only if the last packet got lost
+      state.stateTimer = setTimeout(dropStateAnswer, 2000);   // only if the last packet got lost
     }
 
 function parseBufferedCurrentState() {
@@ -3083,30 +3094,6 @@ function handleTypedMessage(data) {
       return false;
     }
 
-async function renamePresetTo(preset, entered) {
-      const name = String(entered).trim();
-      if (name.length < 4) return 'Preset name must have at least 4 characters.';
-      const taken = Array.from(state.presetNames.entries()).some(([i, n]) => i !== preset && String(n).trim().toLowerCase() === name.toLowerCase());
-      if (taken) return 'This preset name already exists.';
-
-      const nameBytes = Array.from(new TextEncoder().encode(name));
-      if (nameBytes.length > 64) return 'Preset name is too long.';
-
-      // RenamePresetRequestMessage { 1: action=UPDATE, 3: presetIndex, 4: presetNewName }
-      const sent = await writeC304('Rename preset ' + preset + ' to "' + name + '"', buildFrame([
-        0x08, 0x01,
-        0x18, ...encodeVarint(preset - 1),
-        0x22, nameBytes.length, ...nameBytes
-      ], MSG.RenamePresetRequest));
-      if (!sent) return 'Rename failed: the Bluetooth write did not go through.';
-
-      if (levelStore.marks[preset]) { levelStore.marks[preset].name = name; saveLevelStore(); }   // the levelled mark goes with the name
-      state.presetNames.set(preset, name);
-      state.emptyPresets.delete(preset);
-      renderPresetSelect();
-      return null;
-    }
-
 function requestLibraryContent(retry) {
       if (!state.connected) return;
       // (not while the controller answers in several packets either: those are not told apart from the library's)
@@ -4243,7 +4230,7 @@ async function savePreset() {
       if (!state.connected) { showSaveResult('Not connected', 'error', 'Connect to the Nano first.'); return; }
       if (state.saveBusy) return;
       state.saveBusy = true;
-      const preset = state.selectedPreset;
+      const preset = state.selectedPreset, link = fxReads.links, lost = () => !state.connected || fxReads.links !== link;
       showSaveResult('Saving…', '', 'Saving preset ' + preset);
       try {
         const name = state.presetNames.get(preset);
@@ -4252,16 +4239,21 @@ async function savePreset() {
           return;
         }
         const mic = await storeCabMic();   // a mic that was tried out goes into the cab slot first
-        if (!state.connected) return;
-        if (!await writeC304('save preset ' + preset, savePresetFrame(preset, name))) {
+        if (lost()) return;
+        const sent = await writeC304('save preset ' + preset, savePresetFrame(preset, name));
+        if (lost()) return;   // (not known then; whoever asked for the save says so)
+        if (!sent) {
           showSaveResult('Save failed', 'error', 'The Bluetooth write failed: preset ' + preset + ' was not saved.');
           return;
         }
         state.emptyPresets.delete(preset);   // also when the check below fails: it may be in use now
         await new Promise(r => setTimeout(r, 150));
+        if (lost()) return;
         const checked = waitForPresetState(preset, 5000);
         requestCurrentPresetState();
-        if (!await checked) { showSaveResult('Not confirmed', 'error', 'The Nano did not answer the check after saving preset ' + preset + '.'); return; }
+        const answered = await checked;
+        if (lost()) return;
+        if (!answered) { showSaveResult('Not confirmed', 'error', 'The Nano did not answer the check after saving preset ' + preset + '.'); return; }
         if (state.presetDirty) { showSaveResult('Not confirmed', 'error', 'The Nano still reports unsaved changes in preset ' + preset + '.'); return; }
         const micLeft = mic && mic.problem ? state.cabIR.micPending : null;
         clearLocalEdit();

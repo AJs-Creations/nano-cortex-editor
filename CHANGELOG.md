@@ -22,18 +22,23 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   confirm the save when that had already gone out. **Save and switch**, **Save and assign** and **Save and reorder** stop
   as a whole when the pedal changes presets while the question is open. Until the new preset has been read, switches and
   pickers do nothing and say why; when its state never arrives, the editor says to press **Refresh**.
-- **Save:** **Save and switch**, **Save and assign** and **Save and reorder** go on only when the pedal has confirmed the
-  save. When it fails, is not confirmed or another save is running, the live sound stays and the editor says why. Save and
-  Save as first wait until every edit on screen is on the pedal, switches included, also one made while they wait. When one
-  did not arrive, nothing is saved until the pedal has been read again. Anything changed after the save went out,
-  in the editor or on the pedal, keeps the editor on the preset instead of being lost. Save as says that it was *sent*,
-  also to AI assistants: the pedal doesn't confirm it.
+- **Save:** **Save and switch**, **Save and assign** and **Save and reorder** go on only when the pedal has confirmed
+  the save. When it fails, is not confirmed or another save is running, the live sound stays and the editor says why.
+  Save and Save as first wait until every edit on screen is on the pedal, switches included, also one made while they
+  wait. When one did not arrive, nothing is saved until the pedal has been read again. Anything changed after the save
+  went out, in the editor or on the pedal, keeps the editor on the preset instead of being lost, also an effect you had
+  just switched in the editor and switch again on the pedal. Save as waits for
+  the pedal's confirmation too. When none comes, the editor says so, sends nothing again and reads the list.
 - **Tempo:** a tempo edit stays with the preset it was made for. Steps, taps, a drag or a typed value begun before the
-  pedal goes to another preset are dropped instead of changing the new preset's tempo, and Return in a tempo field you
-  didn't type into no longer sends what it showed. A step or a tap is no longer undone when the editor happens to read the
-  same preset before it is written, and a tempo the pedal did not take is sent again when it is asked for again.
-  Before NanOS 2.3, a step of the tempo trainer no longer takes the place of the preset's tempo. AI assistants' `set_tempo`
-  and `set_cab_mic` wait until the preset has been read, like the other edits.
+  pedal goes to another preset are dropped instead of changing the new preset's tempo, also on the metronome's slider
+  when it follows the preset. Return in a tempo field you didn't type into no longer sends what it showed. A step or a
+  tap is no longer undone when the editor happens to read the same preset before it is written, and a tempo the pedal
+  did not take is sent again when it is asked for again. Before NanOS 2.3, a step of the tempo trainer no longer takes
+  the place of the preset's tempo. A tempo step or tap still waiting when you delete the current preset, or assign a
+  footswitch with "Don't save", is written before that and never after it, so the pedal plays the tempo the editor shows.
+  When it doesn't reach the pedal, nothing is deleted or assigned, and the editor says so. On NanOS 2.3, the first tempo
+  after a preset change is no longer lost when the pedal's answer still told of a tempo screen closed meanwhile.
+  AI assistants' `set_tempo` and `set_cab_mic` wait until the preset has been read, like the other edits.
 - **Cab level and filters:** when the pedal doesn't report them (the cab is off, or plays straight from the library), the
   knobs show "?" instead of the last cab's values and don't turn from them. Click the "?" to type a value. A cab that is
   switched on, or another slot, is read before its knobs can be turned. With the same cab in two slots, the editor no longer
@@ -55,6 +60,12 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   has said which number it has now; before, it could go to the old number, over another preset. While the rows can show an
   old order, a click, an arrow key, the filter and the footswitch strip load no preset: they wait for the list, and a
   preset that is another one by then has to be chosen again. Choosing something else meanwhile ends the wait.
+- **Save as, once more into the same preset:** when the pedal did not answer the first time, its late answer is no longer taken
+  for the next save. That one is confirmed by an answer of its own or by the name in the list; otherwise the editor says that
+  it can't tell. A connection that is lost while the editor waits confirms nothing, and a save the pedal refused to take
+  doesn't count as unanswered.
+- **Answers that are not whole:** a state from the pedal that breaks off, or doesn't say which preset is loaded, no longer
+  counts as preset 1 with all four footswitches on it, and lists that are never whole are not asked for without end.
 - **Missing answers:** when an answer from the pedal never comes, **Refresh** still finds out which preset it is on, so Save
   works again. Effect values are not read on that connection any more; the editor says so now and offers **Connect again**.
   It offers the same when too much is missing to tell which preset is loaded. It keeps the connection when an edit did not
@@ -65,7 +76,13 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
   as, Delete, Rename, reordering and footswitches wait for the lists as well, and AI assistants are told nothing before that.
   Save makes up no name for a preset whose name can't be read; before, it could write the last pedal's.
 - **Footswitches:** when the pedal doesn't answer an assignment, the editor says that it could not be confirmed, reads the
-  pedal again and tells which preset the footswitch loads. Until that is known, no old assignment is shown.
+  pedal again and tells which preset the footswitch loads. Until that is known, no old assignment is shown. When the
+  connection is lost right after an assignment, a rename or a save went out, the editor no longer says that it wasn't sent,
+  or that it worked: it says that it could not be confirmed.
+- **Rename:** a preset counts as renamed only once the pedal has confirmed it. When the pedal refuses the name, or doesn't
+  answer and the list read after it has another one, the editor and AI assistants say so. Before, they reported it as done.
+- **Answers that don't name a preset:** after a rename, Save as, a delete or a move the pedal's preset list decides then. An
+  answer for another preset no longer confirms a delete.
 - **Slot usage:** only a complete scan says which slots are in use. After one that stopped early no slot is called free any
   more, also not in the question before a slot is overwritten. A scan interrupted by a lost connection leaves no result.
 

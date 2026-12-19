@@ -122,6 +122,9 @@
   }
   const presetSettled = () => state.connected && !awaited.load && !(state.stateMode === 'metadata' && !state.protocol.metadataLoaded);
   const noteLoadStarted = () => { presetLoads++; awaited = { load: true, asked: false }; loadedPreset = state.selectedPreset; expectRead(); };
+  // The loaded preset is about to be loaded again (it is deleted): it counts as a load from here on, until a state asked for
+  // after this was read. What is still waiting to be written belongs to the sound that goes.
+  function loadStarts() { noteLoadStarted(); dropQueuedEdits(); fxReads.change++; }
   const presetKnown = () => { clearTimeout(lateTimer); readLate = false; awaited.load = false; known = true; loadedPreset = state.selectedPreset; };
   // Message types that change the current sound: knobs, slots, bypass, expression, cab, FX, models. (95, next to the
   // cab's 94, only asks for the cab's level and filters: it has to go out as soon as a new preset's state is in.)
@@ -234,9 +237,7 @@
     if (type === 143) lists.moves++;
     if (MOVERS.has(type)) positionsChange();
     if (type === 143) {   // the list alone doesn't tell where the loaded preset is now: a state asked for after this does
-      noteLoadStarted();
-      dropQueuedEdits();
-      fxReads.change++;
+      loadStarts();
       hooks.moved();
     }
     const key = editKey(payload, arguments[2]);
@@ -685,7 +686,7 @@
 
   window.NanoLive = {
     MSG: LIVE_MSG, hooks, edits, editKey, exactBytes, withExactBytes, gate, presetToken, presetSettled,
-    saveFor, get readLate() { return readLate; },
+    saveFor, loadStarts, get readLate() { return readLate; },
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,
