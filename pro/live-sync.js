@@ -282,10 +282,10 @@
   window.parseBufferedFE = function () {
     const loaded = state.protocol.metadataLoaded, names = state.presetNames;
     const answer = Boolean(parseProtoFields(state.feBytes)[18]), at = answer ? lists.asked.shift() : undefined;   // answers come in order
-    if (answer) lists.heard++;
     if (loaded && !positionsKnown()) state.protocol.metadataLoaded = false;   // the core takes the lists only once
     const result = coreParseLists.apply(this, arguments);
     if (state.presetNames === names) { state.protocol.metadataLoaded = loaded; return result; }   // not the whole lists
+    lists.heard++;   // (only whole lists: others that keep coming must not keep the requests going)
     if (positionsKnown()) return result;
     if (at === lists.change) { lists.known = at; lists.placed = lists.moves; hooks.positions(); }
     // Counted for an older request, maybe because an answer got lost: the next ones are asked for until the right one comes.
@@ -296,9 +296,8 @@
     lists.reading = true;
     const over = () => !state.connected || lists.link !== link || positionsKnown();
     const free = () => !hooks.moving() && !busy() && !presetLoading() && !state.libraryRx && !state.saveBusy;
-    for (let tries = 0, last = ''; tries < 2; tries++) {
-      const now = lists.change + '/' + lists.heard;   // changed again, or answered to an older request: not a try without an answer
-      if (last !== now) { last = now; tries = 0; }
+    for (let tries = 0; tries < 2;) {
+      const before = lists.change + '/' + lists.heard;
       // (An answer still on its way is waited for, one that got lost is not.)
       if (!(await waitUntil(() => over() || (free() && (!fxReads.kinds.state.asked.length || fxReads.overdue('state')) && (!fxReads.kinds.lists.asked.length || fxReads.overdue('lists'))), 30000)) || over()) break;
       if (!state.protocol.metadataLoaded) break;   // no list at all: Refresh, or whoever asked for it, reads it
@@ -308,6 +307,8 @@
       await writeC304('Preset list request', new Uint8Array([0x06, 0xC0, 0x08, 0x03, 0x01, 0x00, 0x00, 0x00]));
       await waitUntil(() => over() || state.stateMode !== 'lists' || Date.now() - Math.max(asked, state.feLastPacketAt || 0) > hooks.listQuietMs, 30000);
       if (lists.link === link && state.stateMode === 'lists') { state.stateMode = 'idle'; state.feBytes = []; }
+      // Changed again, or a whole list that was counted for an older request: that was not a try in vain, also when it was the last.
+      tries = lists.change + '/' + lists.heard === before ? tries + 1 : 0;
     }
     if (lists.link !== link) return;   // (a new connection begins with lists of its own)
     lists.reading = false;
