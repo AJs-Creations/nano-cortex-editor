@@ -2378,7 +2378,7 @@ async function run() {
       const answer = (on, waiting = false) => {
         if (waiting) { state.stateMode = 'current'; state.stateBytes = []; }
         const ids = FX_BLOCK_KEYS.flatMap((k, i) => { const b = state.blocks[k], x = b.models.find(v => v.name === b.model); return x && x.id ? [...encodeVarint((48 + i) << 3), ...x.id] : []; });
-        const all = [0x08, 1, 0x18, 0x7F, 0x48, 1, 0x58, 1, 0x60, 1, 0xFA, 0x01, 5, ...FX_BLOCK_KEYS.map(k => (on.includes(k) ? 0 : 1)), ...ids, 0xC5, 0x03, ...float32LE(120), 2, 0, 0, 0];
+        const all = [0x08, 1, 0x18, 0x7F, 0x48, 1, 0x58, 1, 0x60, 1, 0xC2, 0x01, 5, 0x32, 0x2E, 0x33, 0x2E, 0x30, 0xFA, 0x01, 5, ...FX_BLOCK_KEYS.map(k => (on.includes(k) ? 0 : 1)), ...ids, 0xC5, 0x03, ...float32LE(120), 2, 0, 0, 0];
         rx(Uint8Array.from([0xFE, 0x40, ...all.slice(0, 20)])); rx(Uint8Array.from([all.length - 20, 0x80, ...all.slice(20)]));
       };
       const ask = async () => { const n = __ui.logSeq; void requestCurrentPresetState(); await until(() => __ui.logs.some(l => l.seq > n && /TX Current preset state request/.test(l.text))); await pause(20); };
@@ -6072,7 +6072,7 @@ async function run() {
     r = await mc.call('save');
     const rd = await mc.call('discard_edits');
     await js('__ui.presetUnknown = false');
-    check('save and discard_edits are refused while the editor does not know which preset the pedal is on', r.isError && rd.isError && r.text === (await js('__nanoAgentUI.PRESET_UNKNOWN')) && rd.text === r.text, r.text + ' | ' + rd.text);
+    check('save and discard_edits are refused while the editor does not know which preset the pedal is on', r.isError && rd.isError && r.text === 'The editor doesn’t know which preset the pedal is on. Refresh (or pick a preset) to read it again.' && rd.text === r.text, r.text + ' | ' + rd.text);
     n0 = await mark();
     let pend = mc.call('save', {}, 60000);
     await waitFor('!!document.querySelector(".modal-bg .modal-asked")');
