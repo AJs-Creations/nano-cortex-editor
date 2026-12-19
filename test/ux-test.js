@@ -1237,6 +1237,23 @@ async function run() {
     check('Save as asks once more right before it writes: the presets changed, so nothing is saved', !(await changes(m)).some(t => /^TX save preset/.test(t)) && /presets changed meanwhile, so nothing was saved/.test(await unread()) && (await free(40)), JSON.stringify([await changes(m), await unread()]));
     await js(`renamePresetTo(5, ${JSON.stringify(fifth)})`); await waitFor('NanoLive.positionsKnown()');
 
+    // A row chosen while the list is read again waits for it. Then it loads the preset it showed, or, when another one is at
+    // that number by now, none: also when both have the same name.
+    const twins = await js('[21, 22].map(n => state.presetNames.get(n))'), quietMs = await js('NanoLive.hooks.listQuietMs');
+    const changed = async () => (await txSince(m)).filter(t => /^TX Preset change/.test(t)).map(t => t.split(':')[0]), row = (n) => js(`state.presetDirty = false; toast("-"); document.querySelector('.preset-row[data-n="${n}"]').click(); 0`);
+    for (const n of [21, 22]) { await js(`renamePresetTo(${n}, "Twin Sound")`); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); }
+    await js('NanoLive.hooks.listQuietMs = 2500; __demo.hooks.dropListReads = true'); m = await mark(); await js(`renamePresetTo(5, ${JSON.stringify(fifth)})`); await row(12); await sleep(150);
+    const waits = [await changed(), await isKnown()]; await js('__demo.hooks.dropListReads = false'); await waitFor(async () => (await changed()).length > 0, 6000); await settle();
+    check('a row clicked while the list is read again after a rename loads its preset once the list is there', waits[0].length === 0 && waits[1] === false && (await changed()).join() === 'TX Preset change 12' && (await js('state.selectedPreset')) === 12, JSON.stringify([waits, await changed()]));
+    // (What a delayed arrow key or an open question holds: the row as it was then.)
+    await js(`state.presetDirty = false; window.__then = document.querySelector('.preset-row[data-n="21"]').seen; 0`); await js('__movePresetOrder(20, 21)'); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList'); await settle(); m = await mark();
+    await js('state.presetDirty = false; toast("-"); __nanoAgentUI.goToPreset(21, window.__then)'); await settle();
+    const refusedRow = [await changed(), await unread()]; await row(21); await waitFor(async () => (await changed()).length > 0); await settle();
+    check('… and none after a move, when another preset of the same name is there by then; chosen again, it loads', refusedRow[0].length === 0 && /^Preset 21 is another one now/.test(refusedRow[1]) && (await changed()).join() === 'TX Preset change 21', JSON.stringify([refusedRow, await changed()]));
+    await js('delete window.__then; state.presetDirty = false; __movePresetOrder(21, 20)'); await waitFor('!__ui.presetReorderBusy && NanoLive.positionsKnown() && !NanoLive.readingList', 9000); await settle();
+    await js(`NanoLive.hooks.listQuietMs = ${quietMs}`);
+    for (const [i, name] of twins.entries()) { await js(`renamePresetTo(${21 + i}, ${JSON.stringify(name)})`); await waitFor('NanoLive.positionsKnown() && !NanoLive.readingList', 9000); }
+
     // A preset becomes free only through the list.
     await js(`__demo.hooks.dropListReads = true; void __nanoAgentUI.doSaveAs(40, { name: "Saved There" }); 0`); await waitFor('!!document.querySelector(".modal .btn.primary")'); await click('.modal .btn.primary');
     await waitFor('state.selectedPreset === 40'); await settle();
