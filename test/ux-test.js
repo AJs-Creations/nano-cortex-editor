@@ -71,10 +71,13 @@ async function box(sel) {
 async function hitOk(sel, x, y) {
   return js(`(() => { const t = document.elementFromPoint(${x}, ${y}); const e = document.querySelector(${JSON.stringify(sel)}); return !!(t && e && (e === t || e.contains(t))); })()`);
 }
+// For the report of a click that would miss: what is there instead, and where the target is now (it may have moved).
+const whatIsAt = (sel, x, y) => js(`(() => { const t = document.elementFromPoint(${x}, ${y}), e = document.querySelector(${JSON.stringify(sel)}), b = e && e.getBoundingClientRect(), n = document.getElementById('linkNotice');
+  return 'at ' + [${x}, ${y}] + ' is ' + (t ? t.tagName.toLowerCase() + (t.id ? '#' + t.id : '') + [...t.classList].map(c => '.' + c).join('') : 'nothing') + ', the target is ' + (b ? 'now around ' + [b.left + b.width / 2, b.top + b.height / 2].map(Math.round) : 'gone') + (n && !n.hidden ? ', and the notice about a missing answer shows' : ''); })()`);
 async function click(sel, opts = {}) {
   const b = await box(sel);
   const x = Math.round(b.x + (opts.dx || 0)), y = Math.round(b.y + (opts.dy || 0));
-  if (!opts.dx && !opts.dy && !(await hitOk(sel, x, y))) check('click target not obscured: ' + sel, false, 'something else is on top');
+  if (!opts.dx && !opts.dy && !(await hitOk(sel, x, y))) check('click target not obscured: ' + sel, false, await whatIsAt(sel, x, y));
   wc.sendInputEvent({ type: 'mouseMove', x, y });
   wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: opts.count || 1 });
   wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: opts.count || 1 });
@@ -121,7 +124,7 @@ async function dblclick(sel) {
 async function drag(sel, dy, modifiers = [], beforeUp = null) {
   const b = await box(sel);
   const x = Math.round(b.x), y = Math.round(b.y);
-  if (!(await hitOk(sel, x, y))) check('drag target not obscured: ' + sel, false, 'something else is on top');
+  if (!(await hitOk(sel, x, y))) check('drag target not obscured: ' + sel, false, await whatIsAt(sel, x, y));
   wc.sendInputEvent({ type: 'mouseMove', x, y });
   wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
   const steps = 12;
@@ -187,6 +190,12 @@ async function txWait(n0, ready = (tx) => tx.length > 0, opts) {
   await settle(opts);
   return txSince(n0);
 }
+
+// The demo pedal answers again (__demo.hooks.dropStateReads off). After 3 s without an answer the editor asks for the lists as
+// well; that answer was dropped too and comes now. The demo pedal makes up for the others itself. Still missing after 10 s, it
+// would bring the notice about a missing answer, which moves the page down, perhaps just between aiming and clicking.
+const answersAgain = () => js(`__demo.hooks.dropStateReads = false; while (fxReads.kinds.lists.asked.length) fxReads.answered('lists'); 0`);
+const NONE_MISSING = 'fxReads.kinds.state.asked.length + fxReads.kinds.lists.asked.length === 0 && document.getElementById("linkNotice").hidden';
 
 // Reload the editor page (demo restarts) and wait until it has booted.
 // Booted = demo connected and the first preset rendered (a slow CI runner can connect before the header exists).
@@ -2606,8 +2615,9 @@ async function run() {
     const asks = (await txSince(n0)).filter(t => /^TX Cab\/IR param refresh/.test(t)).length;
     check('the cab’s level is known ' + what + ', from one request and one reply', (before ? noNumber === null : noNumber !== null) && asks === 1 && (await cabKnob()) === '-8.0 dB', JSON.stringify([noNumber, asks, await cabKnob()]));
   }
-  await js('__demo.hooks.dropStateReads = false; __ui.demo = true; render()');
+  await answersAgain(); await js('__ui.demo = true; render()');
   await home();
+  await checkSoon('after the cab checks no answer of the pedal is missing, so no notice moves the page later', NONE_MISSING);
   await gateDump(178);
   await js(`__ui.selected = ${JSON.stringify(selectedBeforeGate)}; render()`); await frame();
   await js('state.stateBytes = Array.from(bytesFromHex("08 01 18 7F 20 7F 28 7F 30 7F 38 7F 40 36 48 03 C2 01 05 32 2E 33 2E 30 AD 03 B3 B2 32 3F")); parseBufferedCurrentState()'); await frame();
@@ -5097,7 +5107,7 @@ async function run() {
     await after();
     await sleep(1000); await js('__demo.hooks.writeDelay = 0'); await settle(); await frame();
     const out = { own, read, sent: await sent(), now: await js('state.presetTempo'), shown: await tempoVal() };
-    await js('document.activeElement && document.activeElement.blur(); __demo.hooks.dropStateReads = false');
+    await js('document.activeElement && document.activeElement.blur()'); await answersAgain();
     return out;
   };
   const tempoStays = (r) => r.own !== 120 && r.read === 120 && r.sent.length === 0 && r.now === 120 && r.shown === '120';
@@ -5156,7 +5166,7 @@ async function run() {
       const written = tempoFrames(await js(`__ui.logs.filter(l => l.cls === 'tx' && l.seq > ${m}).map(l => l.text)`)).filter(t => !/^TX Live/.test(t)).map(t => parseFloat(t.replace(/^\D+/, '')));
       const q = { own, edited, read, written, now: await js('state.presetTempo'), shown: await tempoVal() };
       check(fw + ': a tempo ' + what + ' stays when a state reply for the same preset, asked for before it, comes in', own !== 120 && edited !== own && edited !== 120 && read === edited && written[written.length - 1] === edited && q.now === edited && Number(q.shown) === edited, JSON.stringify(q));
-      await js('__demo.hooks.dropStateReads = false');
+      await answersAgain();
     }
     await js(`selectPreset(${tempoOrigin}).then(() => __demo.load(${tempoOrigin}))`); await loaded(); await settle(); await cleanSlate(); await frame();
   };
@@ -5232,7 +5242,7 @@ async function run() {
     await click('[data-fk="tempo-up"]'); await frame();
     q = { was, sent: await sent(m), now: await now(), toast: await js('document.getElementById("toast").textContent') };
     check('2.2.1: a tempo step while a move waits for its state is refused and not sent', q.sent.join() === 'Move' && q.now.join() === was + ',false' && /still being read|being moved/.test(q.toast), JSON.stringify(q));
-    await js('__demo.hooks.dropStateReads = false'); await js('__moving'); await js('void NanoLive.readCurrentState(); 0'); await quiet();
+    await answersAgain(); await js('__moving'); await js('void NanoLive.readCurrentState(); 0'); await quiet();
     await js('__movePresetOrder(21, 20)'); await quiet();
 
     m = await start();
@@ -5484,8 +5494,10 @@ async function run() {
     await js(`__pedalMetro.set({ volume: ${pmc.vol} }); 0`); await sleep(1000); await settle();
     // A state asked for just before the screen is closed still says that it is open. Believed, the next tempo would go out
     // without opening the screen, and the pedal ignores that one.
+    const none = [];   // whether no answer of the pedal is missing when each of the two begins
     const crossed = async (name, begin) => {
       await js(`selectPreset(4).then(() => __demo.load(4))`); await loaded(); await settle({ quiet: 700 }); await cleanSlate(); await frame();
+      none.push(await js(NONE_MISSING));
       const m = await mark();
       await begin();
       const all = await txWait(m, closed), asked = all.findIndex(t => /^TX Current preset state request/.test(t)), close = all.findIndex(t => t.endsWith(closeHex));
@@ -5505,6 +5517,7 @@ async function run() {
       await js('__demo.hooks.stateDelay = 600; __tempo.live(93); 0'); await waitFor('__tempo.screen.state === "open" && !__tempo.screen.want');
       await js(`${watchAnswer} requestCurrentPresetState(); __tempo.flush(); 0`);
     });
+    check('2.3.0: no answer of the pedal was missing there, so no notice moves the page under a click', none.join() === 'true,true', none.join());
     // Asked for after the close, the same answer is right (the screen is opened on the pedal, say). The next tempo goes out at
     // once then. Behind an opening that the pedal doesn't answer, it would go out 300 ms later, into a preset that a
     // footswitch has loaded meanwhile and that the editor hasn't heard of yet.
