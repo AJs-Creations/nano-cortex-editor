@@ -1204,10 +1204,11 @@ function onC305(event) {
         // remain for a lost last packet).
         const last = (data[1] & 0x80) === 0x80;
         if (state.stateMode === 'current') {
-          appendCurrentStatePayload(data);
+          const first = (data[1] & 0x40) !== 0, outer = first && last && state.stateBytes.length > 0 ? { bytes: state.stateBytes, mode: state.stateMode } : null;
+          if (!outer) appendCurrentStatePayload(data);
           if (last) {
-            state.stateBytes = fxReads.answer;   // all of it, also when a new request was made while it came
-            if (state.stateTimer) clearTimeout(state.stateTimer);
+            state.stateBytes = first ? Array.from(data.slice(2)) : fxReads.answer;   // all of it, also when a new request was made while it came, or it fit in one packet
+            if (!outer && state.stateTimer) clearTimeout(state.stateTimer);
             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
               const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
               state.feBytes = bytes;
@@ -1215,9 +1216,11 @@ function onC305(event) {
               parseBufferedFE();
               state.stateMode = 'current';
               if (asked) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }
+              if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
               return;
             }
             takeStateAnswer();
+            if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
           } else {
             scheduleCurrentStateParse();
           }
@@ -1225,7 +1228,7 @@ function onC305(event) {
           appendFEStreamPayload(data);
           state.feLastPacketAt = Date.now();
           if (last) {
-            state.feBytes = fxReads.answer;
+            state.feBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;
             if (state.feTimer) clearTimeout(state.feTimer);
             parseBufferedFE();
           } else {

@@ -9,6 +9,10 @@ however often Refresh was answered, because the answers were counted together.
 - Such an answer counts as the state's also when it comes while the library is waited for.
 - What is read is the bytes that were counted: the start of an answer drops what came of one that broke off, and a request
   made while an answer comes in no longer cuts its head off. An answer nobody asked for is not taken over.
+- A single-packet answer (flags 0xC0, e.g. 0xC1 for 256-510 bytes) reads its own bytes instead of the previous multi-packet
+  `fxReads.answer`, keeping `fxReads.heard` untouched so interleaved short messages never clobber a multi-packet buffer.
+  When it arrives mid-reply during a multi-packet answer in `current` mode, preserve the outer `state.stateBytes`,
+  `state.stateMode`, and `state.stateTimer` so the resumed multi-packet end (e.g. `20 80`) is still routed and parsed.
 - A state answer that may be from before the last change of preset is not taken over; it is asked for once more.
 Applies on top of 0005.
 
@@ -160,12 +164,15 @@ Applies on top of 0005.
      // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
      // footswitches and the current preset come with the first lists and state.
      function forgetPedal() {
-@@ -3967,15 +4054,18 @@
+@@ -3967,15 +4054,21 @@
          if (state.stateMode === 'current') {
-           appendCurrentStatePayload(data);
+-          appendCurrentStatePayload(data);
++          const first = (data[1] & 0x40) !== 0, outer = first && last && state.stateBytes.length > 0 ? { bytes: state.stateBytes, mode: state.stateMode } : null;
++          if (!outer) appendCurrentStatePayload(data);
            if (last) {
-+            state.stateBytes = fxReads.answer;   // all of it, also when a new request was made while it came
-             if (state.stateTimer) clearTimeout(state.stateTimer);
+-            if (state.stateTimer) clearTimeout(state.stateTimer);
++            state.stateBytes = first ? Array.from(data.slice(2)) : fxReads.answer;   // all of it, also when a new request was made while it came, or it fit in one packet
++            if (!outer && state.stateTimer) clearTimeout(state.stateTimer);
              if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
 -              state.feBytes = state.stateBytes;
 +              const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
@@ -174,22 +181,24 @@ Applies on top of 0005.
                parseBufferedFE();
                state.stateMode = 'current';
 +              if (asked) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }
++              if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
                return;
              }
 -            parseBufferedCurrentState();
 +            takeStateAnswer();
++            if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
            } else {
              scheduleCurrentStateParse();
            }
-@@ -3983,6 +4073,7 @@
+@@ -3983,6 +4076,7 @@
            appendFEStreamPayload(data);
            state.feLastPacketAt = Date.now();
            if (last) {
-+            state.feBytes = fxReads.answer;
++            state.feBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;
              if (state.feTimer) clearTimeout(state.feTimer);
              parseBufferedFE();
            } else {
-@@ -6160,8 +6251,12 @@
+@@ -6160,8 +6254,12 @@
          state.libraryBytes = [];
          state.libraryRx = 'waiting';
          state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
