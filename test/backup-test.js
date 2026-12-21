@@ -753,6 +753,20 @@ async function run() {
         !overwriteInvalid.ok && /invalid|corrupt/i.test(overwriteInvalid.error || '') && !jsonWrittenOnInvalid,
         { overwriteInvalid, jsonWrittenOnInvalid });
 
+      // 14d-bis (Round-3 P1): markerless recovery MUST ignore invalid existing manifest ({}) rather than turning it into inProgress:true!
+      const tmpInvalidRec = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-inv-rec-'));
+      try {
+        const libInvRec = createPresetLibrary({ dir: tmpInvalidRec, formatDir });
+        const cInvRec = await libInvRec.backupCreate({ startedAt: '2026-12-21T11:06:30Z', manifest: { state: 'in_progress', inProgress: true } });
+        fs.writeFileSync(path.join(tmpInvalidRec, 'backups', cInvRec.backupId, MANIFEST_FILENAME), '{}\n', 'utf8');
+        const invRec = await libInvRec.backupInterrupted();
+        check('Round-3 P1: markerless backupInterrupted ignores invalid {} manifest instead of treating it as inProgress:true',
+          invRec.ok && invRec.interrupted === null,
+          invRec);
+      } finally {
+        fs.rmSync(tmpInvalidRec, { recursive: true, force: true });
+      }
+
       // 14e (Round-2 Finding 3b): backup-only save (without manifest arg) updates manifest backupSha256 atomically so backupGet succeeds!
       const cBackupOnly = await lib.backupCreate({ startedAt: '2026-12-21T11:07:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 2 } });
       const firstSave = await lib.backupSave({

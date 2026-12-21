@@ -7984,10 +7984,13 @@
     const extra = marker.originPreset ? ' (Origin preset: ' + marker.originPreset + '.)' : '';
     if (textEl) textEl.textContent = baseText + extra;
     if (restoreBtn) {
-      const canRestore = Boolean(state.connected && dev.settings && !ui.backupBusy);
+      const hasKnownOriginalMute = typeof marker.originalMuteOutput === 'boolean';
+      const canRestore = Boolean(state.connected && dev.settings && !ui.backupBusy && hasKnownOriginalMute);
       restoreBtn.hidden = false;
       restoreBtn.disabled = !canRestore;
-      restoreBtn.textContent = state.connected ? 'Restore Mute Output' : 'Reconnect to Restore Mute';
+      restoreBtn.textContent = !hasKnownOriginalMute
+        ? 'Check Mute in Settings'
+        : state.connected ? 'Restore Mute Output' : 'Reconnect to Restore Mute';
     }
     notice.hidden = false;
   }
@@ -8011,7 +8014,7 @@
   if ($('backupRecoveryRestore')) {
     $('backupRecoveryRestore').addEventListener('click', async () => {
       const marker = ui.interruptedBackup;
-      if (!marker || !state.connected || !dev.settings || ui.backupBusy) return;
+      if (!marker || typeof marker.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.backupBusy) return;
       const btn = $('backupRecoveryRestore');
       btn.disabled = true;
       btn.textContent = 'Restoring…';

@@ -8175,6 +8175,64 @@ async function run() {
 
       // Restore preset #3 wire hook & timing defaults for clean exit
       await js('__demo.hooks.presetEntries = null; __backup.setTiming({}); __demo.forget(26); 0');
+
+      // B7. Astra Round-3 P1 UI regression: invalid {} manifest produces NO recovery banner, and a recovery marker
+      //     with unknown originalMuteOutput (null) disables Restore and sends ZERO Mute writes even if clicked!
+      {
+        const bogusDir = path.join(agentT.libraryDir, 'backups', '2099-12-31-235959');
+        fs.mkdirSync(bogusDir, { recursive: true });
+        fs.writeFileSync(path.join(bogusDir, 'manifest.json'), '{}\n', 'utf8');
+        await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); 0');
+        await settle();
+        await js('__backup.refreshRecoveryBanner()');
+        const bogusBannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+        fs.rmSync(bogusDir, { recursive: true, force: true });
+
+        // Now write a marker with unknown originalMuteOutput: null while pedal is intentionally muted ON!
+        const unknownMarkerPath = path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json');
+        fs.writeFileSync(unknownMarkerPath, JSON.stringify({
+          schemaVersion: 1,
+          backupId: '2099-12-31-235958',
+          state: 'interrupted',
+          startedAt: '2099-12-31T23:59:58Z',
+          updatedAt: '2099-12-31T23:59:58Z',
+          originPreset: 2,
+          originalMuteOutput: null,
+          muteConfirmed: false,
+          muteWasForcedOn: true,
+          muteRestored: false,
+          lastCompletedPreset: null,
+          reason: 'Unknown original mute state',
+        }) + '\n', 'utf8');
+        const mUnk = await mark();
+        await js('__backup.refreshRecoveryBanner()');
+        const unkState = await js(`(() => {
+          const btn = document.getElementById('backupRecoveryRestore');
+          const beforeDisabled = btn.disabled;
+          // Attempt forced dispatch even if disabled to prove handler guard fails closed!
+          btn.disabled = false;
+          btn.click();
+          return {
+            bannerHidden: document.getElementById('backupRecoveryNotice').hidden,
+            beforeDisabled,
+            pedalMute: __devDemo.store.muteOutput,
+          };
+        })()`);
+        await settle();
+        const txUnk = await txSince(mUnk);
+        await click('[data-fk="backup-recovery-dismiss"]');
+        await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+        await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+        await settle();
+
+        check('Astra Round-3 P1: {} manifest triggers no recovery banner; unknown originalMuteOutput disables Restore and sends ZERO Mute writes',
+          bogusBannerHidden === true
+          && unkState.bannerHidden === false
+          && unkState.beforeDisabled === true
+          && unkState.pedalMute === true
+          && !txUnk.some((t) => /Mute Outputs/.test(t)),
+          JSON.stringify({ bogusBannerHidden, unkState, txUnk }));
+      }
     }
   }
 

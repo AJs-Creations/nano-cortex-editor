@@ -1092,7 +1092,10 @@ function createPresetLibrary({
         let manifest = null;
         const mRd = await readBoundedRegularFile(path.join(dirPath, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
         if (mRd.ok) {
-          try { manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), name); } catch { /* corrupt manifest */ }
+          try {
+            const parsedM = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes));
+            if (isValidExistingManifestShape(parsedM, name)) manifest = sanitizeManifest(parsedM, name);
+          } catch { /* corrupt manifest */ }
         }
         let hasBackupFile = false;
         let backupBytes = 0;
@@ -1121,7 +1124,10 @@ function createPresetLibrary({
       let manifest = null;
       const mRd = await readBoundedRegularFile(path.join(backupDir, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
       if (mRd.ok) {
-        try { manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId); } catch { /* ignore */ }
+        try {
+          const parsedM = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes));
+          if (isValidExistingManifestShape(parsedM, backupId)) manifest = sanitizeManifest(parsedM, backupId);
+        } catch { /* ignore */ }
       }
 
       const bRd = await readBoundedRegularFile(path.join(backupDir, BACKUP_FILENAME), MAX_BACKUP_BYTES);
@@ -1187,7 +1193,9 @@ function createPresetLibrary({
         const mRd = await readBoundedRegularFile(path.join(dirPath, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
         if (!mRd.ok) continue;
         try {
-          const manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), name);
+          const parsedM = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes));
+          if (!isValidExistingManifestShape(parsedM, name)) continue;
+          const manifest = sanitizeManifest(parsedM, name);
           if (!manifest.recoveryDismissed && (manifest.inProgress || (manifest.interrupted && manifest.muteWasForcedOn && !manifest.muteRestored))) {
             return {
               ok: true,
@@ -1226,16 +1234,19 @@ function createPresetLibrary({
           const mRd = await readBoundedRegularFile(mPath, MAX_MANIFEST_BYTES);
           if (mRd.ok) {
             try {
-              const prev = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId);
-              const next = sanitizeManifest({
-                ...prev,
-                state: prev.state === 'in_progress' ? 'interrupted' : prev.state,
-                inProgress: false,
-                interrupted: prev.state === 'in_progress' ? true : prev.interrupted,
-                muteRestored: arg.muteRestored ? true : prev.muteRestored,
-                recoveryDismissed: arg.dismissed ? true : prev.recoveryDismissed,
-              }, backupId);
-              await writeAtomicFile(mPath, Buffer.from(JSON.stringify(next, null, 2) + '\n', 'utf8'), { noOverwrite: false });
+              const parsedPrev = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes));
+              if (isValidExistingManifestShape(parsedPrev, backupId)) {
+                const prev = sanitizeManifest(parsedPrev, backupId);
+                const next = sanitizeManifest({
+                  ...prev,
+                  state: prev.state === 'in_progress' ? 'interrupted' : prev.state,
+                  inProgress: false,
+                  interrupted: prev.state === 'in_progress' ? true : prev.interrupted,
+                  muteRestored: arg.muteRestored ? true : prev.muteRestored,
+                  recoveryDismissed: arg.dismissed ? true : prev.recoveryDismissed,
+                }, backupId);
+                await writeAtomicFile(mPath, Buffer.from(JSON.stringify(next, null, 2) + '\n', 'utf8'), { noOverwrite: false });
+              }
             } catch { /* ignore corrupt manifest */ }
           }
         }
