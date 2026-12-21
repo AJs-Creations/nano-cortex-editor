@@ -569,6 +569,38 @@ ipcMain.handle('metro-sample', (e, op, role) => {
   }
   return metroSamples.handle(String(op), String(role));
 });
+// Single-preset JSON export/import (src/preset-files.js): the schemas and native Save / Open dialogs live here;
+// the page never passes a file path.
+const { createPresetFiles } = require('./preset-files');
+let presetFiles = null;
+let presetLastDir = '';
+ipcMain.handle('preset-file', (e, op, arg) => {
+  if (!fromEditor(e)) return null;
+  if (!presetFiles) {
+    const defaultDir = () => presetLastDir || app.getPath('documents');
+    presetFiles = createPresetFiles({
+      formatDir: path.join(__dirname, '..', 'format'),
+      chooseSave: async ({ title, defaultName, filters }) => {
+        const r = await dialog.showSaveDialog(win, { title, defaultPath: path.join(defaultDir(), defaultName), filters });
+        if (r.canceled || !r.filePath) return null;
+        presetLastDir = path.dirname(r.filePath);
+        return r.filePath;
+      },
+      chooseOpen: async ({ title, filters }) => {
+        const r = await dialog.showOpenDialog(win, { title, defaultPath: defaultDir(), properties: ['openFile'], filters });
+        if (r.canceled || !r.filePaths.length) return null;
+        presetLastDir = path.dirname(r.filePaths[0]);
+        return r.filePaths[0];
+      },
+      log: (m) => activityLog().write('[preset-file] ' + m),
+    });
+  }
+  return presetFiles.handle(String(op), arg && typeof arg === 'object' ? arg : {});
+});
+function sendPresetAction(action) {
+  show('editor');
+  if (editorFlavor === 'pro' && editor && !editor.webContents.isDestroyed()) editor.webContents.send('preset-action', action);
+}
 function openSettings() {
   show('editor');
   if (editorFlavor === 'pro') editor.webContents.send('open-settings');
@@ -880,6 +912,8 @@ function buildMenu() {
       reload: () => (active === 'cloud' ? cloud : editor).webContents.reload(),
       toggleDevTools: () => (active === 'cloud' ? cloud : editor).webContents.toggleDevTools(),
       openSettings,
+      exportPreset: () => sendPresetAction('export'),
+      importPreset: () => sendPresetAction('import'),
       openLink: (url) => shell.openExternal(url),
       showLogFile,
       checkForUpdates,

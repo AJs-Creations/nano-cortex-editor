@@ -142,7 +142,7 @@
   function busyNow() {
     const u = U.ui;
     return Boolean(u.uploading || (window.NanoTransfer && NanoTransfer.busy) || u.scanning || u.cabIRLoadActive || u.previewBusy
-      || U.irAudition.busy || u.presetReorderBusy || u.connecting || state.stateMode === 'metadata'
+      || U.irAudition.busy || u.presetReorderBusy || u.presetIOBusy || state.fileBusy || u.connecting || state.stateMode === 'metadata'
       || (typeof cap !== 'undefined' && cap && cap.mode)   // the pedal is in Capture mode: writes are dropped
       || userDialogOpen());
   }
