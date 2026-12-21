@@ -111,7 +111,7 @@
   const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³]) *(\.|$)/i;
   function safeWavPath(file) {
     if (!/\.wav$/i.test(file)) return false;
-    return file.split('/').every((name) => name !== '' && !/[\\:<>"|?*\u0000-\u001f\u007f]/.test(name) && !/[. ]$/.test(name) && !/^ /.test(name) && !RESERVED.test(name));
+    return file.split('/').every((name) => name !== '' && name !== '.' && name !== '..' && !/[\\:<>"|?*\u0000-\u001f\u007f]/.test(name) && !/[. ]$/.test(name) && !/^ /.test(name) && !RESERVED.test(name));
   }
 
   const STOP = Symbol('too many problems');
@@ -268,10 +268,12 @@
     }
 
     // What of a preset was not read: a backup may call it ok, and itself complete, only when nothing is missing.
+    // Switched-off effects marked unread:true count as ok (querying off effects via type-137 can crash a real pedal).
     function notRead(p) {
       const missing = SLOTS.filter((slot) => {
         const fx = p.effects[slot];
         if (!fx) return false;
+        if (!fx.on && fx.unread) return false;
         const effect = byName.get(fx.model) || byId.get(fx.id);
         return effect ? effect.params.some((x) => !own(fx.params || {}, x.name)) : !Object.keys(fx.params || {}).length;   // (unread means no params)
       }).map((slot) => 'values of ' + slot);
