@@ -694,11 +694,12 @@ ipcMain.handle('preset-library', async (e, op, arg) => {
   if (cleanOp === 'export-backup') {
     const got = await presetLibrary.backupGet({ backupId: cleanArg.backupId });
     if (!got || !got.ok) return got || { ok: false, error: 'Could not load backup for export.' };
-    if (got.manifestInvalid || !got.manifest) {
+    if (got.manifestInvalid || !got.manifest || !got.digestVerified) {
       return {
         ok: false,
-        manifestInvalid: true,
-        error: 'Refused: backup manifest is missing or invalid (' + (got.manifestError || 'integrity cannot be verified') + ').',
+        manifestInvalid: Boolean(got.manifestInvalid || !got.manifest),
+        digestVerified: false,
+        error: 'Refused: backup has no verified sha256 digest (' + (got.manifestError || 'in-progress, missing, or invalid manifest') + ').',
       };
     }
     const r = await dialog.showSaveDialog(win, {

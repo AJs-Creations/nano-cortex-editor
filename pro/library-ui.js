@@ -560,6 +560,7 @@
   const MAX_DROP_FILES = 200;
   const MAX_DROP_DEPTH = 4;
   const MAX_DROP_WAV_BYTES = 16 * 1024 * 1024;
+  const MAX_DROP_TOTAL_WAV_BYTES = 32 * 1024 * 1024;
   const MAX_DROP_JSON_BYTES = 4 * 1024 * 1024;
   const MAX_DROP_TOTAL_JSON_BYTES = 32 * 1024 * 1024;
 
@@ -638,7 +639,11 @@
     }
 
     const payloads = [];
+    const irAssets = {};
+    const wavCache = new Map(); // cacheKey -> { assetKey } | { tooLarge, error }
+    let nextAssetId = 0;
     let totalJsonBytes = 0;
+    let totalWavBytes = 0;
     const utf8Dec = new TextDecoder('utf-8');
     for (const item of nonWavs) {
       const cls = C.classifyDroppedFilename(item.name);
@@ -653,7 +658,8 @@
       }
       totalJsonBytes += item.file.size;
       const bytes = new Uint8Array(await item.file.arrayBuffer());
-      // Only read a sibling WAV if this preset JSON explicitly references it via preset.cab.wav.file!
+      // Only read a sibling WAV if this preset JSON explicitly references it via preset.cab.wav.file,
+      // deduplicating shared WAV files into irAssets and enforcing a 32 MiB cumulative WAV byte cap!
       let referencedWavRel = null;
       try {
         const parsed = JSON.parse(utf8Dec.decode(bytes));
@@ -663,21 +669,35 @@
         }
       } catch { /* let backend report JSON syntax error */ }
 
-      const irFiles = [];
+      const irRefs = [];
       if (referencedWavRel) {
         const normRel = String(item.relPath || item.name).replace(/\\/g, '/');
         const dirKey = normRel.includes('/') ? normRel.slice(0, normRel.lastIndexOf('/')) : '';
         const siblingWavs = wavsByDir.get(dirKey) || [];
         const matched = siblingWavs.find((w) => w.relPath === referencedWavRel || w.relPath.toLowerCase() === referencedWavRel.toLowerCase());
         if (matched) {
-          if (matched.file.size > MAX_DROP_WAV_BYTES) {
-            irFiles.push({ relPath: matched.relPath, tooLarge: true });
+          const cacheKey = dirKey + '\0' + matched.relPath.toLowerCase();
+          if (wavCache.has(cacheKey)) {
+            irRefs.push({ relPath: matched.relPath, ...wavCache.get(cacheKey) });
+          } else if (matched.file.size > MAX_DROP_WAV_BYTES) {
+            const entry = { tooLarge: true, error: 'IR WAV file exceeds the 16 MB limit.' };
+            wavCache.set(cacheKey, entry);
+            irRefs.push({ relPath: matched.relPath, ...entry });
+          } else if (totalWavBytes + matched.file.size > MAX_DROP_TOTAL_WAV_BYTES) {
+            const entry = { tooLarge: true, error: 'Total dropped IR WAV size exceeds the 32 MB batch limit.' };
+            wavCache.set(cacheKey, entry);
+            irRefs.push({ relPath: matched.relPath, ...entry });
           } else {
-            irFiles.push({ relPath: matched.relPath, bytes: new Uint8Array(await matched.file.arrayBuffer()) });
+            totalWavBytes += matched.file.size;
+            const assetKey = 'w' + (nextAssetId++);
+            irAssets[assetKey] = new Uint8Array(await matched.file.arrayBuffer());
+            const entry = { assetKey };
+            wavCache.set(cacheKey, entry);
+            irRefs.push({ relPath: matched.relPath, ...entry });
           }
         }
       }
-      payloads.push({ name: item.name, bytes, irFiles });
+      payloads.push({ name: item.name, bytes, irRefs });
     }
 
     // If user dropped ONLY irs/*.wav with no JSON files, surface standalone WAV rejection cleanly.
@@ -686,10 +706,13 @@
         for (const w of arr) payloads.push({ name: w.file.name, bytes: new Uint8Array(0) });
       }
     }
-    return payloads;
+    return { files: payloads, irAssets };
   }
 
-  async function handleDroppedPayloads(payloads) {
+  async function handleDroppedPayloads(payloadsOrBatch) {
+    const isBatch = payloadsOrBatch && !Array.isArray(payloadsOrBatch) && Array.isArray(payloadsOrBatch.files);
+    const payloads = isBatch ? payloadsOrBatch.files : payloadsOrBatch;
+    const irAssets = isBatch && payloadsOrBatch.irAssets ? payloadsOrBatch.irAssets : undefined;
     if (!Array.isArray(payloads) || !payloads.length) return { ok: false, error: 'No files dropped.' };
     // Fast client-side check for pure capture drops (gives instant clear inline message with zero pedal writes!)
     if (payloads.every((p) => C.classifyDroppedFilename(p && p.name).code === 'capture.forbidden')) {
@@ -701,7 +724,7 @@
       setDropAlert('err', 'The local preset library is only available in the desktop app.');
       return { ok: false, error: 'unavailable' };
     }
-    const res = await bridge.importPayloads({ files: payloads, folder: uiState.selectedFolder || null });
+    const res = await bridge.importPayloads({ files: payloads, ...(irAssets ? { irAssets } : {}), folder: uiState.selectedFolder || null });
     return processImportResult(res);
   }
 
@@ -746,8 +769,8 @@
       e.preventDefault();
       uiState.dragDepth = 0;
       dropOverlayEl.hidden = true;
-      const payloads = await collectDroppedPayloads(e.dataTransfer);
-      if (payloads.length) await handleDroppedPayloads(payloads);
+      const batch = await collectDroppedPayloads(e.dataTransfer);
+      if (batch && batch.files && batch.files.length) await handleDroppedPayloads(batch);
     });
   }
 
@@ -1236,7 +1259,7 @@
 
     const bk = detail.backup;
     const m = detail.manifest;
-    const manifestBlocked = Boolean(detail.manifestInvalid || !m);
+    const manifestBlocked = Boolean(detail.manifestInvalid || !m || !detail.digestVerified);
     const usedSlots = (bk.presets || []).filter((p) => p && p.preset);
     const fsMap = bk.pedal && bk.pedal.footswitches ? bk.pedal.footswitches : {};
 

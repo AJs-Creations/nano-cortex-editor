@@ -327,21 +327,71 @@ async function run() {
         { expCol, existingPreserved: afterExisting.equals(existingSentinel) });
     }
 
-    // Astra P1 (4): Weak WAV validation — non-audio payload starting with RIFF....WAVE must be rejected!
+    // Astra P1 (4) + Round-2 P2 (4): Non-audio RIFF/WAVE payloads with VALID RIFF length must reach chunk parsing and fail inside fmt/data validation!
     {
-      const fakeWav = Buffer.from('RIFF\x24\x00\x00\x00WAVEnot-audio-payload-at-all-1234567890123456', 'latin1');
-      const fakeMd5 = crypto.createHash('md5').update(fakeWav).digest('hex');
-      const fakePreset = makePreset({
-        name: 'Fake WAV Tone',
-        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/fake.wav', md5: fakeMd5 } },
+      // Case A: valid RIFF length, JUNK chunk only (no fmt/data chunks) -> fails inside checkWav ("no format chunk")
+      const junkWav = Buffer.alloc(48);
+      junkWav.write('RIFF', 0, 'ascii');
+      junkWav.writeUInt32LE(40, 4); // exact valid RIFF size = 48 - 8
+      junkWav.write('WAVE', 8, 'ascii');
+      junkWav.write('JUNK', 12, 'ascii');
+      junkWav.writeUInt32LE(28, 16);
+      const junkMd5 = crypto.createHash('md5').update(junkWav).digest('hex');
+      const junkPreset = makePreset({
+        name: 'Junk WAV Tone',
+        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/junk.wav', md5: junkMd5 } },
       });
-      const fakeImp = await lib.importPayloads({
-        files: [{ name: 'fake-wav.nano-preset.json', bytes: Buffer.from(JSON.stringify(fakePreset), 'utf8'), irFiles: [{ relPath: 'irs/fake.wav', bytes: fakeWav }] }],
+      const junkImp = await lib.importPayloads({
+        files: [{ name: 'junk-wav.nano-preset.json', bytes: Buffer.from(JSON.stringify(junkPreset), 'utf8'), irFiles: [{ relPath: 'irs/junk.wav', bytes: junkWav }] }],
       });
-      const fakeRes = fakeImp.results && fakeImp.results[0];
-      check('Astra P1 (4): importPayloads rejects non-audio RIFF/WAVE payload even with matching MD5',
-        fakeImp.ok && fakeRes && fakeRes.status === 'rejected' && !fs.existsSync(path.join(libDir, 'irs', fakeMd5 + '.wav')),
-        fakeRes);
+      const junkRes = junkImp.results && junkImp.results[0];
+
+      // Case B: valid RIFF length + valid fmt chunk declaring non-PCM/float format 0x0055 (MP3) + data chunk -> rejected inside checkWav!
+      const badFmtWav = makeMinimalWav(32);
+      badFmtWav.writeUInt16LE(0x0055, 20);
+      const badFmtMd5 = crypto.createHash('md5').update(badFmtWav).digest('hex');
+      const badFmtPreset = makePreset({
+        name: 'Bad Fmt WAV Tone',
+        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/badfmt.wav', md5: badFmtMd5 } },
+      });
+      const badFmtImp = await lib.importPayloads({
+        files: [{ name: 'badfmt-wav.nano-preset.json', bytes: Buffer.from(JSON.stringify(badFmtPreset), 'utf8'), irFiles: [{ relPath: 'irs/badfmt.wav', bytes: badFmtWav }] }],
+      });
+      const badFmtRes = badFmtImp.results && badFmtImp.results[0];
+
+      check('Astra P1 (4) + Round-2 P2 (4): valid-RIFF-length non-audio & non-PCM/float WAVs reach chunk parsing and fail inside fmt/data validation',
+        junkImp.ok && junkRes && junkRes.status === 'rejected' && /no format chunk/i.test(junkRes.error || '')
+        && !fs.existsSync(path.join(libDir, 'irs', junkMd5 + '.wav'))
+        && badFmtImp.ok && badFmtRes && badFmtRes.status === 'rejected' && /not PCM or floating-point/i.test(badFmtRes.error || '')
+        && !fs.existsSync(path.join(libDir, 'irs', badFmtMd5 + '.wav')),
+        { junkRes, badFmtRes });
+    }
+
+    // Astra Round-2 P1 (1): Deduplicated irAssets + aggregate cumulative WAV byte cap on importPayloads & importFromDiskPaths!
+    {
+      const sharedWav = makeMinimalWav(128);
+      const sharedMd5 = crypto.createHash('md5').update(sharedWav).digest('hex');
+      const pA = makePreset({ name: 'Shared IR A', cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/shared.wav', md5: sharedMd5 } } });
+      const pB = makePreset({ name: 'Shared IR B', cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/shared.wav', md5: sharedMd5 } } });
+
+      // Deduplicated irAssets payload (single shared WAV buffer referenced by 2 JSONs)
+      const dedupRes = await lib.importPayloads({
+        irAssets: { 'a0': sharedWav },
+        files: [
+          { name: 'a.nano-preset.json', bytes: Buffer.from(JSON.stringify(pA), 'utf8'), irRefs: [{ relPath: 'irs/shared.wav', assetKey: 'a0' }] },
+          { name: 'b.nano-preset.json', bytes: Buffer.from(JSON.stringify(pB), 'utf8'), irRefs: [{ relPath: 'irs/shared.wav', assetKey: 'a0' }] },
+        ],
+      });
+      // Cumulative aggregate WAV cap (> 32 MiB across distinct assets rejected before decoding!)
+      const bigStub = Buffer.alloc(12 * 1024 * 1024);
+      const capRes = await lib.importPayloads({
+        irAssets: { 'k1': bigStub, 'k2': bigStub, 'k3': bigStub }, // 36 MiB > 32 MiB cap
+        files: [{ name: 'a.nano-preset.json', bytes: Buffer.from(JSON.stringify(pA), 'utf8'), irRefs: [{ relPath: 'irs/shared.wav', assetKey: 'k1' }] }],
+      });
+      check('Astra Round-2 P1 (1): importPayloads supports deduplicated irAssets and rejects cumulative WAV payloads exceeding 32 MiB cap',
+        dedupRes.ok && dedupRes.importedCount === 2 && dedupRes.results.every((r) => r.hasLocalIr === true)
+        && !capRes.ok && /32 MB|limit/i.test(capRes.error || ''),
+        { dedup: { ok: dedupRes.ok, importedCount: dedupRes.importedCount }, capRes });
     }
 
     // Backup import (add-backup + extract-presets) & invalid manifest flagging in backupGet / backupList
@@ -378,6 +428,28 @@ async function run() {
 
       // Restore valid manifest before next checks
       fs.writeFileSync(manifestPath, JSON.stringify(origManifest, null, 2) + '\n', 'utf8');
+    }
+
+    // Astra Round-2 P1 (2): Interrupted first save (in_progress manifest with backupSha256: null) MUST fail closed on export & extraction!
+    {
+      const inProg = await lib.backupCreate({ startedAt: '2026-12-21T16:00:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 1 } });
+      const inProgBackupPath = path.join(libDir, 'backups', inProg.backupId, 'backup.nano-backup.json');
+      // Simulate interrupted first save where backup.nano-backup.json landed on disk while manifest still has backupSha256: null
+      fs.writeFileSync(inProgBackupPath, JSON.stringify(EXAMPLE_BACKUP, null, 2) + '\n', 'utf8');
+
+      const ipGet = await lib.backupGet({ backupId: inProg.backupId });
+      const ipExtractOne = await lib.extractBackupPreset({ backupId: inProg.backupId, presetNumber: 1 });
+      const ipExtractAll = await lib.extractBackupAll({ backupId: inProg.backupId, folder: 'BlockedInProg' });
+      const ipExportPath = path.join(tmpRoot, 'blocked-inprog.nano-backup.json');
+      const ipExport = await lib.exportBackupToPath({ backupId: inProg.backupId, targetPath: ipExportPath });
+
+      check('Astra Round-2 P1 (2): in_progress backup with null digest returns digestVerified:false and fails closed on extract/Extract All/export',
+        ipGet.ok && ipGet.digestVerified === false
+        && !ipExtractOne.ok
+        && !ipExtractAll.ok
+        && !ipExport.ok
+        && !fs.existsSync(ipExportPath),
+        { ipGetMeta: { ok: ipGet.ok, digestVerified: ipGet.digestVerified, warnings: ipGet.warnings }, ipExtractOne, ipExtractAll, ipExport });
     }
 
     // Corrupt manifest.json in imported backup -> backupGet & backupList flag manifestInvalid cleanly!

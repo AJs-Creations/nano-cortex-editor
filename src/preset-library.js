@@ -44,6 +44,7 @@ const INDEX_SCHEMA_VERSION = 1;
 const MANIFEST_SCHEMA_VERSION = 1;
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const MAX_WAV_BYTES = 16 * 1024 * 1024;
+const MAX_IMPORT_TOTAL_WAV_BYTES = 32 * 1024 * 1024;
 const MAX_IMPORT_BATCH = 200;
 const MAX_BACKUP_BYTES = NanoPresetFormat.MAX_BYTES.backup;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
@@ -1218,11 +1219,13 @@ function createPresetLibrary({
         manifestError = 'Backup manifest.json is missing a valid backupSha256 digest; integrity cannot be verified.';
       }
 
+      let digestVerified = false;
       if (manifest && manifest.backupSha256) {
         const actualSha256 = crypto.createHash('sha256').update(bRd.bytes).digest('hex');
         if (actualSha256 !== manifest.backupSha256) {
           return { ok: false, error: 'The stored backup file failed integrity verification (sha256 mismatch).' };
         }
+        digestVerified = true;
       }
       const safe = validateBackupSafety(bRd.bytes);
       if (!safe.ok) return safe;
@@ -1230,6 +1233,12 @@ function createPresetLibrary({
       const warnings = safe.checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message }));
       if (manifestInvalid && manifestError) {
         warnings.push({ code: 'manifest.invalid', path: 'manifest.json', message: manifestError });
+      } else if (!digestVerified) {
+        warnings.push({
+          code: 'manifest.unverified',
+          path: 'manifest.json',
+          message: 'Backup has no verified sha256 digest (in-progress or missing manifest); extraction and export are blocked.',
+        });
       }
       return {
         ok: true,
@@ -1237,6 +1246,7 @@ function createPresetLibrary({
         backup: safe.checked.data,
         manifest,
         manifestInvalid,
+        digestVerified,
         ...(manifestError ? { manifestError } : {}),
         warnings,
       };
@@ -2199,6 +2209,13 @@ function createPresetLibrary({
     return { ok: true, md5: actualMd5, existed: false };
   }
 
+  function payloadByteLength(raw) {
+    if (Buffer.isBuffer(raw)) return raw.length;
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) return raw.byteLength;
+    if (typeof raw === 'string') return Buffer.byteLength(raw, 'utf8');
+    return 0;
+  }
+
   // Pure in-memory payload import (for Drag-and-Drop and native Open dialog — renderer never passes filesystem paths!).
   async function importPayloads(arg = {}) {
     const files = Array.isArray(arg && arg.files) ? arg.files : [];
@@ -2208,6 +2225,38 @@ function createPresetLibrary({
     }
     const defaultFolder = arg && arg.folder !== undefined ? sanitizeFolder(arg.folder) : null;
     if (defaultFolder === undefined) return { ok: false, error: 'folder must be text of at most 64 characters.' };
+
+    // Enforce aggregate cumulative WAV byte cap across deduplicated irAssets + inline irFiles BEFORE decoding!
+    const irAssetsRaw = arg && arg.irAssets && typeof arg.irAssets === 'object' && !Array.isArray(arg.irAssets) ? arg.irAssets : null;
+    let totalWavBytes = 0;
+    const irAssets = new Map();
+    if (irAssetsRaw) {
+      const assetEntries = Object.entries(irAssetsRaw);
+      if (assetEntries.length > MAX_IMPORT_BATCH) {
+        return { ok: false, error: 'Too many IR WAV assets in a single import batch.' };
+      }
+      for (const [k, rawVal] of assetEntries) {
+        const len = payloadByteLength(rawVal);
+        if (len > MAX_WAV_BYTES) {
+          return { ok: false, error: 'An IR WAV asset exceeds the 16 MB single-file limit.' };
+        }
+        totalWavBytes += len;
+        if (totalWavBytes > MAX_IMPORT_TOTAL_WAV_BYTES) {
+          return { ok: false, error: 'Total IR WAV size in this import exceeds the 32 MB batch limit.' };
+        }
+        irAssets.set(String(k), rawVal);
+      }
+    }
+    for (const item of files) {
+      const inlineList = Array.isArray(item && item.irFiles) ? item.irFiles.slice(0, 32) : [];
+      for (const f of inlineList) {
+        if (!f || f.tooLarge || f.error) continue;
+        totalWavBytes += payloadByteLength(f.bytes);
+        if (totalWavBytes > MAX_IMPORT_TOTAL_WAV_BYTES) {
+          return { ok: false, error: 'Total IR WAV size in this import exceeds the 32 MB batch limit.' };
+        }
+      }
+    }
 
     return withLockedLibrary(async (loaded) => {
       const results = [];
@@ -2324,15 +2373,26 @@ function createPresetLibrary({
         if (doc.preset && doc.preset.cab && doc.preset.cab.wav) {
           const wavRef = doc.preset.cab.wav;
           const relTarget = String(wavRef.file || '').replace(/\\/g, '/').replace(/^\.\//, '');
+          const irRefs = Array.isArray(item && item.irRefs) ? item.irRefs.slice(0, 32) : [];
           const irFiles = Array.isArray(item && item.irFiles) ? item.irFiles.slice(0, 32) : [];
-          const matchedIr = irFiles.find((f) => {
+          const matchRel = (f) => {
             const p = String((f && f.relPath) || '').replace(/\\/g, '/').replace(/^\.\//, '');
             return p === relTarget || p.toLowerCase() === relTarget.toLowerCase();
-          });
+          };
+          const matchedRef = irRefs.find(matchRel);
+          let matchedIr = null;
+          if (matchedRef) {
+            if (matchedRef.tooLarge || matchedRef.error) {
+              matchedIr = matchedRef;
+            } else if (matchedRef.assetKey !== undefined && irAssets.has(String(matchedRef.assetKey))) {
+              matchedIr = { relPath: matchedRef.relPath, bytes: irAssets.get(String(matchedRef.assetKey)) };
+            }
+          }
+          if (!matchedIr) matchedIr = irFiles.find(matchRel) || null;
           if (matchedIr) {
             if (matchedIr.tooLarge) {
               rejectedCount++;
-              results.push({ name: displayName, status: 'rejected', code: 'wav.tooLarge', error: 'IR WAV file exceeds the 16 MB limit.' });
+              results.push({ name: displayName, status: 'rejected', code: 'wav.tooLarge', error: String(matchedIr.error || 'IR WAV file exceeds the 16 MB limit.') });
               continue;
             }
             if (matchedIr.error) {
@@ -2537,11 +2597,12 @@ function createPresetLibrary({
 
   function requireVerifiedBackupManifest(got) {
     if (!got || !got.ok) return got || { ok: false, error: 'Could not read backup.' };
-    if (got.manifestInvalid || !got.manifest) {
+    if (got.manifestInvalid || !got.manifest || !got.digestVerified) {
       return {
         ok: false,
-        manifestInvalid: true,
-        error: 'Refused: backup manifest is missing or invalid (' + (got.manifestError || 'integrity cannot be verified') + ').',
+        manifestInvalid: Boolean(got.manifestInvalid || !got.manifest),
+        digestVerified: false,
+        error: 'Refused: backup has no verified sha256 digest (' + (got.manifestError || 'in-progress, missing, or invalid manifest') + ').',
       };
     }
     return null;
@@ -2710,9 +2771,14 @@ function createPresetLibrary({
   }
 
   // Safely reads native-dialog-selected files (plus sibling irs/*.wav strictly inside the JSON file's own folder)
-  // and imports them through importPayloads. Called ONLY by main process!
+  // deduplicating shared WAV files into irAssets and enforcing cumulative WAV caps before reading. Called ONLY by main!
   async function importFromDiskPaths(filePaths = []) {
     const payloads = [];
+    const irAssets = {};
+    const diskWavCache = new Map(); // canonicalPath -> { assetKey } | { tooLarge, error }
+    let nextAssetId = 0;
+    let totalWavBytes = 0;
+
     for (const filePath of filePaths.slice(0, MAX_IMPORT_BATCH)) {
       const displayName = path.basename(String(filePath || '')) || 'file';
       if (FORBIDDEN_CAPTURE_EXT.test(displayName)) {
@@ -2729,7 +2795,7 @@ function createPresetLibrary({
         payloads.push({ name: displayName, preRejectedCode: rd.tooLarge ? 'file.tooLarge' : 'file.read', preRejectedError: rd.error || 'Could not read file.' });
         continue;
       }
-      const irFiles = [];
+      const irRefs = [];
       try {
         const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes));
         const wavRel = parsed && parsed.preset && parsed.preset.cab && parsed.preset.cab.wav && parsed.preset.cab.wav.file;
@@ -2738,16 +2804,39 @@ function createPresetLibrary({
           const candidate = path.resolve(baseDir, wavRel);
           const relCheck = path.relative(baseDir, candidate);
           if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
-            const wavRd = await readBoundedRegularFile(candidate, MAX_WAV_BYTES);
-            if (wavRd.ok) irFiles.push({ relPath: wavRel, bytes: wavRd.bytes });
-            else if (!wavRd.notFound) irFiles.push({ relPath: wavRel, tooLarge: Boolean(wavRd.tooLarge), error: wavRd.error });
+            if (diskWavCache.has(candidate)) {
+              const cached = diskWavCache.get(candidate);
+              if (cached) irRefs.push({ relPath: wavRel, ...cached });
+            } else {
+              const remainingWavBudget = MAX_IMPORT_TOTAL_WAV_BYTES - totalWavBytes;
+              if (remainingWavBudget <= 0) {
+                const capEntry = { tooLarge: true, error: 'Total IR WAV size in this import exceeds the 32 MB batch limit.' };
+                diskWavCache.set(candidate, capEntry);
+                irRefs.push({ relPath: wavRel, ...capEntry });
+              } else {
+                const wavRd = await readBoundedRegularFile(candidate, Math.min(MAX_WAV_BYTES, remainingWavBudget));
+                if (wavRd.ok) {
+                  totalWavBytes += wavRd.bytes.length;
+                  const assetKey = 'd' + (nextAssetId++);
+                  irAssets[assetKey] = wavRd.bytes;
+                  diskWavCache.set(candidate, { assetKey });
+                  irRefs.push({ relPath: wavRel, assetKey });
+                } else if (!wavRd.notFound) {
+                  const errEntry = { tooLarge: Boolean(wavRd.tooLarge), error: wavRd.error };
+                  diskWavCache.set(candidate, errEntry);
+                  irRefs.push({ relPath: wavRel, ...errEntry });
+                } else {
+                  diskWavCache.set(candidate, null);
+                }
+              }
+            }
           }
         }
       } catch { /* let importPayloads report parse errors */ }
-      payloads.push({ name: displayName, bytes: rd.bytes, irFiles });
+      payloads.push({ name: displayName, bytes: rd.bytes, irRefs });
     }
     if (!payloads.length) return { ok: false, error: 'Could not read any of the selected files.' };
-    return importPayloads({ files: payloads });
+    return importPayloads({ files: payloads, irAssets });
   }
 
   function info() {
@@ -2851,4 +2940,5 @@ module.exports = {
   MAX_MANIFEST_BYTES,
   MAX_INDEX_BYTES,
   MAX_WAV_BYTES,
+  MAX_IMPORT_TOTAL_WAV_BYTES,
 };

@@ -8270,11 +8270,21 @@ async function run() {
     const examplePreset = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'examples', 'blues-club.nano-preset.json'), 'utf8'));
     const exampleBackup = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'examples', 'whole-pedal.nano-backup.json'), 'utf8'));
 
-    // Prepare a preset with XSS characters in its name and a valid Cortex Cloud UUID, plus a preset with a cached IR WAV!
+    // Prepare a preset with XSS characters in its name, a valid Cortex Cloud UUID, AND a factory cab matching
+    // demo slot 1 ("412 V30") with a DIFFERENT mic/position ("Ribbon 160" pos 4 vs demo slot 1 "Dynamic 57")
+    // so Send to Pedal genuinely exercises shared cab-mic checkbox suppression (Astra Round-2 P2 (3))!
     const xssPreset = structuredClone(examplePreset);
     xssPreset.preset.name = '<img src=x onerror=alert(1)> Club';
     xssPreset.preset.capture.cloudId = '12345678-abcd-4321-8765-abcdef012345';
     xssPreset.preset.capture.source = 'cloud';
+    xssPreset.preset.cab = {
+      ...xssPreset.preset.cab,
+      source: 'factory',
+      name: '412 V30',
+      slotHint: 1,
+      mic: 'Ribbon 160',
+      position: 4,
+    };
     xssPreset.preset.amp.level = { value: 9.5, raw: 242 }; // triggers loudness warning on Send to Pedal!
 
     const wavHeader = Buffer.alloc(44);
@@ -8402,18 +8412,47 @@ async function run() {
       && savedEntryC.sha256 === origPresetSha,
       JSON.stringify(savedEntryC));
 
-    // Astra P1 (5): collectDroppedPayloads NEVER reads unreferenced sibling WAV files!
-    const unrefWavRes = await js(`(async () => {
-      let wavReads = 0;
-      const presetJson = ${JSON.stringify(JSON.stringify(examplePreset))};
-      const fakeJsonFile = { name: 'no-wav.nano-preset.json', size: presetJson.length, webkitRelativePath: 'folder/no-wav.nano-preset.json', arrayBuffer: async () => new TextEncoder().encode(presetJson).buffer };
-      const fakeHugeWav = { name: 'unreferenced.wav', size: 10 * 1024 * 1024, webkitRelativePath: 'folder/irs/unreferenced.wav', arrayBuffer: async () => { wavReads++; throw new Error('Should never read unreferenced WAV'); } };
-      const payloads = await __libraryUI.collectDroppedPayloads({ items: [], files: [fakeJsonFile, fakeHugeWav] });
-      return { wavReads, count: payloads.length, irCount: payloads[0] && payloads[0].irFiles ? payloads[0].irFiles.length : -1 };
+    // Astra P1 (5) + Round-2 P1 (1): collectDroppedPayloads skips unreferenced WAVs, deduplicates shared WAVs (read ONCE), and caps cumulative WAV bytes at 32 MiB!
+    const dropWavCapRes = await js(`(async () => {
+      let unrefReads = 0;
+      const presetNoWav = ${JSON.stringify(JSON.stringify(examplePreset))};
+      const fakeJsonNoWav = { name: 'no-wav.nano-preset.json', size: presetNoWav.length, webkitRelativePath: 'f0/no-wav.nano-preset.json', arrayBuffer: async () => new TextEncoder().encode(presetNoWav).buffer };
+      const fakeUnrefWav = { name: 'unreferenced.wav', size: 10 * 1024 * 1024, webkitRelativePath: 'f0/irs/unreferenced.wav', arrayBuffer: async () => { unrefReads++; throw new Error('Should never read unreferenced WAV'); } };
+      const b0 = await __libraryUI.collectDroppedPayloads({ items: [], files: [fakeJsonNoWav, fakeUnrefWav] });
+
+      // 4 JSONs referencing the SAME 10 MiB WAV -> read ONCE into 1 deduplicated irAssets entry!
+      let sharedReads = 0;
+      const pRef = ${JSON.stringify(JSON.stringify(irPreset))};
+      const sharedJsons = [1, 2, 3, 4].map((i) => ({ name: 'p' + i + '.nano-preset.json', size: pRef.length, webkitRelativePath: 'f1/p' + i + '.nano-preset.json', arrayBuffer: async () => new TextEncoder().encode(pRef).buffer }));
+      const sharedWavFile = { name: 'stage-cab.wav', size: 10 * 1024 * 1024, webkitRelativePath: 'f1/irs/stage-cab.wav', arrayBuffer: async () => { sharedReads++; return new Uint8Array([1, 2, 3, 4]).buffer; } };
+      const b1 = await __libraryUI.collectDroppedPayloads({ items: [], files: [...sharedJsons, sharedWavFile] });
+
+      // 4 JSONs referencing 4 DISTINCT 10 MiB WAVs (40 MiB > 32 MiB cap) -> caps at 3 reads, 4th marked tooLarge without reading!
+      let distinctReads = 0;
+      const distinctFiles = [];
+      for (let i = 1; i <= 4; i++) {
+        const doc = JSON.parse(pRef);
+        doc.preset.cab.wav.file = 'irs/cab-' + i + '.wav';
+        const txt = JSON.stringify(doc);
+        distinctFiles.push({ name: 'd' + i + '.nano-preset.json', size: txt.length, webkitRelativePath: 'f2/d' + i + '.nano-preset.json', arrayBuffer: async () => new TextEncoder().encode(txt).buffer });
+        distinctFiles.push({ name: 'cab-' + i + '.wav', size: 10 * 1024 * 1024, webkitRelativePath: 'f2/irs/cab-' + i + '.wav', arrayBuffer: async () => { distinctReads++; return new Uint8Array([i]).buffer; } });
+      }
+      const b2 = await __libraryUI.collectDroppedPayloads({ items: [], files: distinctFiles });
+      return {
+        unrefReads,
+        b0IrRefs: b0.files[0] && b0.files[0].irRefs ? b0.files[0].irRefs.length : -1,
+        sharedReads,
+        sharedAssetCount: Object.keys(b1.irAssets || {}).length,
+        sharedFilesCount: b1.files.length,
+        distinctReads,
+        fourthTooLarge: Boolean(b2.files[3] && b2.files[3].irRefs && b2.files[3].irRefs[0] && b2.files[3].irRefs[0].tooLarge),
+      };
     })()`);
-    check('Astra P1 (5): collectDroppedPayloads skips unreferenced sibling WAVs without reading them into memory',
-      unrefWavRes.wavReads === 0 && unrefWavRes.count === 1 && unrefWavRes.irCount === 0,
-      JSON.stringify(unrefWavRes));
+    check('Astra P1 (5) + Round-2 P1 (1): collectDroppedPayloads skips unreferenced WAVs, deduplicates shared WAVs (1 read), and caps cumulative WAV reads at 32 MiB',
+      dropWavCapRes.unrefReads === 0 && dropWavCapRes.b0IrRefs === 0
+      && dropWavCapRes.sharedReads === 1 && dropWavCapRes.sharedAssetCount === 1 && dropWavCapRes.sharedFilesCount === 4
+      && dropWavCapRes.distinctReads === 3 && dropWavCapRes.fourthTooLarge === true,
+      JSON.stringify(dropWavCapRes));
 
     // C3. Drag-and-drop safety: reject .cns/.nam/.bin with inline alert and ZERO pedal writes!
     const dropRejectRes = await js(`(async () => {
@@ -8549,8 +8588,9 @@ async function run() {
       return { viewTab: __nanoAgentUI.getViewTab(), dirty: state.presetDirty, ampLevel: state.amp.level, wireTypes: types };
     })()`);
     const sentType3SaveWireFrame = afterSend.wireTypes.includes(3);
-    check('Phase C Send to Pedal + Astra P1 (1) / P2 (8): shared confirmation dialog (loudness warning, NO persistent cab-mic checkbox) applies unsaved live edits ONLY with ZERO type-3 wire frames',
+    check('Phase C Send to Pedal + Astra P1 (1) / P2 (3,8): shared confirmation dialog (loudness warning, real demo cab-slot mic checkbox suppressed with note) applies unsaved live edits ONLY with ZERO type-3 wire frames',
       /Nothing is saved on the pedal until you click Save/i.test(sendModal.body)
+      && /Shared cab slot 1 microphone will NOT be changed by Send to Pedal/i.test(sendModal.body)
       && sendModal.hasLoudness === true
       && sendModal.hasCabMicCheckbox === false
       && afterSend.viewTab === 'editor'
@@ -8558,7 +8598,7 @@ async function run() {
       && afterSend.ampLevel === 242
       && afterSend.wireTypes.length > 0
       && sentType3SaveWireFrame === false,
-      JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness, hasCabMicCheckbox: sendModal.hasCabMicCheckbox }, afterSend, sentType3SaveWireFrame }));
+      JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness, hasCabMicCheckbox: sendModal.hasCabMicCheckbox, body: sendModal.body.slice(0, 300) }, afterSend, sentType3SaveWireFrame }));
 
     // Discard unsaved live edits cleanly before exit
     await js('__nanoAgentUI.discardNow()');
