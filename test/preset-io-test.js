@@ -374,9 +374,10 @@ async function run() {
       tempoRange: { min: 40, max: 240, decimals: true },
     };
     const plan = IO.planImport({ preset: exp.data.preset, pedal, effects });
-    const makeMock = ({ lockAfter = Infinity, lockReason = 'preset-switched', failCabSlot = false, confirmCab = true, failParam = null, mutateReadBack = null } = {}) => {
+    const makeMock = ({ lockAfter = Infinity, lockReason = 'preset-switched', failCabSlot = false, failCabMic = false, confirmCab = true, failFxModel = null, failParam = null, mutateReadBack = null } = {}) => {
       const log = [];
       let writeCount = 0, busy = false, fileBusyDuringWrites = true, markedUnsaved = false;
+      const markedKnown = [];
       const actual = {
         gate: { on: false, raw: 108 },
         amp: { gain: 0, bass: 0, mid: 0, treble: 0, level: 0 },
@@ -401,19 +402,29 @@ async function run() {
           return true;
         },
         confirmCabSlot: async (slot, name) => { log.push(['confirmCab', slot, name]); return confirmCab; },
-        setCabMic: async (mic, pos) => { tick(); log.push(['cabMic', mic, pos]); actual.cab.mic = mic; actual.cab.position = pos; return true; },
+        setCabMic: async (mic, pos) => {
+          tick(); log.push(['cabMic', mic, pos]);
+          if (failCabMic) return false;
+          actual.cab.mic = mic; actual.cab.position = pos;
+          return true;
+        },
         setCabTone: async (t) => { tick(); log.push(['cabTone', t.levelDb, t.highPassHz, t.lowPassHz]); Object.assign(actual.cab, t); return true; },
         getBlockOn: (slot) => actual.effects[slot].on,
         setBlockOn: async (slot, on) => { tick(); log.push(['fxOn', slot, on]); actual.effects[slot].on = on; actual.effects[slot].paramsFresh = on; return true; },
         clearBlock: async (slot) => { tick(); log.push(['fxClear', slot]); actual.effects[slot].on = false; return true; },
-        setBlockModel: async (slot, model) => { tick(); log.push(['fxModel', slot, model]); actual.effects[slot].model = model; actual.effects[slot].params = []; return true; },
+        setBlockModel: async (slot, model) => {
+          tick(); log.push(['fxModel', slot, model]);
+          if (failFxModel && failFxModel === slot) return false;
+          actual.effects[slot].model = model; actual.effects[slot].params = [];
+          return true;
+        },
         setBlockParam: async (slot, p) => {
           tick(); log.push(['fxParam', slot, p.name, p.value]);
           if (failParam && failParam === slot + ':' + p.name) return false;
           actual.effects[slot].params.push({ name: p.name, value: p.value });
           return true;
         },
-        markBlockParamsKnown: () => {},
+        markBlockParamsKnown: (slot, model) => { markedKnown.push([slot, model]); },
         setTempo: async (bpm) => { tick(); log.push(['tempo', bpm]); actual.tempo = bpm; return true; },
         setExpression: async (e) => {
           tick(); log.push(['exp', Object.keys(e.sweeps).length, Object.keys(e.switches).length]);
@@ -423,7 +434,7 @@ async function run() {
         readBack: async () => { if (mutateReadBack) mutateReadBack(actual); return { ok: true, actual }; },
         markUnsaved: () => { markedUnsaved = true; },
       };
-      return { env, log, actual, state: () => ({ fileBusyDuringWrites, markedUnsaved, busy }) };
+      return { env, log, actual, markedKnown, state: () => ({ fileBusyDuringWrites, markedUnsaved, busy }) };
     };
 
     // Finding 1 (P0): default live-edit import does NOT mutate persistent shared cab slot mic!
@@ -513,6 +524,47 @@ async function run() {
         rBy.ok && JSON.stringify(capSlots) === '[4,0]' && JSON.stringify(cabSlots) === '[3,0]'
         && !mBy.log.some((e) => e[0] === 'cabMic'),
         { capSlots, cabSlots, diffs: rBy.diffs });
+    }
+
+    // Round-2 Findings 4 & 5 (P1): failed mic restores cab bypass, failed FX model skips params & enable, failed param never marks known, abort after persistent mic reports persistentChanges!
+    {
+      const pBypass = JSON.parse(exp.json).preset;
+      pBypass.capture.on = false; pBypass.cab.on = false;
+      const bypassPlan = IO.planImport({ preset: pBypass, pedal, effects });
+      const mFailMic = makeMock({ confirmCab: true, failCabMic: true });
+      const rFailMic = await IO.applyImportPlan({ plan: bypassPlan, options: { applyCabMic: true }, env: mFailMic.env });
+      const cabSlots = mFailMic.log.filter((e) => e[0] === 'cabSlot').map((e) => e[1]);
+      check('failed cab mic write on bypassed cab STILL restores bypass (3->0) and records failure',
+        rFailMic.ok && JSON.stringify(cabSlots) === '[3,0]' && mFailMic.actual.cab.on === false
+        && rFailMic.failed.some((f) => /Cab slot 3/.test(f)),
+        { cabSlots, on: mFailMic.actual.cab.on, failed: rFailMic.failed });
+
+      const mFailModel = makeMock({ failFxModel: 'pre1' });
+      const rFailModel = await IO.applyImportPlan({ plan, env: mFailModel.env });
+      check('failed FX model selection skips ALL dependent params, skips markBlockParamsKnown, and skips enabling pre1',
+        !mFailModel.log.some((e) => e[0] === 'fxParam' && e[1] === 'pre1')
+        && !mFailModel.markedKnown.some(([s]) => s === 'pre1')
+        && !mFailModel.log.some((e) => e[0] === 'fxOn' && e[1] === 'pre1' && e[2] === true)
+        && rFailModel.failed.some((f) => /pre1 model/.test(f))
+        && rFailModel.skipped.some((s) => /pre1: skipped .* parameter/i.test(s)),
+        { pre1Logs: mFailModel.log.filter((e) => e[1] === 'pre1'), markedKnown: mFailModel.markedKnown, skipped: rFailModel.skipped });
+
+      const mFailParam = makeMock({ failParam: 'post2:Mix' });
+      const rFailParam = await IO.applyImportPlan({ plan, env: mFailParam.env });
+      check('failed FX param write does NOT call markBlockParamsKnown for that slot (other healthy slots still marked)',
+        !mFailParam.markedKnown.some(([s]) => s === 'post2')
+        && mFailParam.markedKnown.some(([s]) => s === 'pre1')
+        && rFailParam.failed.includes('post2 Analog Delay Mix'),
+        { markedKnown: mFailParam.markedKnown, failed: rFailParam.failed });
+
+      // Lock after cabMic has gone out (gate=1, 5 amp=6, capSlot=7, capVol=8, cabSlot=9, cabMic=10 -> lockAfter 11)
+      const mAbortAfterMic = makeMock({ confirmCab: true, lockAfter: 11, lockReason: 'preset-switched' });
+      const rAbortAfterMic = await IO.applyImportPlan({ plan, options: { applyCabMic: true }, env: mAbortAfterMic.env });
+      check('abort AFTER persistent cab mic write reports persistentChanges honestly (non-empty)',
+        !rAbortAfterMic.ok && rAbortAfterMic.aborted === 'preset-switched'
+        && Array.isArray(rAbortAfterMic.persistentChanges) && rAbortAfterMic.persistentChanges.length === 1
+        && /shared cab slot 3/i.test(rAbortAfterMic.persistentChanges[0]),
+        { aborted: rAbortAfterMic.aborted, persistentChanges: rAbortAfterMic.persistentChanges });
     }
 
     // Preset switch before first write, mid-import, and disconnect mid-import

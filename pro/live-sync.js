@@ -565,11 +565,26 @@
   };
 
   const coreParamReply = window.handleFXParamRefreshResponse;
-  window.handleFXParamRefreshResponse = function () {
+  window.handleFXParamRefreshResponse = function (data) {
     const key = state.pendingParamBlock, cfg = key && blockSlotConfig[key];
+    const block = key && state.blocks[key];
+    const staleEarly = Boolean(fxReads.current && fxReads.current.key === key && !fxReads.current.sent);
+    const floatByteLength = data && data.length > 5 ? data[5] : -1;
+    const validReply = Boolean(cfg && block && !staleEarly && floatByteLength >= 0 && 6 + floatByteLength <= data.length);
+    const floatCount = validReply ? Math.floor(floatByteLength / 4) : 0;
+    const modelBefore = block ? block.model : '';
+    const presetBefore = state.selectedPreset;
     const result = coreParamReply.apply(this, arguments);
-    if (cfg && state.blocks[key].paramsLoaded && !state.blocks[key].paramsFromCache) {
-      state.blocks[key].paramsFreshAt = Date.now();
+    if (validReply && block.paramsLoaded && !block.paramsFromCache && block.model === modelBefore && state.selectedPreset === presetBefore) {
+      const now = Date.now();
+      block.paramsFreshAt = now;
+      if (!block.paramsFreshByIndex || block.paramsFreshByIndexModel !== modelBefore || block.paramsFreshByIndexPreset !== presetBefore) {
+        block.paramsFreshByIndex = new Map();
+        block.paramsFreshByIndexModel = modelBefore;
+        block.paramsFreshByIndexPreset = presetBefore;
+      }
+      // Stamp ONLY the wire indices actually received in this reply (0 .. floatCount - 1).
+      for (let i = 0; i < floatCount; i++) block.paramsFreshByIndex.set(i, now);
       edits.seen((k) => k.startsWith('param:' + cfg.modelSlot + ':'), askedAt[PARAM_READ]);
     }
     return result;

@@ -7178,22 +7178,23 @@ async function run() {
       await waitFor('!document.querySelector(".modal-bg")');
       await discardEdits();
 
-      // 7. Preset switch mid-import stops immediately; assert preset 4 dirty flag, FX state, and zero leaked writes!
+      // 7. Preset switch mid-import stops immediately: capture log mark BEFORE switching, NO fake dirty reset!
       nextOpenPath = exportedFile;
-      await js('__demo.hooks.writeDelay = 40; 0');
+      await js('__demo.hooks.writeDelay = 150; 0');
       await click('#importBtn');
       await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
       await click('.modal-bg .modal .row button.primary');
-      await waitFor('__ui.presetIOBusy');
-      await sleep(80);
-      await js('NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); setTimeout(() => window.onC305({ target: { value: { buffer: buildFrame([], MSG.PresetDirtyStateChanged).buffer } } }), 35); 0');
-      const afterSwitchMark = await mark();
+      // Wait for first write's 30ms dirty notification to land on preset 3 while write 1 is still in flight (150ms),
+      // so zero stale preset-3 notify timers remain pending when we switch to preset 4.
+      await waitFor('__ui.presetIOBusy && state.presetDirty');
+      // Capture log sequence atomically BEFORE triggering the preset switch (never call settle() mid-import!).
+      const switchMark = await js('(() => { const m = __ui.logSeq; NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); return m; })()');
       await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
-      await sleep(60);
+      await sleep(200);
       const abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
-      const leakedTx = (await txSince(afterSwitchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
+      const leakedTx = (await txSince(switchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
       const p4State = await js('({ preset: state.selectedPreset, dirty: state.presetDirty, pre1: state.blocks.pre1.model, pre2: state.blocks.pre2.model, post1: state.blocks.post1.model, post2: state.blocks.post2.model })');
-      check('preset switch mid-import stops immediately: preset 4 stays clean with its own FX intact and zero leaked edit writes',
+      check('preset switch mid-import stops immediately: preset 4 stays clean (without fake reset) with its own FX intact and zero leaked edit writes',
         /switched to another preset mid-import/i.test(abortTxt) && /Nothing was saved/i.test(abortTxt)
         && p4State.preset === 4 && p4State.dirty === false
         && p4State.pre1 === 'OD250' && p4State.pre2 === 'Utility Gate' && p4State.post1 === 'Parametric 3' && p4State.post2 === 'None'
@@ -7201,8 +7202,33 @@ async function run() {
         JSON.stringify({ abortTxt, p4State, leakedTx }));
       await click('.modal-bg .modal .row button.primary');
       await waitFor('!document.querySelector(".modal-bg")');
-      await js('__demo.hooks.writeDelay = 0; __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      await js('__demo.hooks.writeDelay = 0; __demo.load(2); state.selectedPreset = 2; NanoLive.presetKnown(); render(); 0');
       await settle();
+
+      // 7b. Honest abort message AFTER an opt-in persistent shared cab mic write already went out!
+      {
+        nextOpenPath = exportedFile;
+        await js('__demo.hooks.writeDelay = 80; 0');
+        const beforeMicAbort = await mark();
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="import-apply-cab-mic"]\')');
+        await click('[data-fk="import-apply-cab-mic"]');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor(`__ui.logs.some(e => e.seq > ${beforeMicAbort} && e.text.startsWith('TX Cab mic/position'))`, 10000);
+        await js('NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); 0');
+        await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
+        const micAbortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        await js('__demo.hooks.writeDelay = 0; __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+        await settle();
+        check('abort after persistent shared cab mic write does NOT falsely say "Nothing was saved" and reports the persistent change',
+          !/Nothing was saved/i.test(micAbortTxt)
+          && /preset itself was not saved/i.test(micAbortTxt)
+          && /persistent cab-slot change went out before stopping/i.test(micAbortTxt)
+          && /shared cab slot 1/i.test(micAbortTxt),
+          micAbortTxt);
+      }
 
       // 8. Single-packet 0xC1 state reply compatibility during post-import read-back (503B [0xF7, 0xC1])
       {
@@ -7250,6 +7276,221 @@ async function run() {
           && c1Res.settled && c1Res.badReads.length === 0,
           JSON.stringify(c1Res));
         await js('__demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      }
+
+      // 8b. Real-parser test: same-cab slots 1 and 3 ignored select during 2500ms pendingIRSlotTarget refuses mic write,
+      //     AND different-cab valid select during 2500ms pendingIRSlotTarget confirms cleanly!
+      {
+        const dupCabObj = JSON.parse(exportedText);
+        dupCabObj.preset.name = 'Slot 3 Same Cab';
+        dupCabObj.preset.cab.name = '412 V30';
+        dupCabObj.preset.cab.slotHint = 3;
+        dupCabObj.preset.cab.mic = 'Ribbon 160';
+        dupCabObj.preset.cab.position = 4;
+        const dupCabFile = path.join(pdir, 'dup-cab-slot3.nano-preset.json');
+        fs.writeFileSync(dupCabFile, JSON.stringify(dupCabObj, null, 2));
+        nextOpenPath = dupCabFile;
+
+        // Sub-case A: slot 1 AND slot 3 both hold '412 V30'; pedal ignores select of 3 and replies field 12 = 1!
+        await js(`(() => {
+          state.irNames.set(1, '412 V30');
+          state.irNames.set(3, '412 V30');
+          __demo.pickIR(1);
+          state.cabIR.mic = 'Dynamic 57'; state.cabIR.position = 1;
+          __demo.hooks.dropStateReads = true;
+          const enc = (s) => Array.from(new TextEncoder().encode(s));
+          const varint = (v) => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+          const len = (f, b) => [...varint((f << 3) | 2), ...varint(b.length), ...b];
+          const num = (f, v) => [...varint(f << 3), ...varint(v)];
+          window.__wireResponder = setInterval(() => {
+            if (state.stateMode !== 'current') return;
+            const irSub = [...num(1, 1), ...len(2, enc('412 V30')), ...len(3, enc('412 V30/Dynamic 57/0'))];
+            const body = [
+              ...num(3, 175), ...num(4, 150), ...num(5, 140), ...num(6, 130), ...num(7, 150),
+              ...num(9, 1), ...num(11, 4), ...num(12, 1), ...num(13, state.selectedPreset - 1),
+              ...len(24, enc('2.3.0')), ...len(31, [1, 1, 1, 1, 0]), ...len(33, irSub), ...num(41, 1),
+            ];
+            const targetLen = 503;
+            let pad = targetLen - body.length - 4 - 4; if (pad < 128) pad++;
+            const full = [...body, ...len(99, Array(pad).fill(0)), 2, 0, 0, 0];
+            const pkt = [targetLen & 0xFF, 0xC0 | ((targetLen >> 8) & 0x3F), ...full];
+            window.onC305({ target: { value: { buffer: Uint8Array.from(pkt).buffer } } });
+          }, 25);
+          render();
+        })()`);
+        n0 = await mark();
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="import-apply-cab-mic"]\')');
+        await click('[data-fk="import-apply-cab-mic"]');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="import-report"]\')', 12000);
+        const ignoredSlotReport = await js('document.querySelector(\'[data-fk="import-report"]\').textContent');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        await js('clearInterval(window.__wireResponder); __demo.hooks.dropStateReads = false; 0');
+        const txIgnored = await txSince(n0);
+        check('same-cab slots 1 and 3: ignored select of 3 (raw wire field 12=1 during pendingIRSlotTarget) sends ZERO cab mic writes',
+          !txIgnored.some((t) => /Cab mic\/position/.test(t))
+          && /cab slot 3 could not be confirmed/i.test(ignoredSlotReport),
+          JSON.stringify({ micTx: txIgnored.filter((t) => /Cab mic/.test(t)), report: ignoredSlotReport.slice(0, 260) }));
+
+        // Sub-case B: different cabs (slot 1 = '412 Greenback', slot 3 = '412 V30'); valid wire reply field 12 = 3 confirms EVEN during pendingIRSlotTarget!
+        await js(`(() => {
+          state.irNames.set(1, '412 Greenback');
+          state.irNames.set(3, '412 V30');
+          __demo.pickIR(1);
+          state.cabIR.mic = 'Dynamic 57'; state.cabIR.position = 1;
+          __demo.hooks.dropStateReads = true;
+          const enc = (s) => Array.from(new TextEncoder().encode(s));
+          const varint = (v) => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+          const len = (f, b) => [...varint((f << 3) | 2), ...varint(b.length), ...b];
+          const num = (f, v) => [...varint(f << 3), ...varint(v)];
+          let micApplied = false;
+          const startLogSeq = __ui.logSeq;
+          window.__wireResponder = setInterval(() => {
+            if (state.stateMode !== 'current') return;
+            if (__ui.logs.some(e => e.seq > startLogSeq && e.text.includes('Cab mic/position Ribbon 160 pos 4'))) micApplied = true;
+            const fullIr = micApplied ? '412 V30/Ribbon 160/3' : '412 V30/Dynamic 57/0';
+            const irSub = [...num(1, 1), ...len(2, enc('412 V30')), ...len(3, enc(fullIr))];
+            const body = [
+              ...num(3, 175), ...num(4, 150), ...num(5, 140), ...num(6, 130), ...num(7, 150),
+              ...num(9, 1), ...num(11, 4), ...num(12, 3), ...num(13, state.selectedPreset - 1),
+              ...len(24, enc('2.3.0')), ...len(31, [1, 1, 1, 1, 0]), ...len(33, irSub), ...num(41, 1),
+            ];
+            const targetLen = 503;
+            let pad = targetLen - body.length - 4 - 4; if (pad < 128) pad++;
+            const full = [...body, ...len(99, Array(pad).fill(0)), 2, 0, 0, 0];
+            const pkt = [targetLen & 0xFF, 0xC0 | ((targetLen >> 8) & 0x3F), ...full];
+            window.onC305({ target: { value: { buffer: Uint8Array.from(pkt).buffer } } });
+          }, 25);
+          render();
+        })()`);
+        n0 = await mark();
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="import-apply-cab-mic"]\')');
+        await click('[data-fk="import-apply-cab-mic"]');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!__ui.presetIOBusy || !!document.querySelector(\'[data-fk="import-report"]\')', 12000);
+        if (await js('!!document.querySelector(".modal-bg")')) {
+          await click('.modal-bg .modal .row button.primary');
+          await waitFor('!document.querySelector(".modal-bg")');
+        }
+        await waitFor('!__ui.presetIOBusy', 5000);
+        await js('clearInterval(window.__wireResponder); __demo.hooks.dropStateReads = false; 0');
+        const txValidDiffCab = await txSince(n0);
+        check('different-cab slots 1 and 3: valid raw wire reply (field 12=3, 412 V30) confirms during 2500ms pendingIRSlotTarget and sends cab mic write',
+          txValidDiffCab.some((t) => /Cab mic\/position Ribbon 160 pos 4/.test(t)),
+          JSON.stringify(txValidDiffCab.filter((t) => /Cab/.test(t))));
+
+        // Restore demo IR names and preset 3
+        await js('state.irNames.set(1, "412 V30"); state.irNames.set(3, "212 Blue"); __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+        await settle();
+      }
+
+      // 8c. Real-parser test: single-float partial FX reply through real handleFXParamRefreshResponse!
+      {
+        const partialFxRes = await js(`(() => {
+          const b = state.blocks.pre1;
+          const m = b.models.find((x) => x.name === 'Green 808');
+          b.model = m.name;
+          b.params = structuredClone(m.params);
+          b.on = true;
+          b.paramsLoaded = false;
+          b.paramsFromCache = false;
+          b.paramsFreshAt = 0;
+          b.paramsFreshByIndex = null;
+          const readStartedAt = Date.now();
+          state.pendingParamBlock = 'pre1';
+          // Real type-138 reply carrying ONLY 1 float (4 bytes = wireIndex 0) for a 3-param model!
+          const f32 = new Uint8Array(new Float32Array([0.5]).buffer);
+          const frame = Uint8Array.from([10, 0xC0, 0x08, 0x01, 0x1A, 0x04, ...f32, 0x8A, 0x00, 0x00, 0x00]);
+          window.handleFXParamRefreshResponse(frame);
+          const actual = __presetIO.snapshotActualForReadBack({ readStartedAt });
+          const planStub = {
+            gate: { on: actual.gate.on, raw: actual.gate.raw },
+            amp: { ...actual.amp },
+            capture: { action: 'bypass', volumeRaw: Math.round((actual.capture.volumeDb + 20) * 255 / 40), volumeDb: actual.capture.volumeDb },
+            cab: { action: 'bypass', factory: false, tone: { levelDb: 0, highPassHz: 80, lowPassHz: 9000 } },
+            effects: {
+              pre1: { action: 'apply', model: 'Green 808', on: true, unread: false, params: b.params.map((p) => ({ name: p.name, value: p.value, isEnum: false, spec: { min: 0, max: 10, step: 0.1 } })) },
+              pre2: { action: 'skip-newer' }, post1: { action: 'skip-newer' }, post2: { action: 'skip-newer' }, post3: { action: 'skip-newer' },
+            },
+            tempo: { action: 'skip' },
+            expression: { action: 'skip' },
+          };
+          const diffs = NanoPresetIO.compareReadBack({ plan: planStub, actual, appliedCapture: false, appliedCab: false });
+          return {
+            freshIndices: b.paramsFreshByIndex ? Array.from(b.paramsFreshByIndex.keys()) : [],
+            snapParamCount: actual.effects.pre1.params.length,
+            totalParams: b.params.length,
+            diffs,
+          };
+        })()`);
+        check('single-float partial FX wire reply stamps ONLY wireIndex 0 fresh (not whole array) and compareReadBack flags incomplete + missing Tone/Level',
+          JSON.stringify(partialFxRes.freshIndices) === '[0]'
+          && partialFxRes.snapParamCount === 1 && partialFxRes.totalParams === 3
+          && partialFxRes.diffs.some((d) => /pre1.*incomplete \(1 of 3\)/i.test(d))
+          && partialFxRes.diffs.some((d) => /Tone was missing/i.test(d))
+          && partialFxRes.diffs.some((d) => /Level was missing/i.test(d)),
+          JSON.stringify(partialFxRes));
+        await js('__demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      }
+
+      // 8d. Real-parser test: absent field 33 (IR) and invalid position (9) NEVER carry over prior mic or optimistic position!
+      {
+        const badIrRes = await js(`(() => {
+          const enc = (s) => Array.from(new TextEncoder().encode(s));
+          const varint = (v) => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+          const len = (f, b) => [...varint((f << 3) | 2), ...varint(b.length), ...b];
+          const num = (f, v) => [...varint(f << 3), ...varint(v)];
+          const feedDump = (irSub) => {
+            state.cabIR.mic = 'Dynamic 57';
+            state.cabIR.position = 2;
+            state.cabIR.micFromState = true;
+            const beforeRawSeq = __presetIO.lastRawStateSeq();
+            const readStartedAt = Date.now();
+            const body = [
+              ...num(3, 175), ...num(4, 150), ...num(5, 140), ...num(6, 130), ...num(7, 150),
+              ...num(9, 1), ...num(11, 4), ...num(12, 1), ...num(13, state.selectedPreset - 1),
+              ...len(24, enc('2.3.0')), ...len(31, [1, 1, 1, 1, 0]), ...(irSub ? len(33, irSub) : []),
+            ];
+            state.stateBytes = body.slice();
+            window.parseBufferedCurrentState();
+            return __presetIO.snapshotActualForReadBack({ readStartedAt, beforeRawSeq });
+          };
+          const absent = feedDump(null);
+          const invalidPos = feedDump([...num(1, 1), ...len(2, enc('412 V30')), ...len(3, enc('412 V30/Ribbon 160/9'))]);
+          return {
+            absentCab: absent.cab,
+            invalidCab: invalidPos.cab,
+          };
+        })()`);
+        check('absent IR (no field 33) and invalid wire position (9) never carry over prior mic/position and set micVerified=false',
+          badIrRes.absentCab.name === '' && badIrRes.absentCab.mic === '' && badIrRes.absentCab.position === 0 && badIrRes.absentCab.micVerified === false
+          && badIrRes.invalidCab.name === '412 V30' && badIrRes.invalidCab.position === 0 && badIrRes.invalidCab.micVerified === false,
+          JSON.stringify(badIrRes));
+        await js('__demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      }
+
+      // 8e. Real UI test: failed FX model select skips dependent param writes
+      {
+        nextOpenPath = exportedFile;
+        await js('__demo.hooks.refuseWrite = "Pre 1 model select"; 0');
+        n0 = await mark();
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="import-report"]\')', 12000);
+        const failFxReport = await js('document.querySelector(\'[data-fk="import-report"]\').textContent');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        await js('__demo.hooks.refuseWrite = ""; 0');
+        const txFailFx = await txSince(n0);
+        check('failed FX model select skips ALL dependent Pre 1 param writes and enabling, and reports skipped params in import-report',
+          !txFailFx.some((t) => /^TX Pre 1 (?!model select|OFF)/.test(t))
+          && /pre1: skipped .* parameter/i.test(failFxReport),
+          JSON.stringify({ pre1Tx: txFailFx.filter((t) => /Pre 1/.test(t)), report: failFxReport.slice(0, 260) }));
+        await discardEdits();
       }
 
       // 9. Lossy unknown export refused (unknown gate raw & unknown cab tone)

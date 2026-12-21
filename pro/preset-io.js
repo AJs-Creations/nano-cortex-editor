@@ -766,6 +766,7 @@
     let appliedCab = false;
     let appliedCabMic = false;
     let cabSlotSucceeded = false;
+    const persistentChanges = [];
 
     const runCabSlotAndOptionalMic = async ({ bypassAfter }) => {
       const slotOk = await env.setCabSlot(plan.cab.slot);
@@ -778,6 +779,7 @@
       }
       cabSlotSucceeded = true;
 
+      let micFailed = false;
       if (plan.cab.micChange) {
         const mc = plan.cab.micChange;
         if (!applyCabMic) {
@@ -791,21 +793,31 @@
           if (!confirmed) {
             skipped.push('Cab microphone (' + mc.mic + ', position ' + mc.position + ') was not sent because cab slot ' + mc.slot + ' could not be confirmed by the pedal.');
           } else {
+            const micDesc = 'shared cab slot ' + mc.slot + ' (“' + mc.cabName + '”) microphone (' + mc.mic + ', position ' + mc.position + ')';
             const micOk = await env.setCabMic(mc.mic, mc.position);
-            if (micOk === false || env.isLocked()) return false;
-            appliedCabMic = true;
+            // Track any persistent shared cab-slot write that went out so an abort never falsely promises "Nothing was saved".
+            persistentChanges.push(micOk === false
+              ? micDesc + ' write was attempted and may have changed on the pedal'
+              : micDesc + ' was updated');
+            if (env.isLocked()) return false;
+            if (micOk === false) {
+              micFailed = true;
+            } else {
+              appliedCabMic = true;
+            }
           }
         }
       }
 
       if (bypassAfter) {
-        // Apply tone before bypassing so cab tone lands on the slot before bypass.
+        // Apply tone and ALWAYS restore the intended bypassed state even if the mic write failed.
         const toneOk = await env.setCabTone(plan.cab.tone);
         if (env.isLocked()) return false;
         const offOk = await env.setCabSlot(0);
-        return toneOk !== false && offOk !== false;
+        if (env.isLocked()) return false;
+        return !micFailed && toneOk !== false && offOk !== false;
       }
-      return true;
+      return !micFailed;
     };
 
     if (plan.cab.action === 'bypass') {
@@ -836,6 +848,9 @@
     }
 
     // All 5 FX slots — INCLUDING switched-off blocks (never querying off effects!)
+    const fxModelFailed = new Set();
+    const fxParamFailed = new Set();
+    const fxParamsSkipNoted = new Set();
     for (const slot of SLOTS) {
       const fx = plan.effects[slot];
       if (fx.action === 'skip-newer') continue;
@@ -852,17 +867,50 @@
       addStep(slot + ' model “' + fx.model + '”', async () => {
         if (!fx.on && env.getBlockOn(slot)) {
           const offOk = await env.setBlockOn(slot, false);
-          if (offOk === false || env.isLocked()) return false;
+          if (offOk === false || env.isLocked()) {
+            fxModelFailed.add(slot);
+            return false;
+          }
         }
-        return env.setBlockModel(slot, fx.model);
+        const ok = await env.setBlockModel(slot, fx.model);
+        if (ok === false) {
+          fxModelFailed.add(slot);
+          return false;
+        }
+        return ok;
       });
       if (!fx.unread) {
         for (const p of fx.params) {
-          addStep(slot + ' ' + fx.model + ' ' + p.name, () => env.setBlockParam(slot, p));
+          addStep(slot + ' ' + fx.model + ' ' + p.name, async () => {
+            if (fxModelFailed.has(slot)) {
+              if (!fxParamsSkipNoted.has(slot)) {
+                fxParamsSkipNoted.add(slot);
+                skipped.push(slot + ': skipped ' + fx.params.length + ' parameter write' + (fx.params.length === 1 ? '' : 's') + ' for “' + fx.model + '” because selecting the effect model failed.');
+              }
+              return 'skipped';
+            }
+            const ok = await env.setBlockParam(slot, p);
+            if (ok === false) {
+              fxParamFailed.add(slot);
+              return false;
+            }
+            return ok;
+          });
         }
-        addStep(slot + ' record off-block params', () => { env.markBlockParamsKnown(slot, fx.model); return true; });
+        addStep(slot + ' record off-block params', () => {
+          // Never mark failed model or parameter writes as known values for future export.
+          if (fxModelFailed.has(slot) || fxParamFailed.has(slot)) return 'skipped';
+          env.markBlockParamsKnown(slot, fx.model);
+          return true;
+        });
       }
-      addStep(slot + ' ' + (fx.on ? 'on' : 'off'), () => env.setBlockOn(slot, fx.on));
+      addStep(slot + ' ' + (fx.on ? 'on' : 'off'), () => {
+        if (fxModelFailed.has(slot) && fx.on) {
+          skipped.push(slot + ': did not switch on because selecting “' + fx.model + '” failed.');
+          return 'skipped';
+        }
+        return env.setBlockOn(slot, fx.on);
+      });
     }
 
     // Tempo
@@ -890,7 +938,9 @@
           aborted = { reason: afterLock, remaining: steps.slice(i + 1).map((s) => s.label) };
           break;
         }
-        if (ok === false) {
+        if (ok === 'skipped') {
+          // Dependent step skipped after an earlier failure; already recorded in skipped.
+        } else if (ok === false) {
           failed.push(steps[i].label);
         } else {
           applied.push(steps[i].label);
@@ -904,7 +954,7 @@
       const msg = aborted.reason === 'disconnected'
         ? 'The connection to the pedal was lost mid-import, so import stopped immediately.'
         : 'The pedal switched to another preset mid-import, so import stopped immediately to avoid editing the wrong preset.';
-      return { ok: false, aborted: aborted.reason, message: msg, applied, remaining: aborted.remaining, skipped, failed, diffs: [] };
+      return { ok: false, aborted: aborted.reason, message: msg, applied, remaining: aborted.remaining, skipped, failed, diffs: [], persistentChanges };
     }
 
     // Wait for fresh read-back replies from the pedal and verify every part
@@ -919,7 +969,7 @@
       const msg = lockAfterRead === 'disconnected'
         ? 'The connection to the pedal was lost while reading back the imported preset.'
         : 'The pedal switched to another preset while reading back the imported preset.';
-      return { ok: false, aborted: lockAfterRead, message: msg, applied, remaining: [], skipped, failed, diffs: [] };
+      return { ok: false, aborted: lockAfterRead, message: msg, applied, remaining: [], skipped, failed, diffs: [], persistentChanges };
     }
 
     const diffs = rb && rb.ok && rb.actual
@@ -935,6 +985,7 @@
       skipped,
       failed,
       diffs,
+      persistentChanges,
     };
   }
 

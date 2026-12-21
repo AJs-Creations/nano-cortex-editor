@@ -3988,10 +3988,23 @@
     if (applyPendingBypassTargets()) render();
     return result;
   };
+  let lastRawStateSeq = 0;
+  let lastRawStateReply = null;
+  function parseStrictCabIRParts(fullName) {
+    const parts = String(fullName || '').split('/').map((x) => x.trim()).filter(Boolean);
+    if (parts.length < 3) return { baseName: '', mic: '', position: null };
+    const posToken = parts[parts.length - 1];
+    const mic = parts[parts.length - 2];
+    const posRaw = /^\d+$/.test(posToken) ? Number(posToken) : NaN;
+    // Wire positions are 0..5 (1..6 in UI); reject missing, non-integer, negative, or out-of-range values.
+    const position = Number.isInteger(posRaw) && posRaw >= 0 && posRaw <= 5 ? posRaw + 1 : null;
+    return { baseName: parts.slice(0, parts.length - 2).join('/'), mic, position };
+  }
   const coreParseState = window.parseBufferedCurrentState;
   window.parseBufferedCurrentState = function () {
     const bytes = state.stateBytes.slice();
     let src = null;
+    let rawReply = null;
     const presetLoadBoundary = state.protocol.presetLoad;
     try {
       if (bytes.length) {
@@ -4000,12 +4013,44 @@
         src = { bank: Math.min(5, Math.max(1, v(9) || 1)), pos: v(11), cab: v(12) };
         state.capture.fromLibrary = src.pos > 5;
         state.cabIR.fromLibrary = src.cab > 5;
+
+        // Capture raw wire state straight from bytes BEFORE coreParseState or pendingIRSlotTarget overrides run.
+        const rawPreset = f[13] && f[13][0] && f[13][0].wire === 0 ? (f[13][0].value + 1) : null;
+        const rawCap = f[32] && f[32][0] && f[32][0].wire === 2 ? parseSelectedCaptureState(f[32][0].raw) : null;
+        const rawCapName = rawCap && rawCap.name && !/^capture\s+\d+$/i.test(rawCap.name) ? rawCap.name : '';
+        const rawIr = f[33] && f[33][0] && f[33][0].wire === 2 ? parseSelectedIRState(f[33][0].raw) : null;
+        const rawIrFullName = rawIr ? (rawIr.fullName || '') : '';
+        const rawIrParts = rawIr ? parseStrictCabIRParts(rawIrFullName || rawIr.shortName || '') : { baseName: '', mic: '', position: null };
+        const rawIrShort = rawIr && rawIr.shortName && !/^ir\s+\d+$/i.test(rawIr.shortName)
+          ? rawIr.shortName
+          : (rawIrParts.baseName || '');
+        const rawMic = rawIr ? rawIrParts.mic : '';
+        const rawPosition = rawIr ? rawIrParts.position : null;
+        lastRawStateSeq += 1;
+        rawReply = {
+          seq: lastRawStateSeq,
+          at: Date.now(),
+          preset: rawPreset,
+          cabSlot: src.cab,
+          cabOn: src.cab > 0,
+          irPresent: Boolean(rawIr),
+          irShortName: rawIrShort,
+          irFullName: rawIrFullName,
+          mic: rawMic,
+          position: rawPosition,
+          micVerified: Boolean(rawIr && rawMic && Number.isInteger(rawPosition) && rawPosition >= 1 && rawPosition <= 6),
+          capPresent: Boolean(rawCap),
+          capName: rawCapName,
+        };
+        lastRawStateReply = rawReply;
       }
     } catch { /* the core parse below logs malformed dumps */ }
     let r;
     cabTone.parsing = true;
     try { r = coreParseState.apply(this, arguments); }
     catch (err) { log('ERROR: state parse failed: ' + err.message); }
+    // Never carry over prior micFromState when a real wire state dump omits field 33 or reports an invalid mic/position.
+    if (rawReply && !rawReply.micVerified) state.cabIR.micFromState = false;
     // (cabTone.stateParsed() at the end: the slot and the name are settled below.)
     if (src && src.pos > 5) {
       Object.assign(state.capture, { selectedSlot: null, lastActiveSlot: null, activeSlot: null });
@@ -6910,21 +6955,39 @@
     return '';
   }
 
-  function snapshotActualForReadBack({ readStartedAt = 0 } = {}) {
+  function freshWireParamsForBlock(b, readStartedAt) {
+    if (!b || !b.paramsLoaded || b.paramsFromCache) return null;
+    if (b.paramsFreshAt < readStartedAt || b.paramsFreshByIndexModel !== b.model || b.paramsFreshByIndexPreset !== state.selectedPreset) return null;
+    const map = b.paramsFreshByIndex;
+    if (!(map instanceof Map)) return null;
+    const out = [];
+    for (const p of (b.params || [])) {
+      const wireIdx = p.wireIndex === undefined ? p.index : p.wireIndex;
+      const at = map.get(wireIdx);
+      if (typeof at === 'number' && at >= readStartedAt) out.push({ name: p.name, value: p.value });
+    }
+    return out;
+  }
+
+  function snapshotActualForReadBack({ readStartedAt = 0, beforeRawSeq = -1 } = {}) {
+    const rawWire = beforeRawSeq >= 0 && lastRawStateSeq > beforeRawSeq && lastRawStateReply && lastRawStateReply.at >= readStartedAt
+      ? lastRawStateReply
+      : null;
     const effects = {};
     for (const slot of NanoPresetIO.SLOTS) {
       const b = state.blocks[slot];
       const on = actualStageEnabled(slot);
-      // Require a fresh pedal param reply for ON effects (never verify optimistic local writes against themselves!).
-      const paramsFresh = ui.demo
+      // Require per-index fresh wire replies whenever a wire reply arrived or on a real pedal;
+      // a 1-float partial reply must NEVER stamp unreceived indices fresh!
+      const wireFresh = freshWireParamsForBlock(b, readStartedAt);
+      const useDemoSynthetic = ui.demo && !wireFresh && !(b.paramsFreshAt >= readStartedAt);
+      const paramsFresh = useDemoSynthetic
         ? Boolean(!demo.hooks.dropFxReply && on)
-        : Boolean(b.paramsFreshAt >= readStartedAt && b.paramsLoaded && !b.paramsFromCache);
-      effects[slot] = {
-        model: b.model,
-        on,
-        paramsFresh,
-        params: (b.params || []).map((p) => ({ name: p.name, value: p.value })),
-      };
+        : Boolean(wireFresh !== null);
+      const params = useDemoSynthetic
+        ? (b.params || []).map((p) => ({ name: p.name, value: p.value }))
+        : (wireFresh || []);
+      effects[slot] = { model: b.model, on, paramsFresh, params };
     }
     const expFresh = Boolean(state.exp && state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset);
     const sweeps = {};
@@ -6942,22 +7005,44 @@
     const cabToneFresh = ui.demo
       ? Boolean(!state.cabIR.fromLibrary && !demo.hooks.dropCabReply)
       : Boolean(cabTone.freshAt >= readStartedAt && cabTone.allKnown());
-    const cabMicVerified = ui.demo
-      ? Boolean(!demo.hooks.dropCabMic && state.cabIR.mic && Number(state.cabIR.position) >= 1)
-      : Boolean(state.cabIR.micFromState && state.cabIR.mic && Number(state.cabIR.position) >= 1);
+    // When a real wire reply was received, read cab identity, mic, and position strictly from raw wire fields
+    // so absent field 33 or invalid position never carries over prior mic or optimistic UI position.
+    let cabOn, cabName, cabMic, cabPos, cabMicVerified;
+    if (rawWire) {
+      cabOn = rawWire.cabOn;
+      cabName = rawWire.irPresent ? rawWire.irShortName : '';
+      cabMic = rawWire.mic;
+      cabPos = rawWire.position || 0;
+      cabMicVerified = rawWire.micVerified;
+    } else if (ui.demo) {
+      cabOn = actualStageEnabled('cab');
+      cabName = state.currentIR.shortName || (activeIRSlot() ? state.irNames.get(activeIRSlot()) : '') || '';
+      cabMic = state.cabIR.mic || '';
+      const p = Number(state.cabIR.position);
+      cabPos = Number.isInteger(p) && p >= 1 && p <= 6 ? p : 0;
+      cabMicVerified = Boolean(!demo.hooks.dropCabMic && cabMic && cabPos >= 1 && cabPos <= 6);
+    } else {
+      cabOn = actualStageEnabled('cab');
+      cabName = '';
+      cabMic = '';
+      cabPos = 0;
+      cabMicVerified = false;
+    }
     return {
       gate: { on: actualStageEnabled('gate'), raw: NanoLive.gate.raw },
       amp: { ...state.amp },
       capture: {
         on: actualStageEnabled('capture'),
-        name: state.currentCapture.name || (activeCaptureSlot() ? state.captureNames.get(activeCaptureSlot()) : '') || '',
+        name: rawWire
+          ? (rawWire.capPresent ? rawWire.capName : '')
+          : (state.currentCapture.name || (activeCaptureSlot() ? state.captureNames.get(activeCaptureSlot()) : '') || ''),
         volumeDb: state.captureVolumeDb || 0,
       },
       cab: {
-        on: actualStageEnabled('cab'),
-        name: state.currentIR.shortName || (activeIRSlot() ? state.irNames.get(activeIRSlot()) : '') || '',
-        mic: state.cabIR.mic || '',
-        position: Number(state.cabIR.position) || 0,
+        on: cabOn,
+        name: cabName,
+        mic: cabMic,
+        position: cabPos,
         micVerified: cabMicVerified,
         toneKnown: cabToneFresh,
         levelDb: state.cabIR.levelDb,
@@ -7158,7 +7243,8 @@
       let capChoiceEl = null, cabChoiceEl = null, applyMicEl = null;
       const bodyNodes = [
         el('p', {
-          text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. Nothing is saved to the pedal until you choose Save or Save as.',
+          text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. The preset itself is not saved until you choose Save or Save as'
+            + (plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
         }),
       ];
       if (isDirtyNow()) {
@@ -7273,9 +7359,21 @@
           await waitUntil(() => env.isLocked() || state.stateMode === 'idle', 2000);
           if (env.isLocked()) return false;
           const beforeReads = NanoLive.stateReads;
+          const beforeRawSeq = lastRawStateSeq;
           const ok = await NanoLive.readCurrentState(3000);
           if (!ok || NanoLive.stateReads <= beforeReads || env.isLocked()) return false;
-          return Boolean(actualStageEnabled('cab') && activeIRSlot() === slot && sameName(state.currentIR.shortName, cabName));
+          // Verify raw field 12 (slot) + raw field 33 (cab identity) straight from the confirming wire reply
+          // BEFORE any pendingIRSlotTarget or optimistic UI override.
+          if (lastRawStateSeq > beforeRawSeq && lastRawStateReply) {
+            const raw = lastRawStateReply;
+            if (raw.preset !== null && raw.preset !== sound.n) return false;
+            return Boolean(raw.cabOn && raw.cabSlot === slot && raw.irPresent && sameName(raw.irShortName, cabName));
+          }
+          // Real pedal must produce a raw wire state reply to authorize a persistent shared cab mic write.
+          if (!ui.demo) return false;
+          const actualDemoSlot = demo.currentIRSlot ? demo.currentIRSlot() : 0;
+          const actualDemoName = actualDemoSlot ? (state.irNames.get(actualDemoSlot) || '') : '';
+          return Boolean(actualStageEnabled('cab') && actualDemoSlot === slot && sameName(actualDemoName, cabName));
         },
         async setCabMic(mic, position) {
           return runTrackedWrite(() => setCabIRMicPosition(mic, position));
@@ -7296,17 +7394,48 @@
           if (b.on || stageEnabled(slot)) return runTrackedWrite(() => setStageOn(slot, false), { allowNoop: true });
           return true;
         },
-        setBlockModel(slot, modelName) {
+        async setBlockModel(slot, modelName) {
+          const b = state.blocks[slot];
+          const prev = b ? {
+            model: b.model, params: structuredClone(b.params), paramsLoaded: b.paramsLoaded,
+            paramsFromCache: b.paramsFromCache, paramsFreshAt: b.paramsFreshAt,
+            paramsFreshByIndex: b.paramsFreshByIndex, paramsFreshByIndexModel: b.paramsFreshByIndexModel,
+            paramsFreshByIndexPreset: b.paramsFreshByIndexPreset,
+            importedModel: b.importedModel, importedPreset: b.importedPreset,
+          } : null;
           // readBack = false: NEVER ask the pedal for parameters during import (especially for switched-off blocks!).
-          return runTrackedWrite(() => setFXModel(slot, modelName, false));
+          const ok = await runTrackedWrite(() => setFXModel(slot, modelName, false));
+          if (!ok && b && prev) {
+            Object.assign(b, prev);
+            render();
+            return false;
+          }
+          if (ok && b) {
+            b.paramsFreshAt = 0;
+            b.paramsFreshByIndex = null;
+          }
+          return ok;
         },
-        setBlockParam(slot, paramPlan) {
+        async setBlockParam(slot, paramPlan) {
           const b = state.blocks[slot];
           const p = b && b.params && b.params.find((q) => sameName(q.name, paramPlan.name));
-          if (!p) return Promise.resolve(false);
+          if (!p) return false;
+          const prevValue = p.value;
           p.value = coerceParamValue(p, paramPlan.value);
           noteExpressionLocalOverride(slot, 'param', p);
-          return runTrackedWrite(() => setFXParam(slot, p));
+          const ok = await runTrackedWrite(() => setFXParam(slot, p));
+          if (!ok) {
+            p.value = prevValue;
+            // Never allow a failed parameter write to be treated as known for future export.
+            b.importedModel = '';
+            b.importedPreset = 0;
+            b.paramsLoaded = false;
+            b.paramsFreshAt = 0;
+            b.paramsFreshByIndex = null;
+            render();
+            return false;
+          }
+          return true;
         },
         markBlockParamsKnown(slot, modelName) {
           const b = state.blocks[slot];
@@ -7354,12 +7483,13 @@
 
           const readStartedAt = Date.now();
           const beforeReads = NanoLive.stateReads;
+          const beforeRawSeq = lastRawStateSeq;
           if (!ui.demo) cabTone.forget();
           state.protocol.skipFXModelApply = false;
           const lastAsked = Math.max(0, ...Object.values(typeof modelAsked !== 'undefined' ? modelAsked : {}).map((a) => (a && a.at) || 0));
           while (Date.now() <= lastAsked) await pause(2);
           const ok = await NanoLive.readCurrentState(4000);
-          const gotFreshState = Boolean(ok && NanoLive.stateReads > beforeReads);
+          const gotFreshState = Boolean(ok && NanoLive.stateReads > beforeReads && (ui.demo || lastRawStateSeq > beforeRawSeq));
           if (env.isLocked()) return { ok: false, actual: null };
 
           if (expectCabTone && !ui.demo && cabTone.freshAt < readStartedAt) {
@@ -7367,7 +7497,11 @@
             await waitUntil(() => env.isLocked() || (cabTone.freshAt >= readStartedAt && cabTone.allKnown()), 1500);
           }
           if (expectOnFxSlots && expectOnFxSlots.length && !ui.demo && !env.isLocked()) {
-            await waitUntil(() => env.isLocked() || expectOnFxSlots.every((s) => state.blocks[s].paramsFreshAt >= readStartedAt && state.blocks[s].paramsLoaded && !state.blocks[s].paramsFromCache), 2500);
+            await waitUntil(() => env.isLocked() || expectOnFxSlots.every((s) => {
+              const b = state.blocks[s];
+              const fresh = freshWireParamsForBlock(b, readStartedAt);
+              return fresh !== null && fresh.length >= (b.params ? b.params.length : 0);
+            }), 2500);
           }
           if (expression && !env.isLocked()) {
             state.exp.loaded = false;
@@ -7376,7 +7510,7 @@
             await waitUntil(() => env.isLocked() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset), 2000);
           }
           render();
-          return { ok: gotFreshState, actual: gotFreshState ? snapshotActualForReadBack({ readStartedAt }) : null };
+          return { ok: gotFreshState, actual: gotFreshState ? snapshotActualForReadBack({ readStartedAt, beforeRawSeq }) : null };
         },
         markUnsaved() {
           if (state.connected && stillOn(sound)) {
@@ -7390,9 +7524,13 @@
 
       if (!result.ok) {
         log('Import stopped (' + result.aborted + '): ' + result.message);
+        const hasPersistent = Array.isArray(result.persistentChanges) && result.persistentChanges.length > 0;
+        const abortTail = hasPersistent
+          ? 'The preset itself was not saved, but a persistent cab-slot change went out before stopping: ' + result.persistentChanges.join('; ') + '.'
+          : 'Nothing was saved.';
         const content = el('div', { dataset: { fk: 'import-aborted' } },
           el('p', { text: result.message }),
-          el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. Nothing was saved.' }));
+          el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. ' + abortTail }));
         await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
         return result;
       }
@@ -7443,6 +7581,9 @@
     setBridge(fn) { presetFileBridge = fn; presetFormatCache = null; },
     exportPreset: doExportPreset,
     importPreset: doImportPreset,
+    snapshotActualForReadBack,
+    lastRawState: () => lastRawStateReply,
+    lastRawStateSeq: () => lastRawStateSeq,
   };
   if (shellBridge && shellBridge.onPresetAction) {
     shellBridge.onPresetAction((action) => {
@@ -8020,12 +8161,15 @@
       Object.assign(state.capture, { on: true, selectedSlot: null, lastActiveSlot: null, fromLibrary: true });
       state.currentCapture = { name, id: '', inBank: false };
     }
+    let activeIrSlot = 0;
     function pickLibraryIR(name) {        // cab slot 6
+      activeIrSlot = 0;
       Object.assign(state.cabIR, { on: true, selectedSlot: null, fromLibrary: true });
       state.currentIR = { shortName: name, fullName: 'Factory/Dynamic 57/' + name, inBank: false };
       state.cabIR.libraryIndex = 4;
     }
     function pickIR(i) {
+      activeIrSlot = Number(i) || 0;
       state.cabIR.on = true; state.cabIR.selectedSlot = i; state.cabIR.lastActiveSlot = i; state.cabIR.fromLibrary = false;
       state.currentIR = { shortName: state.irNames.get(i), fullName: FULL_IR(i), inBank: true, slot: i };
       state.cabIR.mic = IRS[i - 1].split('/')[1];
@@ -8104,7 +8248,7 @@
     const store = (n) => { saved.set(n, snapshot()); expSaved.set(n, expOf(state.selectedPreset)); expLive.delete(n); };
     const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };
     const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
-    return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
+    return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, currentIRSlot: () => activeIrSlot, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
       reportTempo: () => { state.stateAskedAt = scr.readSince = Date.now(); reportTempo(); },   // a whole read: asked for and answered
       setScreen: (open) => { screenOpen = Boolean(open); }, get pedalTempo() { return { open: screenOpen, global: Boolean(hooks.globalTempo), globalTempo, clock: Boolean(hooks.midiClock), now: tempoNow(), metro: pedalMetro }; } };
   })();
