@@ -8941,7 +8941,7 @@
       if (type === DEV_MSG.SETTINGS_REQ) {
         return longFrame([0x08, 0x01, 0x18, 0x01, ...pbStr(5, 'Neural DSP Nano Cortex'), 0x30, ...varint(devStore.brightness), 0x38, 0x01, 0x40, 0x01,
           0x58, 0x00, 0x60, 0x01, 0x68, 0x81, 0x01, 0x70, 0x01,
-          ...(devStore.muteInput ? [0x78, 0x01] : []), ...(devStore.muteOutput ? [0x80, 0x01] : []),
+          ...(devStore.muteInput ? [0x78, 0x01] : []), ...(devStore.muteOutput ? [0x80, 0x01, 0x01] : []),
           0x8D, 0x01, ...float32LE(devStore.usbDb)], DEV_MSG.SETTINGS);
       }
       // 17 → 18: the slot's capture, with the library's author and kind when the library has it by name.
