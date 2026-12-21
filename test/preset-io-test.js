@@ -953,20 +953,177 @@ async function run() {
           { origId: orig.id, origFileAfter: idxAfter.entries[orig.id] && idxAfter.entries[orig.id].file, copyEntry: idxAfter.entries['p_deadbeef'] });
       }
 
-      // Finding 4: shared cross-process .index.lock waits and reloads inside lock
-      {
+      // Finding 4: shared cross-process .index.lock uses persistent file + real OS flock(LOCK_EX) (aligned with Mac LibraryStore.swift)
+      if (process.platform !== 'win32') {
+        const { spawn } = require('child_process');
         const lockRoot = path.join(tmpLib, 'lock-lib');
-        const lockLib = createPresetLibrary({ dir: lockRoot, formatDir, lockTimeoutMs: 400 });
+        const lockLib = createPresetLibrary({ dir: lockRoot, formatDir, lockTimeoutMs: 350 });
         await lockLib.list();
         const lockFile = path.join(lockRoot, '.index.lock');
-        fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
-        const blockedRes = await lockLib.save({ preset: baseDoc, name: 'Blocked By Lock' });
-        fs.unlinkSync(lockFile);
-        const unblockedRes = await lockLib.save({ preset: baseDoc, name: 'After Lock Freed' });
-        check('Finding 4: respects shared cross-process .index.lock (fails while held, succeeds once released and cleans up lock)',
-          !blockedRes.ok && /lock/i.test(blockedRes.error || '')
-          && unblockedRes.ok && !fs.existsSync(lockFile),
-          { blockedRes, unblockedRes, lockRemains: fs.existsSync(lockFile) });
+        const lockExistsAfterList = fs.existsSync(lockFile);
+        const lockInoBefore = lockExistsAfterList ? fs.statSync(lockFile).ino : -1;
+
+        // Hold a real kernel fcntl.flock(LOCK_EX) from an independent Python process (exact lock Mac LibraryStore.swift uses!)
+        const holdPy = 'import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); sys.stdout.write("HELD\\n"); sys.stdout.flush(); sys.stdin.read()';
+        const holder = spawn('python3', ['-c', holdPy, lockFile], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const holderClosed = new Promise((r) => holder.on('close', r));
+        await new Promise((resolve, reject) => {
+          let buf = '';
+          holder.stdout.on('data', (d) => { buf += d.toString(); if (buf.includes('HELD')) resolve(); });
+          holder.on('error', reject);
+          holder.on('exit', (code) => reject(new Error('holder exited early: ' + code)));
+        });
+        const lockInoHeld = fs.statSync(lockFile).ino;
+        const blockedRes = await lockLib.save({ preset: baseDoc, name: 'Blocked By Flock' });
+        const lockInoAfterTimeout = fs.existsSync(lockFile) ? fs.statSync(lockFile).ino : -1;
+
+        // Start a save that waits for holder to release flock after 100ms
+        const waitingLib = createPresetLibrary({ dir: lockRoot, formatDir, lockTimeoutMs: 2000 });
+        const pendingSave = waitingLib.save({ preset: baseDoc, name: 'After Flock Freed' });
+        setTimeout(() => { holder.stdin.end(); }, 100);
+        const unblockedRes = await pendingSave;
+        await holderClosed;
+        const lockInoAfterRelease = fs.existsSync(lockFile) ? fs.statSync(lockFile).ino : -1;
+
+        check('Round-3 Finding 1: persistent .index.lock waits on real kernel fcntl.flock(LOCK_EX) and NEVER unlinks .index.lock',
+          lockExistsAfterList && lockInoBefore === lockInoHeld
+          && !blockedRes.ok && /lock/i.test(blockedRes.error || '')
+          && lockInoAfterTimeout === lockInoHeld
+          && unblockedRes.ok
+          && lockInoAfterRelease === lockInoHeld,
+          { lockExistsAfterList, lockInoBefore, lockInoHeld, lockInoAfterTimeout, lockInoAfterRelease, blockedRes, unblockedRes });
+      }
+
+      // Round-3 Finding 2: two-pass (file, sha256) matching on swap + multi-entry fallback queue when two identical files are renamed
+      {
+        const swapRoot = path.join(tmpLib, 'swap-lib');
+        const swapLib = createPresetLibrary({ dir: swapRoot, formatDir });
+        const docA = structuredClone(baseDoc); docA.preset.name = 'Sound Alpha'; docA.preset.amp.gain = { value: 2.0, raw: 51 };
+        const docB = structuredClone(baseDoc); docB.preset.name = 'Sound Beta'; docB.preset.amp.gain = { value: 8.0, raw: 204 };
+        const sa = await swapLib.save({ preset: docA, notes: 'Notes for Alpha', tags: ['AlphaTag'] });
+        const sb = await swapLib.save({ preset: docB, notes: 'Notes for Beta', tags: ['BetaTag'] });
+        const idxSwapBefore = JSON.parse(fs.readFileSync(path.join(swapRoot, 'index.json'), 'utf8'));
+        const fileA = path.join(swapRoot, idxSwapBefore.entries[sa.id].file);
+        const fileB = path.join(swapRoot, idxSwapBefore.entries[sb.id].file);
+        const bytesA = fs.readFileSync(fileA);
+        const bytesB = fs.readFileSync(fileB);
+        // Swap contents of fileA and fileB keeping same filenames (and same mtime!)
+        const statA = fs.statSync(fileA), statB = fs.statSync(fileB);
+        fs.writeFileSync(fileA, bytesB); fs.utimesSync(fileA, statA.atime, statA.mtime);
+        fs.writeFileSync(fileB, bytesA); fs.utimesSync(fileB, statB.atime, statB.mtime);
+        const gotA = await swapLib.get({ library_id: sa.id });
+        const gotB = await swapLib.get({ library_id: sb.id });
+        check('Round-3 Finding 2a: swapping two preset files preserves each sound’s ID and notes (exact file+sha256 pass 1)',
+          gotA.ok && gotA.name === 'Sound Alpha' && gotA.notes === 'Notes for Alpha' && gotA.preset.preset.amp.gain.raw === 51
+          && gotB.ok && gotB.name === 'Sound Beta' && gotB.notes === 'Notes for Beta' && gotB.preset.preset.amp.gain.raw === 204,
+          { gotA: gotA.ok ? { name: gotA.name, notes: gotA.notes, gain: gotA.preset.preset.amp.gain.raw } : gotA.error, gotB: gotB.ok ? { name: gotB.name, notes: gotB.notes, gain: gotB.preset.preset.amp.gain.raw } : gotB.error });
+
+        // Two identical files both renamed -> BOTH sets of notes preserved via multi-entry fallback queue!
+        const dupRenRoot = path.join(tmpLib, 'dup-rename-lib');
+        const dupRenLib = createPresetLibrary({ dir: dupRenRoot, formatDir });
+        const d1 = await dupRenLib.save({ preset: docA, notes: 'First twin notes', tags: ['Twin1'] });
+        const d2 = await dupRenLib.save({ preset: docA, notes: 'Second twin notes', tags: ['Twin2'] });
+        const idxTwin = JSON.parse(fs.readFileSync(path.join(dupRenRoot, 'index.json'), 'utf8'));
+        fs.renameSync(path.join(dupRenRoot, idxTwin.entries[d1.id].file), path.join(dupRenRoot, 'presets', 'renamed-one-1111aaaa.nano-preset.json'));
+        fs.renameSync(path.join(dupRenRoot, idxTwin.entries[d2.id].file), path.join(dupRenRoot, 'presets', 'renamed-two-2222bbbb.nano-preset.json'));
+        const g1 = await dupRenLib.get({ library_id: d1.id });
+        const g2 = await dupRenLib.get({ library_id: d2.id });
+        const notesSet = new Set([g1.ok && g1.notes, g2.ok && g2.notes]);
+        check('Round-3 Finding 2b: renaming two identical presets preserves BOTH IDs and BOTH sets of notes via fallback queue',
+          g1.ok && g2.ok && notesSet.has('First twin notes') && notesSet.has('Second twin notes'),
+          { g1: g1.ok ? g1.notes : g1.error, g2: g2.ok ? g2.notes : g2.error });
+      }
+
+      // Round-3 Finding 3: invalid UTF-8 inside index.json AND malformed v1 index entry preserve index.json.corrupt-* before rebuilding
+      {
+        const utf8Root = path.join(tmpLib, 'bad-utf8-index-lib');
+        const utf8Lib = createPresetLibrary({ dir: utf8Root, formatDir });
+        await utf8Lib.save({ preset: baseDoc });
+        const badUtf8Buf = Buffer.concat([Buffer.from('{"schemaVersion":1,"updatedAt":"2026-12-21T00:00:00Z","folders":[],"entries":{"bad":"'), Buffer.from([0xff, 0xfe]), Buffer.from('"}}\n')]);
+        fs.writeFileSync(path.join(utf8Root, 'index.json'), badUtf8Buf);
+        const rUtf8 = await utf8Lib.list();
+        const utf8Backups = fs.readdirSync(utf8Root).filter((f) => f.startsWith('index.json.corrupt-'));
+
+        const badShapeRoot = path.join(tmpLib, 'bad-shape-v1-lib');
+        const badShapeLib = createPresetLibrary({ dir: badShapeRoot, formatDir });
+        await badShapeLib.save({ preset: baseDoc });
+        const badShapeText = JSON.stringify({ schemaVersion: 1, updatedAt: '2026-12-21T00:00:00Z', folders: [], entries: { not_valid_id: { file: '../escape.json' } } }) + '\n';
+        fs.writeFileSync(path.join(badShapeRoot, 'index.json'), badShapeText);
+        const rShape = await badShapeLib.list();
+        const shapeBackups = fs.readdirSync(badShapeRoot).filter((f) => f.startsWith('index.json.corrupt-'));
+
+        check('Round-3 Finding 3: invalid UTF-8 and malformed v1 index.json entries both preserve index.json.corrupt-* before rebuilding',
+          rUtf8.ok && utf8Backups.length === 1 && Buffer.compare(fs.readFileSync(path.join(utf8Root, utf8Backups[0])), badUtf8Buf) === 0
+          && rShape.ok && shapeBackups.length === 1 && fs.readFileSync(path.join(badShapeRoot, shapeBackups[0]), 'utf8') === badShapeText,
+          { utf8Backups, shapeBackups, rUtf8: rUtf8.ok, rShape: rShape.ok });
+      }
+
+      // Round-3 Finding 4: get() re-verifies sha256 + forbidden/private fields even on same-mtime replacement on disk
+      {
+        const tampRoot = path.join(tmpLib, 'tamper-get-lib');
+        const tampLib = createPresetLibrary({ dir: tampRoot, formatDir });
+        const savedClean = await tampLib.save({ preset: baseDoc, name: 'Clean Before Tamper' });
+        const idxTamp = JSON.parse(fs.readFileSync(path.join(tampRoot, 'index.json'), 'utf8'));
+        const presetPath = path.join(tampRoot, idxTamp.entries[savedClean.id].file);
+        const stOrig = fs.statSync(presetPath);
+        const tamperedDoc = JSON.parse(fs.readFileSync(presetPath, 'utf8'));
+        tamperedDoc.origin.serial_number = 'NP00AM279';
+        fs.writeFileSync(presetPath, JSON.stringify(tamperedDoc, null, 2) + '\n');
+        // Force index.json mtimeMs to match the tampered file's exact stat mtimeMs (simulating same-mtime replacement!)
+        idxTamp.entries[savedClean.id].mtimeMs = fs.statSync(presetPath).mtimeMs;
+        fs.writeFileSync(path.join(tampRoot, 'index.json'), JSON.stringify(idxTamp, null, 2) + '\n');
+        const getTampered = await tampLib.get({ library_id: savedClean.id });
+        check('Round-3 Finding 4: get() rejects same-mtime tampered preset containing serial_number / forbidden extra fields',
+          !getTampered.ok,
+          getTampered);
+      }
+
+      // Round-3 Finding 5: no-link fallback does NOT expose incomplete destination or leave partial bytes behind on write failure
+      {
+        const noLinkDir = path.join(tmpLib, 'no-link-fallback');
+        fs.mkdirSync(noLinkDir, { recursive: true });
+        const dest = path.join(noLinkDir, 'pub.nano-preset.json');
+        const failDest = path.join(noLinkDir, 'fail-pub.nano-preset.json');
+        const origLink = fs.promises.link;
+        const origOpen = fs.promises.open;
+        fs.promises.link = async () => { const e = new Error('not supported'); e.code = 'ENOTSUP'; throw e; };
+        let resNoLink, resNoLinkExist, resNoLinkFail;
+        try {
+          resNoLink = await writeAtomicFile(dest, Buffer.from('{"ok":1}\n'), { noOverwrite: true });
+          resNoLinkExist = await writeAtomicFile(dest, Buffer.from('{"overwrite":2}\n'), { noOverwrite: true });
+          // Simulate mid-write failure on direct destination open (proves fallback never leaves partial bytes at failDest)
+          fs.promises.open = async (p, flags, mode) => {
+            const fh = await origOpen.call(fs.promises, p, flags, mode);
+            if (p === failDest) {
+              const origWrite = fh.write.bind(fh);
+              fh.write = async (buf, off, len, pos) => {
+                await origWrite(buf, off, Math.min(3, len), pos);
+                const err = new Error('simulated ENOSPC'); err.code = 'ENOSPC'; throw err;
+              };
+            }
+            return fh;
+          };
+          const origRename = fs.promises.rename;
+          fs.promises.rename = async (a, b) => {
+            if (b === failDest) { const err = new Error('simulated rename failure'); err.code = 'EIO'; throw err; }
+            return origRename.call(fs.promises, a, b);
+          };
+          try {
+            resNoLinkFail = await writeAtomicFile(failDest, Buffer.from('{"partial":true}\n'), { noOverwrite: true });
+          } finally {
+            fs.promises.rename = origRename;
+          }
+        } finally {
+          fs.promises.open = origOpen;
+          fs.promises.link = origLink;
+        }
+        check('Round-3 Finding 5: no-link fallback publishes complete temp bytes safely, never overwrites existing, and leaves no partial destination on failure',
+          resNoLink.ok && fs.readFileSync(dest, 'utf8') === '{"ok":1}\n'
+          && !resNoLinkExist.ok && resNoLinkExist.exists === true
+          && fs.readFileSync(dest, 'utf8') === '{"ok":1}\n'
+          && !resNoLinkFail.ok && !fs.existsSync(failDest)
+          && fs.readdirSync(noLinkDir).filter((f) => f.includes('.tmp-')).length === 0,
+          { resNoLink, resNoLinkExist, resNoLinkFail, failDestExists: fs.existsSync(failDest) });
       }
 
       // Finding 5: reject underscore/hyphen forbidden extra fields (serial_number, capture_data, inline tags, unknown fields)

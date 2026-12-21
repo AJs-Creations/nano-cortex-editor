@@ -4,7 +4,7 @@
 // Folder layout (shared with the native macOS edition and future iOS app):
 //   <libraryDir>/
 //     index.json                              # Local-only sidecar (tags, folders, favorites, notes, search cache)
-//     .index.lock                             # Shared cross-process advisory lock file (O_CREAT|O_EXCL + stale recovery)
+//     .index.lock                             # Persistent cross-process lock file (OS flock(LOCK_EX), never unlinked)
 //     presets/<slug>-<short8>.nano-preset.json # Open nano-preset JSON (UTF-8, <= 256 KB; no capture data, no serial)
 //     backups/                                # Whole-pedal backups (Phase B)
 //     irs/                                    # Optional local cache of Cortex Cloud IR WAVs (NEVER captures)
@@ -15,16 +15,22 @@
 //   - Dot-segments ('.' / '..'), NUL bytes, and symlinks (in root, subdirs, lock, or files) are refused.
 //   - Files are opened with O_NOFOLLOW (and O_NONBLOCK on POSIX so FIFOs never block), verified via fstat() to be
 //     regular files, and read in strictly bounded chunks up to MAX_PRESET_BYTES / MAX_INDEX_BYTES (16 MiB).
-//   - index.json writes are coordinated with cross-process .index.lock, capped at 16 MiB before writing, refuse
-//     to clobber newer schemaVersion > 1 or unreadable/oversized files, and preserve corrupt JSON as
+//   - index.json access is coordinated via the persistent .index.lock with a real OS flock(LOCK_EX) matching Mac
+//     LibraryStore.swift (O_CREAT|O_EXCL then O_NOFOLLOW open on EEXIST, fstat regular-file check, NEVER unlinked).
+//   - index.json writes are capped at 16 MiB before writing, refuse to clobber newer schemaVersion > 1 or
+//     unreadable/oversized files, and strictly validate UTF-8 + v1 shape — preserving corrupt/malformed files as
 //     index.json.corrupt-<timestamp> before rebuilding.
-//   - Preset publication uses kernel-atomic no-replace (hard-link temp -> target + unlink temp, with O_CREAT|O_EXCL
-//     fallback on filesystems without link(2)) so concurrent saves can never overwrite an existing preset file.
+//   - Two-pass sync matches exact (file, sha256) first and keeps an ordered multi-entry fallback queue per sha256
+//     so swapped files and renamed duplicates never lose IDs or user notes.
+//   - Preset publication uses kernel-atomic no-replace (hard-link complete fsynced temp -> target + unlink temp;
+//     on filesystems without link(2), verifies target ENOENT and renames complete temp so no partial destination
+//     is ever exposed or left behind on failure).
 //   - Hard capture, privacy & sidecar guard: rejects .cns/.nam/.bin/.aidata files, raw capture/weight payloads,
-//     serial numbers / pedal names, inline sidecar fields (tags/folder/favorite/notes), and unknown extra fields;
-//     strips any cab.wav reference when saving into the library.
+//     serial numbers / pedal names, inline sidecar fields (tags/folder/favorite/notes), and unknown extra fields
+//     on BOTH save() and get() (with full sha256 re-verification on get()).
 'use strict';
 
+const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -37,9 +43,9 @@ const INDEX_SCHEMA_VERSION = 1;
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
-const DEFAULT_STALE_LOCK_MS = 30 * 1000;
 const SLOTS = Object.freeze(['pre1', 'pre2', 'post1', 'post2', 'post3']);
 const ID_RE = /^p_[0-9a-f]{8}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 const RESERVED_WIN = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³])$/i;
 const FORBIDDEN_CAPTURE_EXT = /\.(cns|nam|bin|aidata)$/i;
 const FORBIDDEN_PAYLOAD_KEYS = new Set([
@@ -50,6 +56,63 @@ const FORBIDDEN_PRIVACY_KEYS = new Set(['serial', 'serialnumber', 'pedalname', '
 const FORBIDDEN_SIDECAR_KEYS = new Set(['tags', 'folder', 'favorite', 'notes']);
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK || 0;
+
+// Persistent .index.lock OS flock helpers (aligned with Mac LibraryStore.swift: O_CREAT|O_EXCL -> O_NOFOLLOW on EEXIST,
+// fstat regular-file check, flock(LOCK_EX), NEVER unlinks .index.lock; releases automatically on stdin EOF or exit).
+const PERL_FLOCK_SCRIPT = [
+  'use strict; use warnings; use Fcntl qw(:DEFAULT :flock); use Errno qw(EEXIST ELOOP); use Time::HiRes qw(time sleep);',
+  'my ($p, $ms) = @ARGV;',
+  'my $nf = eval { O_NOFOLLOW } || 0;',
+  'my $fh;',
+  'if (!sysopen($fh, $p, O_RDWR | O_CREAT | O_EXCL | $nf, 0600)) {',
+  '  if ($!{EEXIST}) {',
+  '    if (!sysopen($fh, $p, O_RDWR | $nf)) { print STDERR ($!{ELOOP} ? "ERR:symlink\\n" : "ERR:open:$!\\n"); exit 2; }',
+  '  } else { print STDERR ($!{ELOOP} ? "ERR:symlink\\n" : "ERR:open:$!\\n"); exit 2; }',
+  '}',
+  'if (!-f $fh) { print STDERR "ERR:nonregular\\n"; exit 3; }',
+  'my $deadline = time() + ($ms / 1000.0);',
+  'while (!flock($fh, LOCK_EX | LOCK_NB)) {',
+  '  if (time() >= $deadline) { print STDERR "ERR:timeout\\n"; exit 4; }',
+  '  sleep(0.015);',
+  '}',
+  '$| = 1; print "LOCKED\\n"; my $eof = <STDIN>; exit 0;',
+].join(' ');
+
+const PYTHON_FLOCK_SCRIPT = [
+  'import errno, fcntl, os, stat, sys, time',
+  'p, ms = sys.argv[1], float(sys.argv[2])',
+  'nf = getattr(os, "O_NOFOLLOW", 0)',
+  'try:',
+  '  fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_EXCL | nf, 0o600)',
+  'except OSError as e:',
+  '  if e.errno == errno.EEXIST:',
+  '    try: fd = os.open(p, os.O_RDWR | nf)',
+  '    except OSError as e2: sys.stderr.write("ERR:symlink\\n" if e2.errno == errno.ELOOP else f"ERR:open:{e2}\\n"); sys.exit(2)',
+  '  else: sys.stderr.write("ERR:symlink\\n" if e.errno == errno.ELOOP else f"ERR:open:{e}\\n"); sys.exit(2)',
+  'if not stat.S_ISREG(os.fstat(fd).st_mode): sys.stderr.write("ERR:nonregular\\n"); sys.exit(3)',
+  'deadline = time.monotonic() + (ms / 1000.0)',
+  'while True:',
+  '  try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); break',
+  '  except BlockingIOError:',
+  '    if time.monotonic() >= deadline: sys.stderr.write("ERR:timeout\\n"); sys.exit(4)',
+  '    time.sleep(0.015)',
+  'sys.stdout.write("LOCKED\\n"); sys.stdout.flush(); sys.stdin.read()',
+].join('\n');
+
+const WIN_LOCK_SCRIPT = [
+  'param([string]$p, [int]$ms)',
+  '$deadline = [DateTime]::UtcNow.AddMilliseconds($ms)',
+  '$fs = $null',
+  'while ($null -eq $fs) {',
+  '  try { $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) }',
+  '  catch {',
+  '    if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine("ERR:timeout"); exit 4 }',
+  '    Start-Sleep -Milliseconds 15',
+  '  }',
+  '}',
+  '[Console]::Out.WriteLine("LOCKED"); [Console]::Out.Flush()',
+  'try { [Console]::In.ReadToEnd() | Out-Null } finally { $fs.Dispose() }',
+].join('\n');
 
 function isValidLibraryId(value) {
   return typeof value === 'string' && value.length === 10 && ID_RE.test(value);
@@ -320,9 +383,10 @@ async function writeAll(fh, buf) {
 
 // Atomic file writer.
 // - Default (noOverwrite: false): exclusive temp file -> fsync -> rename (atomic replace for index.json).
-// - noOverwrite: true (preset publication): exclusive temp file -> fsync -> kernel-atomic link(2) + unlink temp
-//   so a concurrent writer can NEVER replace an existing file (falls back to direct O_CREAT|O_EXCL if link(2) is
-//   unsupported on the underlying filesystem).
+// - noOverwrite: true (preset publication): exclusive temp file -> fsync -> kernel-atomic link(2) + unlink temp.
+//   On filesystems that do not support hard links (EPERM/ENOSYS/ENOTSUP), verifies target ENOENT and atomically
+//   renames the ALREADY-COMPLETE fsynced temp file in the same directory so an incomplete destination is NEVER
+//   exposed and write failures NEVER leave partial bytes behind at targetPath.
 async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
   if (pathErr) return { ok: false, error: pathErr };
@@ -356,23 +420,21 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
           await fs.promises.unlink(tmpPath).catch(() => {});
           return { ok: false, exists: true, error: 'Target preset file already exists.' };
         }
-        if (err && ['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP'].includes(err.code)) {
-          // Filesystem does not support hard links: fall back to kernel-atomic O_CREAT | O_EXCL direct create.
-          let directFh = null;
+        if (err && ['EPERM', 'ENOSYS', 'ENOTSUP'].includes(err.code)) {
+          // Filesystem does not support hard links: never write partial bytes directly into targetPath!
+          // Verify targetPath does not exist, then atomically rename the already-complete fsynced temp file.
+          let targetExists = false;
           try {
-            directFh = await fs.promises.open(targetPath, flags, 0o644);
-            const dst = await directFh.stat();
-            if (!dst.isFile()) throw new Error('Target path is not a regular file.');
-            await writeAll(directFh, buf);
-            await directFh.close();
-            directFh = null;
-            await fs.promises.unlink(tmpPath).catch(() => {});
-          } catch (directErr) {
-            if (directFh) await directFh.close().catch(() => {});
-            await fs.promises.unlink(tmpPath).catch(() => {});
-            if (directErr && directErr.code === 'EEXIST') return { ok: false, exists: true, error: 'Target preset file already exists.' };
-            throw directErr;
+            await fs.promises.lstat(targetPath);
+            targetExists = true;
+          } catch (stErr) {
+            if (!stErr || stErr.code !== 'ENOENT') throw stErr;
           }
+          if (targetExists) {
+            await fs.promises.unlink(tmpPath).catch(() => {});
+            return { ok: false, exists: true, error: 'Target preset file already exists.' };
+          }
+          await fs.promises.rename(tmpPath, targetPath);
         } else {
           throw err;
         }
@@ -390,61 +452,83 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   }
 }
 
-// Shared cross-process lock (<libraryDir>/.index.lock) using O_CREAT | O_EXCL | O_NOFOLLOW with bounded retry and
-// stale lock recovery so Electron and the native macOS app safely coordinate index.json updates.
-async function withIndexLock(rootDir, { lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS, staleLockMs = DEFAULT_STALE_LOCK_MS } = {}, fn) {
-  const lockPath = path.join(rootDir, '.index.lock');
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW;
-  const token = process.pid + '-' + crypto.randomBytes(8).toString('hex');
-  const payload = JSON.stringify({ pid: process.pid, host: os.hostname(), token, createdAt: Date.now() }) + '\n';
-  const deadline = Date.now() + Math.max(50, Number(lockTimeoutMs) || DEFAULT_LOCK_TIMEOUT_MS);
-  let acquired = false;
-  let backoff = 12;
+function spawnFlockHolder(lockPath, timeoutMs) {
+  const candidates = process.platform === 'win32'
+    ? [['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_LOCK_SCRIPT, lockPath, String(timeoutMs)]]]
+    : [
+      ['/usr/bin/perl', ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
+      ['perl', ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
+      ['python3', ['-c', PYTHON_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
+    ];
 
-  while (!acquired) {
-    let fh = null;
-    try {
-      fh = await fs.promises.open(lockPath, flags, 0o600);
-      await writeAll(fh, Buffer.from(payload, 'utf8'));
-      await fh.close();
-      fh = null;
-      acquired = true;
-      break;
-    } catch (err) {
-      if (fh) await fh.close().catch(() => {});
-      if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
-        return { ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' };
-      }
-      if (!err || err.code !== 'EEXIST') {
-        return { ok: false, error: 'Could not acquire library lock .index.lock: ' + (err ? err.message : 'unknown error') };
-      }
-      // Inspect existing lock: refuse symlinks; reclaim only if demonstrably stale.
-      try {
-        const st = await fs.promises.lstat(lockPath);
-        if (st.isSymbolicLink()) return { ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' };
-        if (Date.now() - st.mtimeMs > staleLockMs) {
-          await fs.promises.unlink(lockPath).catch(() => {});
-          continue;
-        }
-      } catch (statErr) {
-        if (statErr && statErr.code === 'ENOENT') continue;
-      }
-      if (Date.now() >= deadline) {
-        return { ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' };
-      }
-      await new Promise((r) => setTimeout(r, backoff));
-      backoff = Math.min(80, Math.round(backoff * 1.5));
+  const tryCandidate = (idx) => new Promise((resolve) => {
+    if (idx >= candidates.length) {
+      resolve({ ok: false, error: 'Could not acquire OS file lock on .index.lock (no lock helper available).' });
+      return;
     }
-  }
+    const [cmd, args] = candidates[idx];
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const done = (res) => { if (!settled) { settled = true; clearTimeout(safetyTimer); resolve(res); } };
+    const safetyTimer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      done({ ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' });
+    }, timeoutMs + 2000);
 
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      if (stdout.includes('LOCKED\n')) done({ ok: true, child });
+    });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (err) => {
+      if (err && err.code === 'ENOENT') {
+        clearTimeout(safetyTimer);
+        if (!settled) { settled = true; tryCandidate(idx + 1).then(resolve); }
+        return;
+      }
+      done({ ok: false, error: 'Could not start library lock helper: ' + err.message });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      if (stderr.includes('ERR:symlink')) done({ ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' });
+      else if (stderr.includes('ERR:nonregular')) done({ ok: false, error: 'Library lock file .index.lock must be a regular file.' });
+      else if (stderr.includes('ERR:timeout') || code === 4) {
+        done({ ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' });
+      } else {
+        done({ ok: false, error: 'Could not acquire shared library lock (.index.lock): ' + (stderr.trim() || 'exit ' + code) });
+      }
+    });
+  });
+
+  return tryCandidate(0);
+}
+
+// Persistent .index.lock coordinated via OS flock(LOCK_EX) — aligned with Mac LibraryStore.swift.
+// NEVER unlinks .index.lock so Electron and Mac always lock the exact same persistent inode!
+async function withIndexLock(rootDir, { lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {}, fn) {
+  const lockPath = path.join(rootDir, '.index.lock');
+  const pathErr = await checkSafePath(lockPath, { allowMissingTarget: true });
+  if (pathErr) return { ok: false, error: 'Library lock file .index.lock is not safe: ' + pathErr };
+
+  const timeoutMs = Math.max(50, Number(lockTimeoutMs) || DEFAULT_LOCK_TIMEOUT_MS);
+  const acquired = await spawnFlockHolder(lockPath, timeoutMs);
+  if (!acquired.ok) return acquired;
+
+  const { child } = acquired;
+  const closed = new Promise((resolve) => child.once('close', resolve));
   try {
     return await fn();
   } finally {
-    await fs.promises.unlink(lockPath).catch(() => {});
+    try { child.stdin.end(); } catch { /* ignore */ }
+    const killTimer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } }, 1000);
+    await closed;
+    clearTimeout(killTimer);
   }
 }
 
-async function preserveCorruptIndex(rootDir, indexPath, rawBytes) {
+async function preserveCorruptIndex(rootDir, rawBytes) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '').replace(/Z$/, 'Z');
   for (let i = 0; i < 8; i++) {
     const suffix = i === 0 ? stamp : stamp + '-' + crypto.randomBytes(2).toString('hex');
@@ -456,13 +540,46 @@ async function preserveCorruptIndex(rootDir, indexPath, rawBytes) {
   return { ok: false, error: 'Could not allocate a unique backup filename for corrupt index.json.' };
 }
 
+function safePresetRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel.includes('\0') || rel.includes('\\')) return null;
+  if (hasDotSegment(rel)) return null;
+  const parts = rel.split('/');
+  if (parts.length !== 2 || parts[0] !== 'presets') return null;
+  if (!isAllowedLibraryFilename('preset', parts[1])) return null;
+  return parts[1];
+}
+
+function isValidV1Entry(id, entry) {
+  if (!isValidLibraryId(id)) return false;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (!safePresetRelPath(entry.file)) return false;
+  if (typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) return false;
+  if (typeof entry.name !== 'string' || !entry.name.trim()) return false;
+  if (!Array.isArray(entry.tags) || !entry.tags.every((t) => typeof t === 'string')) return false;
+  if (entry.folder !== null && entry.folder !== undefined && typeof entry.folder !== 'string') return false;
+  if (typeof entry.favorite !== 'boolean') return false;
+  if (typeof entry.notes !== 'string') return false;
+  if (!entry.summary || typeof entry.summary !== 'object' || Array.isArray(entry.summary)) return false;
+  return true;
+}
+
+function isValidV1IndexShape(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (parsed.schemaVersion !== INDEX_SCHEMA_VERSION) return false;
+  if (!Array.isArray(parsed.folders) || !parsed.folders.every((f) => typeof f === 'string')) return false;
+  if (!parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) return false;
+  for (const [id, entry] of Object.entries(parsed.entries)) {
+    if (!isValidV1Entry(id, entry)) return false;
+  }
+  return true;
+}
+
 function createPresetLibrary({
   dir,
   getDir,
   formatDir,
   maxIndexBytes = MAX_INDEX_BYTES,
   lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
-  staleLockMs = DEFAULT_STALE_LOCK_MS,
   log = () => {},
 }) {
   let cachedFormat = null;
@@ -507,15 +624,6 @@ function createPresetLibrary({
     return { ok: true };
   }
 
-  function safePresetRelPath(rel) {
-    if (typeof rel !== 'string' || !rel || rel.includes('\0') || rel.includes('\\')) return null;
-    if (hasDotSegment(rel)) return null;
-    const parts = rel.split('/');
-    if (parts.length !== 2 || parts[0] !== 'presets') return null;
-    if (!isAllowedLibraryFilename('preset', parts[1])) return null;
-    return parts[1];
-  }
-
   function newPresetId(existingEntries) {
     for (let i = 0; i < 128; i++) {
       const id = 'p_' + crypto.randomBytes(4).toString('hex');
@@ -535,6 +643,27 @@ function createPresetLibrary({
       if (!usedIds.has(id)) return id;
     }
     return null;
+  }
+
+  function validatePresetSafety(bytes) {
+    const checked = getChecker().check(bytes);
+    if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
+      const errs = checked.errors.length
+        ? checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' ')
+        : 'This is not a valid nano-preset JSON document.';
+      return { ok: false, error: 'Preset validation failed: ' + errs, errors: checked.errors };
+    }
+    const guardErr = checkNoCaptureOrPrivacyViolation(checked.data);
+    if (guardErr) return { ok: false, error: guardErr };
+    const unknownFields = checked.warnings.filter((w) => w.code === 'field.unknown');
+    if (unknownFields.length) {
+      return {
+        ok: false,
+        error: 'Refused: preset JSON contains unknown extra field(s) (' + unknownFields.map((w) => w.path).join(', ')
+          + '). Remove non-standard fields before saving or reading in the local library.',
+      };
+    }
+    return { ok: true, checked };
   }
 
   async function writeIndexCapped(indexPath, index) {
@@ -561,28 +690,39 @@ function createPresetLibrary({
       }
       const rd = await readBoundedRegularFile(indexPath, maxIndexBytes);
       if (!rd.ok) {
-        // Refuse cleanly on unreadable or oversized index.json WITHOUT modifying it!
         return { ok: false, error: 'Could not read library index.json (refusing to overwrite): ' + rd.error };
       }
-      let parsed;
+      let decodedText = null;
       try {
-        parsed = JSON.parse(rd.bytes.toString('utf8'));
+        decodedText = new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes);
       } catch {
         corruptRawBytes = rd.bytes;
       }
       if (corruptRawBytes === null) {
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(decodedText);
+        } catch {
           corruptRawBytes = rd.bytes;
-        } else if (typeof parsed.schemaVersion === 'number' && Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion > INDEX_SCHEMA_VERSION) {
-          return {
-            ok: false,
-            error: 'Library index.json uses newer schemaVersion ' + parsed.schemaVersion
-              + ' (this editor supports version ' + INDEX_SCHEMA_VERSION + '); refusing to overwrite.',
-          };
-        } else if (parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
-          corruptRawBytes = rd.bytes;
-        } else {
-          rawIndex = parsed;
+        }
+        if (corruptRawBytes === null) {
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            corruptRawBytes = rd.bytes;
+          } else if (typeof parsed.schemaVersion === 'number' && Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion > INDEX_SCHEMA_VERSION) {
+            return {
+              ok: false,
+              error: 'Library index.json uses newer schemaVersion ' + parsed.schemaVersion
+                + ' (this editor supports version ' + INDEX_SCHEMA_VERSION + '); refusing to overwrite.',
+            };
+          } else if (!isValidV1IndexShape(parsed)) {
+            corruptRawBytes = rd.bytes;
+            // Salvage any individually valid entries while still preserving the corrupt original as index.json.corrupt-*!
+            if (parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)) {
+              rawIndex = parsed;
+            }
+          } else {
+            rawIndex = parsed;
+          }
         }
       }
     } catch (err) {
@@ -590,16 +730,18 @@ function createPresetLibrary({
       else return { ok: false, error: 'Could not inspect library index.json (refusing to overwrite): ' + err.message };
     }
 
-    const oldEntries = (rawIndex && rawIndex.entries) || {};
+    const oldEntries = (rawIndex && rawIndex.entries && typeof rawIndex.entries === 'object' && !Array.isArray(rawIndex.entries))
+      ? rawIndex.entries
+      : {};
     const byFile = new Map();
     const oldList = [];
     for (const [id, entry] of Object.entries(oldEntries)) {
-      if (!isValidLibraryId(id) || !entry || typeof entry !== 'object') continue;
+      if (!isValidV1Entry(id, entry)) continue;
       const base = safePresetRelPath(entry.file);
-      if (!base) continue;
       const rel = 'presets/' + base;
-      byFile.set(rel, { id, entry });
-      oldList.push({ id, rel, entry });
+      const item = { id, rel, entry };
+      byFile.set(rel, item);
+      oldList.push(item);
     }
 
     let dirItems;
@@ -609,7 +751,8 @@ function createPresetLibrary({
       return { ok: false, error: 'Could not read presets folder: ' + err.message };
     }
 
-    // Collect candidate files first; fail safely on ANY lstat error other than ENOENT!
+    // Collect and hash every regular .nano-preset.json candidate (failing safely on any I/O error other than ENOENT).
+    // Always hashing prevents same-mtime replacements from bypassing swap detection or privacy checks.
     const candidates = [];
     for (const fileName of dirItems.sort()) {
       if (fileName.startsWith('.')) continue;
@@ -623,10 +766,16 @@ function createPresetLibrary({
         return { ok: false, error: 'Could not inspect preset file “' + fileName + '”: ' + err.message };
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
-      candidates.push({ fileName, rel: 'presets/' + fileName, fullPath, st });
+
+      const rd = await readBoundedRegularFile(fullPath, MAX_PRESET_BYTES);
+      if (!rd.ok) {
+        if (rd.notFound || rd.symlink || rd.nonRegular || rd.tooLarge) continue;
+        return { ok: false, error: 'Could not read preset file “' + fileName + '”: ' + rd.error };
+      }
+      const sha256 = crypto.createHash('sha256').update(rd.bytes).digest('hex');
+      candidates.push({ fileName, rel: 'presets/' + fileName, fullPath, rd, sha256 });
     }
 
-    const checker = getChecker();
     const nextEntries = {};
     const usedIds = new Set();
     const claimedPrevIds = new Set();
@@ -636,28 +785,13 @@ function createPresetLibrary({
       ? rawIndex.folders.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
       : []);
 
-    const readCandidate = async (cand) => {
-      const rd = await readBoundedRegularFile(cand.fullPath, MAX_PRESET_BYTES);
-      if (!rd.ok) {
-        if (rd.notFound) return { skip: true };
-        if (rd.symlink || rd.nonRegular || rd.tooLarge) return { skip: true };
-        // Unreadable/I/O error (e.g., EACCES, EIO): fail safely without replacing index.json!
-        return { error: 'Could not read preset file “' + cand.fileName + '”: ' + rd.error };
-      }
-      const checked = checker.check(rd.bytes);
-      if (!checked.ok || checked.kind !== 'preset' || !checked.data) return { skip: true };
-      if (checkNoCaptureOrPrivacyViolation(checked.data)) return { skip: true };
-      const sha256 = crypto.createHash('sha256').update(rd.bytes).digest('hex');
-      return { rd, checked, sha256 };
-    };
-
-    const buildEntry = (cand, rd, checked, sha256, meta) => {
+    const buildEntry = (cand, checked, meta) => {
       const folder = sanitizeFolder(meta.folder) || null;
       if (folder) folderSet.add(folder);
       return {
         file: cand.rel,
-        sha256,
-        mtimeMs: rd.mtimeMs,
+        sha256: cand.sha256,
+        mtimeMs: cand.rd.mtimeMs,
         name: checked.data.preset.name,
         tags: sanitizeTags(meta.tags) || [],
         folder,
@@ -670,51 +804,65 @@ function createPresetLibrary({
       };
     };
 
-    // Pass 1: exact `file` matches FIRST so a sorted-earlier duplicate can never steal an original entry's ID/notes!
+    // Pass 1: exact (file, sha256) matches ONLY — swapped files and modified files fall through to Pass 2!
     const unmatched = [];
     for (const cand of candidates) {
       const prevByFile = byFile.get(cand.rel);
-      if (!prevByFile) {
+      if (!prevByFile || prevByFile.entry.sha256 !== cand.sha256 || usedIds.has(prevByFile.id)) {
         unmatched.push(cand);
         continue;
       }
-      if (prevByFile.entry.mtimeMs === cand.st.mtimeMs && prevByFile.entry.summary && !usedIds.has(prevByFile.id)) {
-        nextEntries[prevByFile.id] = prevByFile.entry;
-        usedIds.add(prevByFile.id);
-        claimedPrevIds.add(prevByFile.id);
-        if (prevByFile.entry.folder) folderSet.add(prevByFile.entry.folder);
-        continue;
-      }
-      const read = await readCandidate(cand);
-      if (read.error) return { ok: false, error: read.error };
-      if (read.skip) { dirty = true; continue; }
-      const id = !usedIds.has(prevByFile.id) ? prevByFile.id : idFromFilename(cand.fileName, usedIds);
-      if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
-      usedIds.add(id);
+      const safe = validatePresetSafety(cand.rd.bytes);
+      if (!safe.ok) { dirty = true; continue; }
+      usedIds.add(prevByFile.id);
       claimedPrevIds.add(prevByFile.id);
-      nextEntries[id] = buildEntry(cand, read.rd, read.checked, read.sha256, prevByFile.entry);
-      dirty = true;
-    }
-
-    // Pass 2: new / renamed files — only unclaimed old entries (whose file disappeared) are eligible for sha256 fallback.
-    const unclaimedBySha = new Map();
-    for (const item of oldList) {
-      if (claimedPrevIds.has(item.id)) continue;
-      if (typeof item.entry.sha256 === 'string' && item.entry.sha256 && !unclaimedBySha.has(item.entry.sha256)) {
-        unclaimedBySha.set(item.entry.sha256, item);
+      if (prevByFile.entry.folder) folderSet.add(prevByFile.entry.folder);
+      if (prevByFile.entry.mtimeMs !== cand.rd.mtimeMs) {
+        nextEntries[prevByFile.id] = { ...prevByFile.entry, mtimeMs: cand.rd.mtimeMs };
+        dirty = true;
+      } else {
+        nextEntries[prevByFile.id] = prevByFile.entry;
       }
     }
 
+    // Pass 2a: multi-entry ordered fallback queue per sha256 (only unclaimed old entries whose exact file+hash didn't match).
+    const unclaimedBySha = new Map();
+    const sortedUnclaimed = oldList
+      .filter((item) => !claimedPrevIds.has(item.id))
+      .sort((a, b) => a.rel.localeCompare(b.rel) || a.id.localeCompare(b.id));
+    for (const item of sortedUnclaimed) {
+      const q = unclaimedBySha.get(item.entry.sha256) || [];
+      q.push(item);
+      unclaimedBySha.set(item.entry.sha256, q);
+    }
+
+    const stillUnmatched = [];
     for (const cand of unmatched) {
-      const read = await readCandidate(cand);
-      if (read.error) return { ok: false, error: read.error };
-      if (read.skip) continue;
-      const fallback = unclaimedBySha.get(read.sha256) || null;
-      if (fallback) unclaimedBySha.delete(read.sha256);
-      const id = fallback && !usedIds.has(fallback.id) ? fallback.id : idFromFilename(cand.fileName, usedIds);
+      const safe = validatePresetSafety(cand.rd.bytes);
+      if (!safe.ok) { dirty = true; continue; }
+      const q = unclaimedBySha.get(cand.sha256);
+      if (q && q.length > 0) {
+        const fallback = q.shift();
+        if (!usedIds.has(fallback.id)) {
+          usedIds.add(fallback.id);
+          claimedPrevIds.add(fallback.id);
+          nextEntries[fallback.id] = buildEntry(cand, safe.checked, fallback.entry);
+          dirty = true;
+          continue;
+        }
+      }
+      stillUnmatched.push({ cand, checked: safe.checked });
+    }
+
+    // Pass 2b: in-place edited files (same file, new sha256, old file entry still unclaimed) or brand-new files.
+    for (const { cand, checked } of stillUnmatched) {
+      const prevByFile = byFile.get(cand.rel);
+      const inherit = prevByFile && !claimedPrevIds.has(prevByFile.id) && !usedIds.has(prevByFile.id) ? prevByFile : null;
+      const id = inherit ? inherit.id : idFromFilename(cand.fileName, usedIds);
       if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
       usedIds.add(id);
-      nextEntries[id] = buildEntry(cand, read.rd, read.checked, read.sha256, fallback ? fallback.entry : {});
+      if (inherit) claimedPrevIds.add(inherit.id);
+      nextEntries[id] = buildEntry(cand, checked, inherit ? inherit.entry : {});
       dirty = true;
     }
 
@@ -728,9 +876,8 @@ function createPresetLibrary({
     };
 
     if (dirty) {
-      // Preserve corrupt index.json BEFORE writing the rebuilt index so user sidecar data is never lost silently.
       if (corruptRawBytes !== null) {
-        const preserved = await preserveCorruptIndex(rootDir, indexPath, corruptRawBytes);
+        const preserved = await preserveCorruptIndex(rootDir, corruptRawBytes);
         if (!preserved.ok) return { ok: false, error: 'Refused to replace corrupt index.json because backup failed: ' + preserved.error };
         log('Preserved corrupt index.json as ' + preserved.backupName);
       }
@@ -746,7 +893,7 @@ function createPresetLibrary({
       const rootDir = currentDir();
       const prep = await ensureStructure(rootDir);
       if (!prep.ok) return prep;
-      return withIndexLock(rootDir, { lockTimeoutMs, staleLockMs }, async () => {
+      return withIndexLock(rootDir, { lockTimeoutMs }, async () => {
         const loaded = await loadAndSyncIndexLocked(rootDir);
         if (!loaded.ok) return loaded;
         return fn(loaded);
@@ -859,14 +1006,15 @@ function createPresetLibrary({
       const rd = await readBoundedRegularFile(fullPath, MAX_PRESET_BYTES);
       if (!rd.ok) return rd;
 
-      const checked = getChecker().check(rd.bytes);
-      if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
-        return {
-          ok: false,
-          error: 'The stored preset file failed validation: ' + checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' '),
-        };
+      // Always re-verify sha256 integrity + schema + privacy/forbidden-field guards on get()!
+      const actualSha256 = crypto.createHash('sha256').update(rd.bytes).digest('hex');
+      if (actualSha256 !== entry.sha256) {
+        return { ok: false, error: 'The stored preset file failed integrity verification (sha256 mismatch).' };
       }
-      const preset = includeRaw ? checked.data : stripRawFromPreset(checked.data);
+      const safe = validatePresetSafety(rd.bytes);
+      if (!safe.ok) return safe;
+
+      const preset = includeRaw ? safe.checked.data : stripRawFromPreset(safe.checked.data);
       const irReady = await hasLocalIr(loaded.rootDir, entry.irMd5);
       return {
         ok: true,
@@ -880,7 +1028,7 @@ function createPresetLibrary({
         updated_at: entry.updatedAt || null,
         has_local_ir: irReady,
         preset,
-        warnings: checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message })),
+        warnings: safe.checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message })),
       };
     });
   }
@@ -926,30 +1074,14 @@ function createPresetLibrary({
     const buf = Buffer.from(json, 'utf8');
     if (buf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
 
-    const checked = getChecker().check(buf);
-    if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
-      const errs = checked.errors.length
-        ? checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' ')
-        : 'This is not a valid nano-preset JSON document.';
-      return { ok: false, error: 'Preset validation failed: ' + errs, errors: checked.errors };
-    }
-
-    // Refuse arbitrary unknown extra fields when persisting to the managed library so forbidden/private/sidecar
-    // properties cannot slip into saved .nano-preset.json files.
-    const unknownFields = checked.warnings.filter((w) => w.code === 'field.unknown');
-    if (unknownFields.length) {
-      return {
-        ok: false,
-        error: 'Refused: preset JSON contains unknown extra field(s) (' + unknownFields.map((w) => w.path).join(', ')
-          + '). Remove non-standard fields before saving to the local library.',
-      };
-    }
+    const safe = validatePresetSafety(buf);
+    if (!safe.ok) return safe;
 
     return withLockedLibrary(async (loaded) => {
       const id = newPresetId(loaded.index.entries);
       if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
       const short8 = id.slice(2, 10);
-      const slug = slugifyName(checked.data.preset.name);
+      const slug = slugifyName(safe.checked.data.preset.name);
       const fileName = slug + '-' + short8 + PRESET_EXT;
       const rel = 'presets/' + fileName;
       const fullPath = path.join(loaded.rootDir, 'presets', fileName);
@@ -963,7 +1095,7 @@ function createPresetLibrary({
         file: rel,
         sha256,
         mtimeMs: wr.mtimeMs,
-        name: checked.data.preset.name,
+        name: safe.checked.data.preset.name,
         tags,
         folder,
         favorite,
@@ -971,7 +1103,7 @@ function createPresetLibrary({
         irMd5: null,
         addedAt: nowIso,
         updatedAt: nowIso,
-        summary: summarizePreset(checked.data),
+        summary: summarizePreset(safe.checked.data),
       };
       if (folder && !loaded.index.folders.includes(folder)) {
         loaded.index.folders.push(folder);
@@ -985,14 +1117,14 @@ function createPresetLibrary({
         return indexWr;
       }
 
-      const warnings = checked.warnings.map((w) => (w.path ? w.path + ': ' : '') + w.message);
+      const warnings = safe.checked.warnings.map((w) => (w.path ? w.path + ': ' : '') + w.message);
       if (strippedWav) warnings.push('Stripped cab.wav reference when saving into the local library.');
-      log('Saved preset ' + id + ' “' + checked.data.preset.name + '” (' + fileName + ', ' + buf.length + ' bytes)');
+      log('Saved preset ' + id + ' “' + safe.checked.data.preset.name + '” (' + fileName + ', ' + buf.length + ' bytes)');
       return {
         ok: true,
         saved: true,
         id,
-        name: checked.data.preset.name,
+        name: safe.checked.data.preset.name,
         tags,
         folder,
         warnings,
