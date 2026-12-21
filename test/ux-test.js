@@ -7496,7 +7496,7 @@ async function run() {
       // 8e. Real UI test: failed FX model select skips dependent param writes
       {
         nextOpenPath = exportedFile;
-        await js('__demo.hooks.refuseWrite = "Pre 1 model select"; 0');
+        await js('__demo.hooks.refuseWrite = "Pre FX 1 model select"; 0');
         n0 = await mark();
         await click('#importBtn');
         await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
@@ -7507,10 +7507,12 @@ async function run() {
         await waitFor('!document.querySelector(".modal-bg")');
         await js('__demo.hooks.refuseWrite = ""; 0');
         const txFailFx = await txSince(n0);
-        check('failed FX model select skips ALL dependent Pre 1 param writes and enabling, and reports skipped params in import-report',
-          !txFailFx.some((t) => /^TX Pre 1 (?!model select|OFF)/.test(t))
-          && /pre1: skipped .* parameter/i.test(failFxReport),
-          JSON.stringify({ pre1Tx: txFailFx.filter((t) => /Pre 1/.test(t)), report: failFxReport.slice(0, 260) }));
+        check('failed FX model select skips ALL dependent Pre FX 1 param writes and enabling, and reports skipped params in import-report',
+          txFailFx.some((t) => /^TX Pre FX 1 model select/.test(t))
+          && !txFailFx.some((t) => /^TX Pre FX 1 (?!model select|OFF)/.test(t))
+          && /pre1: skipped .* parameter/i.test(failFxReport)
+          && /pre1: did not switch on/i.test(failFxReport),
+          JSON.stringify({ pre1Tx: txFailFx.filter((t) => /Pre FX 1/.test(t)), report: failFxReport.slice(0, 320) }));
         await discardEdits();
       }
 
@@ -7520,14 +7522,14 @@ async function run() {
         await js(`(() => {
           const orig = state.c304.writeValueWithResponse;
           window.__origWriteC304 = orig;
-          let fired = false;
+          window.__step8fFired = false;
           state.c304.writeValueWithResponse = async (bytes) => {
             const last = (__ui.logs.at(-1) || { text: '' }).text;
-            if (!fired && last.startsWith('TX Pre 1 model select')) {
-              fired = true;
+            if (!window.__step8fFired && last.startsWith('TX Pre FX 1 model select')) {
+              window.__step8fFired = true;
               // Let prior preset-3 demo notify timers (30ms) finish while still on preset 3 before switching to preset 4.
-              await new Promise((r) => setTimeout(r, 45));
-              // Simulate preset switch to preset 4 while the Pre 1 model write is failing/dropped!
+              await new Promise((r) => setTimeout(r, 80));
+              // Simulate preset switch to preset 4 while the Pre FX 1 model write is failing/dropped!
               NanoLive.loadStarts();
               state.selectedPreset = 4;
               __demo.load(4);
@@ -7541,13 +7543,14 @@ async function run() {
         await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
         await click('.modal-bg .modal .row button.primary');
         await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
-        const p4AfterFailedModelSwitch = await js('({ preset: state.selectedPreset, pre1Model: state.blocks.pre1.model, pre1Params: state.blocks.pre1.params.map(p => p.name), dirty: state.presetDirty })');
+        const p4AfterFailedModelSwitch = await js('({ fired: Boolean(window.__step8fFired), preset: state.selectedPreset, pre1Model: state.blocks.pre1.model, pre1Params: state.blocks.pre1.params.map(p => p.name), dirty: state.presetDirty })');
         await click('.modal-bg .modal .row button.primary');
         await waitFor('!document.querySelector(".modal-bg")');
-        await js('if (window.__origWriteC304) { state.c304.writeValueWithResponse = window.__origWriteC304; delete window.__origWriteC304; } __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+        await js('if (window.__origWriteC304) { state.c304.writeValueWithResponse = window.__origWriteC304; delete window.__origWriteC304; } delete window.__step8fFired; __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
         await settle();
         check('preset switch during a failed FX model write does NOT roll back preset 3 model/params over preset 4',
-          p4AfterFailedModelSwitch.preset === 4
+          p4AfterFailedModelSwitch.fired === true
+          && p4AfterFailedModelSwitch.preset === 4
           && p4AfterFailedModelSwitch.pre1Model === 'OD250'
           && JSON.stringify(p4AfterFailedModelSwitch.pre1Params) === '["Gain","Volume"]'
           && p4AfterFailedModelSwitch.dirty === false,
