@@ -3,14 +3,19 @@
 // Pure core (no DOM, no Electron): runs in both the editor page (window.NanoPresetIO) and Node (for unit tests).
 //
 // Invariants:
-//   - Export references captures/cabs only (never saves audio/WAV files, serial numbers, or pedal names) and includes
-//     factory cab microphone + position (not slot number alone).
-//   - Import applies every part of the sound as unsaved live edits — NEVER auto-saves (no type-3 Save frame).
-//   - Switched-off blocks/effects are applied (model, parameters, bypass) WITHOUT ever asking the pedal for values of
-//     an effect that is switched off (type 137 on an off effect can crash a real pedal).
+//   - Export references captures/cabs only (never saves audio/WAV files, serial numbers, or pedal names), includes
+//     factory cab microphone + position, refuses lossy export when required gate/cab/tempo values are unknown, and
+//     surfaces an explicit notice if a fractional gate raw value from a state dump was rounded.
+//   - Import applies every part of the sound as unsaved live edits — NEVER auto-saves (no type-3 Save frame) and
+//     NEVER silently sends persistent shared cab-slot mic/position writes (opt-in only, and only after confirmed
+//     slot selection).
+//   - Switched-off blocks/effects (and bypassed capture/cab references) are applied WITHOUT ever asking the pedal
+//     for values of an effect that is switched off (type 137 on an off effect can crash a real pedal).
+//   - Null FX slots are switched off and reported honestly when firmware cannot clear an existing model to empty.
 //   - Respects the preset-change lock (isLocked()): if the pedal switches presets or disconnects mid-import, stops
 //     immediately before the next write and reports clearly what was applied and what was not sent.
-//   - Never treats a preset named "Empty" as free and never assumes an empty preset is blank.
+//   - Read-back comparison requires fresh pedal replies (never comparing optimistic local writes against themselves)
+//     and reports dropped writes, missing mic/position, short/unverified FX arrays, and absent expression replies.
 ((root) => {
   'use strict';
 
@@ -132,7 +137,7 @@
 
   // ------------------------------------------------------------------ 1. export (serialize current preset)
   // Builds a valid nano-preset JSON string from the current editor/pedal state and validates it with `checker`.
-  // Never queries the pedal, never includes audio/WAV data, never includes serial numbers or pedal names.
+  // Refuses lossy export when required gate, cab tone, or tempo values are unknown rather than inventing defaults.
   function serializePreset({
     formatVersion,
     state,
@@ -145,6 +150,7 @@
     cabToneKnown = null,
     gateRaw = null,
     gatePercent = null,
+    gateExactRaw = null,
     appVersion = null,
     exportedAt = null,
     isDemo = false,
@@ -160,29 +166,27 @@
     let rawName = (!presetEmpty && presetName && String(presetName).trim()) ? String(presetName).trim() : ('Preset ' + (presetNumber || 1));
     rawName = trimUtf8Bytes(rawName, 64).trim() || ('Preset ' + (presetNumber || 1));
 
-    // Tempo
+    // Tempo: refuse if unknown rather than silently inventing 120 BPM.
     const rawTempo = Number(state.presetTempo);
-    let tempoVal = 120;
-    if (Number.isFinite(rawTempo) && rawTempo >= 30 && rawTempo <= 300) {
-      tempoVal = Math.round(rawTempo * 10) / 10;
-    } else {
-      notices.push('Preset tempo was not reported; exported as 120 BPM.');
+    if (!Number.isFinite(rawTempo) || rawTempo < 30 || rawTempo > 300) {
+      return { ok: false, error: 'Cannot export: the preset tempo has not been reported by the pedal yet. Refresh the pedal state and try again.' };
     }
+    const tempoVal = Math.round(rawTempo * 10) / 10;
 
-    // Gate
+    // Gate: refuse if unknown rather than inventing 0% / raw 108; warn if fractional raw was rounded.
     let gRaw = Number.isInteger(gateRaw) ? clamp(gateRaw, 0, 255) : null;
     if (gRaw === null && gatePercent !== null && gatePercent !== undefined && Number.isFinite(Number(gatePercent))) {
       gRaw = clamp(Math.round(Number(gatePercent)) + GATE_RAW_MIN, GATE_RAW_MIN, GATE_RAW_MAX);
     }
-    let gateReduction;
     if (gRaw === null) {
-      gateReduction = { value: 0, unit: '%', raw: GATE_RAW_MIN };
-      notices.push('Gate reduction was not reported; exported as 0%.');
-    } else if (gRaw >= GATE_RAW_MIN && gRaw <= GATE_RAW_MAX) {
-      gateReduction = { value: gRaw - GATE_RAW_MIN, unit: '%', raw: gRaw };
-    } else {
-      gateReduction = { value: null, raw: gRaw };
+      return { ok: false, error: 'Cannot export: the pedal has not reported the gate reduction yet. Refresh the pedal state and try again.' };
     }
+    if (gateExactRaw !== null && gateExactRaw !== undefined && Number.isFinite(Number(gateExactRaw)) && Math.abs(Number(gateExactRaw) - gRaw) > 1e-3) {
+      notices.push('Gate reduction raw value (' + Number(Number(gateExactRaw).toFixed(3)) + ') was rounded to whole byte ' + gRaw + ' for the preset format.');
+    }
+    const gateReduction = gRaw >= GATE_RAW_MIN && gRaw <= GATE_RAW_MAX
+      ? { value: gRaw - GATE_RAW_MIN, unit: '%', raw: gRaw }
+      : { value: null, raw: gRaw };
 
     // Amp knobs
     const amp = {};
@@ -225,7 +229,7 @@
       volume: { value: capVolVal, unit: 'dB', raw: capVolRaw },
     };
 
-    // Cab / IR (reference + factory mic & position; never WAV)
+    // Cab / IR (reference + factory mic & position; never WAV; refuse lossy unknown cab tone)
     const cabOn = Boolean(state.cabIR && state.cabIR.on);
     const cabFromLib = Boolean(state.cabIR && state.cabIR.fromLibrary);
     const cabSlotHint = !cabFromLib && Number.isInteger(activeIRSlot) && activeIRSlot >= 1 && activeIRSlot <= 5 ? activeIRSlot : null;
@@ -245,16 +249,20 @@
     const micPos = isFactoryCab && Number.isInteger(micPosRaw) && micPosRaw >= 1 && micPosRaw <= 6 ? micPosRaw : null;
 
     const toneKnown = (k) => (typeof cabToneKnown === 'function' ? Boolean(cabToneKnown(k)) : true);
-    const lvlKnown = toneKnown('level'), hpKnown = toneKnown('highPass'), lpKnown = toneKnown('lowPass');
-    if (cabOn && (!lvlKnown || !hpKnown || !lpKnown)) {
-      notices.push('Cab level or filter values were not reported by the pedal; exported current defaults.');
+    const missingCab = [];
+    if (!toneKnown('level') || !Number.isFinite(Number(state.cabIR && state.cabIR.levelDb))) missingCab.push('level');
+    if (!toneKnown('highPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.highPassHz))) missingCab.push('high pass');
+    if (!toneKnown('lowPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.lowPassHz))) missingCab.push('low pass');
+    if (missingCab.length) {
+      return {
+        ok: false,
+        error: 'Cannot export: cab ' + missingCab.join(', ') + (missingCab.length === 1 ? ' is' : ' are')
+          + ' not known from the pedal yet (the pedal does not report them while a cab is bypassed or loaded straight from the library). Refresh or set those values before exporting.',
+      };
     }
-    const lvlDb = lvlKnown && Number.isFinite(Number(state.cabIR.levelDb)) ? Number(state.cabIR.levelDb) : 0;
-    const hpHz = hpKnown && Number.isFinite(Number(state.cabIR.highPassHz)) ? Number(state.cabIR.highPassHz) : 20;
-    const lpHz = lpKnown && Number.isFinite(Number(state.cabIR.lowPassHz)) ? Number(state.cabIR.lowPassHz) : 20000;
-    const lvlRaw = raw01(cabLevelDbToRaw(lvlDb));
-    const hpRaw = raw01(cabFilterHzToRaw(hpHz, 20, 800));
-    const lpRaw = raw01(cabFilterHzToRaw(lpHz, 1000, 20000));
+    const lvlRaw = raw01(cabLevelDbToRaw(Number(state.cabIR.levelDb)));
+    const hpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.highPassHz), 20, 800));
+    const lpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.lowPassHz), 1000, 20000));
     const cab = {
       on: cabOn,
       source: cabSource,
@@ -408,16 +416,20 @@
   }
 
   // ------------------------------------------------------------------ 3. plan import against this pedal
+  // Resolves capture & cab references even when bypassed (on: false) so the bypassed slot reference is preserved.
   function resolveCapture({ capture, pedal }) {
     const volRaw = capture.volume.raw !== undefined
       ? clamp(Math.round(capture.volume.raw), 0, 255)
       : captureDbToRaw(capture.volume.value);
     const volumeDb = captureRawToDb(volRaw);
-    if (!capture.on) {
-      return { action: 'bypass', on: false, volumeRaw: volRaw, volumeDb, name: capture.name || null };
-    }
+    const wantOn = Boolean(capture.on);
     const wantHash = normHash(capture.hash);
     const wantName = capture.name ? String(capture.name).trim() : '';
+
+    if (!wantOn && !wantName && !wantHash) {
+      return { action: 'bypass', on: false, volumeRaw: volRaw, volumeDb, name: null };
+    }
+
     const slots = pedal.captureSlots || new Map();   // slotNumber -> name
     const slotCount = Math.max(25, ...[...slots.keys()]);
     const libAll = [...(pedal.libraryFactory || []), ...(pedal.libraryUser || [])];
@@ -426,14 +438,21 @@
     let hashName = null;
     if (wantHash) {
       if (pedal.currentCapture && normHash(pedal.currentCapture.id) === wantHash && pedal.activeCaptureSlot) {
-        return { action: 'select-slot', on: true, slot: pedal.activeCaptureSlot, name: pedal.currentCapture.name || wantName, matchedBy: 'hash', volumeRaw: volRaw, volumeDb };
+        return {
+          action: wantOn ? 'select-slot' : 'select-then-bypass',
+          on: wantOn,
+          slot: pedal.activeCaptureSlot,
+          name: pedal.currentCapture.name || wantName,
+          matchedBy: 'hash',
+          volumeRaw: volRaw,
+          volumeDb,
+        };
       }
       const libByHash = libAll.find((it) => normHash(it.hash) === wantHash);
       if (libByHash) hashName = libByHash.name;
     }
 
-    // 2. Match capture slots by exact name (hash-resolved name first, then file's name).
-    // Never select slotHint unless that slot actually holds the matched capture.
+    // 2. Match capture slots by exact name (never select slotHint unless that slot holds the matched capture)
     const findSlotsByName = (name) => {
       if (!name) return [];
       const hits = [];
@@ -443,7 +462,15 @@
     const matchedSlots = (hashName && findSlotsByName(hashName).length) ? findSlotsByName(hashName) : findSlotsByName(wantName);
     if (matchedSlots.length) {
       const slot = capture.slotHint && matchedSlots.includes(capture.slotHint) ? capture.slotHint : matchedSlots[0];
-      return { action: 'select-slot', on: true, slot, name: slots.get(slot) || wantName, matchedBy: hashName ? 'hash' : 'name', volumeRaw: volRaw, volumeDb };
+      return {
+        action: wantOn ? 'select-slot' : 'select-then-bypass',
+        on: wantOn,
+        slot,
+        name: slots.get(slot) || wantName,
+        matchedBy: hashName ? 'hash' : 'name',
+        volumeRaw: volRaw,
+        volumeDb,
+      };
     }
 
     // 3. Not in any slot — check pedal library (do NOT silently load/overwrite a slot!)
@@ -451,27 +478,18 @@
       || (wantName && libAll.find((it) => sameName(it.name, wantName)))
       || null;
     const label = wantName || (wantHash ? wantHash.slice(0, 12) + '…' : 'unnamed capture');
-    if (libHit) {
-      return {
-        action: 'missing',
-        reason: 'in-library',
-        on: true,
-        name: libHit.name,
-        cloudId: capture.cloudId || null,
-        volumeRaw: volRaw,
-        volumeDb,
-        message: 'Capture “' + libHit.name + '” is in the pedal’s library but not loaded into any capture slot. Loading it into a slot would change every preset using that slot.',
-      };
-    }
+    const message = libHit
+      ? 'Capture “' + libHit.name + '” is in the pedal’s library but not loaded into any capture slot. Loading it into a slot would change every preset using that slot.'
+      : 'Capture “' + label + '” is not on this pedal' + (capture.source === 'cloud' && capture.cloudId ? ' (Cortex Cloud ID ' + capture.cloudId + ')' : '') + '.';
     return {
-      action: 'missing',
-      reason: 'not-on-pedal',
-      on: true,
-      name: label,
+      action: wantOn ? 'missing' : 'bypass-missing',
+      reason: libHit ? 'in-library' : 'not-on-pedal',
+      on: wantOn,
+      name: libHit ? libHit.name : label,
       cloudId: capture.cloudId || null,
       volumeRaw: volRaw,
       volumeDb,
-      message: 'Capture “' + label + '” is not on this pedal' + (capture.source === 'cloud' && capture.cloudId ? ' (Cortex Cloud ID ' + capture.cloudId + ')' : '') + '.',
+      message,
     };
   }
 
@@ -485,10 +503,13 @@
       lowPassHz: clamp(Math.round(cabFilterRawToHz(lpRaw, 1000, 20000)), 1000, 20000),
       levelRaw, hpRaw, lpRaw,
     };
-    if (!cab.on) {
-      return { action: 'bypass', on: false, name: cab.name || null, tone, micChange: null, micWarning: null };
-    }
+    const wantOn = Boolean(cab.on);
     const wantName = cab.name ? String(cab.name).trim() : '';
+
+    if (!wantOn && !wantName) {
+      return { action: 'bypass', on: false, name: null, tone, micChange: null, micWarning: null };
+    }
+
     const slots = pedal.cabSlots || new Map();   // slotNumber 1..5 -> name
     const slotCount = Math.max(5, ...[...slots.keys()]);
     const irFactory = pedal.irFactory || [];
@@ -523,20 +544,21 @@
         if (wantMic && !resolvedMic) {
           micWarning = 'Microphone “' + wantMic + '” is not available for cab “' + wantName + '”; kept the slot’s current microphone.';
         } else if (!curExactMicPos) {
+          const targetMic = resolvedMic || cur.mic || knownMics[0];
+          const targetPos = wantPos || Number(cur.position) || 1;
           micChange = {
             slot,
             cabName: slots.get(slot) || wantName,
-            mic: resolvedMic || cur.mic || knownMics[0],
-            position: wantPos || Number(cur.position) || 1,
-            sharedSlotWarning: 'Setting cab slot ' + slot + ' (“' + (slots.get(slot) || wantName) + '”) to '
-              + (resolvedMic || cur.mic || knownMics[0]) + ', position ' + (wantPos || Number(cur.position) || 1)
-              + ' changes that cab slot for every preset using slot ' + slot + '.',
+            mic: targetMic,
+            position: targetPos,
+            sharedSlotWarning: 'Cab slot ' + slot + ' (“' + (slots.get(slot) || wantName) + '”) microphone (' + targetMic + ', position ' + targetPos
+              + ') is stored persistently in the shared cab slot and affects every preset using slot ' + slot + '.',
           };
         }
       }
       return {
-        action: 'select-slot',
-        on: true,
+        action: wantOn ? 'select-slot' : 'select-then-bypass',
+        on: wantOn,
         slot,
         name: slots.get(slot) || wantName,
         factory: wantFactory,
@@ -549,10 +571,13 @@
     }
 
     const inLib = irFactory.some((it) => sameName(it.name, wantName)) || irUser.some((it) => sameName(it.name, wantName));
+    const message = inLib
+      ? 'Cab / IR “' + wantName + '” is in the pedal’s library but not loaded into any cab slot (1–5). Loading it into a slot would change every preset using that slot.'
+      : 'Cab / IR “' + (wantName || 'unnamed cab') + '” is not on this pedal' + (cab.source === 'cloud' && cab.cloudId ? ' (Cortex Cloud ID ' + cab.cloudId + ')' : '') + '.';
     return {
-      action: 'missing',
+      action: wantOn ? 'missing' : 'bypass-missing',
       reason: inLib ? 'in-library' : 'not-on-pedal',
-      on: true,
+      on: wantOn,
       name: wantName || 'unnamed cab',
       factory: wantFactory,
       wantMic,
@@ -561,9 +586,7 @@
       tone,
       micChange: null,
       micWarning: null,
-      message: inLib
-        ? 'Cab / IR “' + wantName + '” is in the pedal’s library but not loaded into any cab slot (1–5). Loading it into a slot would change every preset using that slot.'
-        : 'Cab / IR “' + (wantName || 'unnamed cab') + '” is not on this pedal' + (cab.source === 'cloud' && cab.cloudId ? ' (Cortex Cloud ID ' + cab.cloudId + ')' : '') + '.',
+      message,
     };
   }
 
@@ -588,15 +611,23 @@
     // Capture & Cab
     const capture = resolveCapture({ capture: preset.capture, pedal });
     const cab = resolveCab({ cab: preset.cab, pedal });
+    if (capture.action === 'bypass-missing') warnings.push(capture.message + ' Capture will be switched off.');
+    if (cab.action === 'bypass-missing') warnings.push(cab.message + ' Cab / IR will be switched off.');
     if (cab.micWarning) warnings.push(cab.micWarning);
     if (cab.micChange && cab.micChange.sharedSlotWarning) warnings.push(cab.micChange.sharedSlotWarning);
 
     // Effects (all 5 slots, including switched-off blocks and null/cleared slots)
+    const currentEffects = (pedal && pedal.currentEffects) || {};
     const fxPlans = {};
     for (const slot of SLOTS) {
       const fx = preset.effects[slot];
       if (!fx) {
-        fxPlans[slot] = { slot, action: 'clear', on: false };
+        const existing = currentEffects[slot];
+        const existingModel = existing && existing.model && existing.model !== 'None' ? existing.model : null;
+        fxPlans[slot] = { slot, action: 'clear', on: false, existingModel };
+        if (existingModel) {
+          warnings.push(slot + ': switched off, but Nano Cortex firmware cannot clear an existing effect (“' + existingModel + '”) to empty; re-enabling it will restore “' + existingModel + '”.');
+        }
         continue;
       }
       const def = (fx.model && byName.get(String(fx.model).toLowerCase())) || (fx.id && byId.get(fx.id)) || null;
@@ -672,22 +703,19 @@
       warnings,
       skipped,
       needsChoice: capture.action === 'missing' || cab.action === 'missing',
+      hasSharedCabMicChange: Boolean(cab.micChange),
     };
   }
 
   // ------------------------------------------------------------------ 4. apply plan (guarded live edits, no Save)
-  // `env` provides the pedal writes, lock check, and read-back:
-  //   isLocked() -> '' (ok) | 'disconnected' | 'preset-switched'
-  //   setFileBusy(on)
-  //   setGate(on, raw), setAmp(key, raw), setCaptureSlot(slotOrZero), setCaptureVolume(db),
-  //   setCabSlot(slotOrZero), setCabMic(mic, position), setCabTone({ levelDb, highPassHz, lowPassHz }),
-  //   getBlockOn(slot), setBlockOn(slot, on), clearBlock(slot), setBlockModel(slot, modelName),
-  //   setBlockParam(slot, paramPlan), markBlockParamsKnown(slot, modelName),
-  //   setTempo(bpm), setExpression(exprPlan),
-  //   readBack() -> { ok, state }, markUnsaved()
+  // `options`:
+  //   missingCapture: 'keep' | 'bypass' (default 'keep')
+  //   missingCab: 'keep' | 'bypass' (default 'keep')
+  //   applyCabMic: boolean (default FALSE — live-edit import never silently mutates a persistent shared cab slot!)
   async function applyImportPlan({ plan, options = {}, env }) {
-    const missingCapture = options.missingCapture || 'keep';   // 'keep' | 'bypass'
-    const missingCab = options.missingCab || 'keep';           // 'keep' | 'bypass'
+    const missingCapture = options.missingCapture || 'keep';
+    const missingCab = options.missingCab || 'keep';
+    const applyCabMic = Boolean(options.applyCabMic);
     const applied = [];
     const skipped = [...(plan.skipped || [])];
     const failed = [];
@@ -703,7 +731,7 @@
       addStep('Amp ' + k + ' = ' + (plan.amp[k] / 25.5).toFixed(1), () => env.setAmp(k, plan.amp[k]));
     }
 
-    // Capture
+    // Capture (including bypassed capture slot reference!)
     let appliedCapture = false;
     if (plan.capture.action === 'bypass') {
       appliedCapture = true;
@@ -711,6 +739,18 @@
     } else if (plan.capture.action === 'select-slot') {
       appliedCapture = true;
       addStep('Capture slot ' + plan.capture.slot + ' (“' + plan.capture.name + '”)', () => env.setCaptureSlot(plan.capture.slot));
+    } else if (plan.capture.action === 'select-then-bypass') {
+      appliedCapture = true;
+      addStep('Capture slot ' + plan.capture.slot + ' (“' + plan.capture.name + '”) then off', async () => {
+        const sOk = await env.setCaptureSlot(plan.capture.slot);
+        if (env.isLocked()) return false;
+        const bOk = await env.setCaptureSlot(0);
+        return sOk !== false && bOk !== false;
+      });
+    } else if (plan.capture.action === 'bypass-missing') {
+      appliedCapture = true;
+      addStep('Capture off (missing bypassed “' + plan.capture.name + '”)', () => env.setCaptureSlot(0));
+      skipped.push(plan.capture.message + ' Capture was switched off.');
     } else if (plan.capture.action === 'missing') {
       if (missingCapture === 'bypass') {
         appliedCapture = true;
@@ -722,20 +762,68 @@
     }
     addStep('Capture volume ' + plan.capture.volumeDb.toFixed(1) + ' dB', () => env.setCaptureVolume(plan.capture.volumeDb));
 
-    // Cab / IR (slot -> mic/position -> tone)
+    // Cab / IR (slot -> opt-in confirmed mic/position ONLY -> tone -> bypass if off)
     let appliedCab = false;
     let appliedCabMic = false;
+    let cabSlotSucceeded = false;
+
+    const runCabSlotAndOptionalMic = async ({ bypassAfter }) => {
+      const slotOk = await env.setCabSlot(plan.cab.slot);
+      if (slotOk === false || env.isLocked()) {
+        cabSlotSucceeded = false;
+        if (plan.cab.micChange) {
+          skipped.push('Cab microphone (' + plan.cab.micChange.mic + ', position ' + plan.cab.micChange.position + ') was not sent because selecting cab slot ' + plan.cab.slot + ' failed.');
+        }
+        return false;
+      }
+      cabSlotSucceeded = true;
+
+      if (plan.cab.micChange) {
+        const mc = plan.cab.micChange;
+        if (!applyCabMic) {
+          skipped.push('Cab microphone (' + mc.mic + ', position ' + mc.position + ') on shared slot ' + mc.slot + ' was not changed during live-edit import (requires explicit confirmation).');
+        } else {
+          // NEVER send a persistent shared cab mic write unless the target slot is confirmed by the pedal!
+          const confirmed = typeof env.confirmCabSlot === 'function'
+            ? await env.confirmCabSlot(plan.cab.slot, plan.cab.name)
+            : false;
+          if (env.isLocked()) return false;
+          if (!confirmed) {
+            skipped.push('Cab microphone (' + mc.mic + ', position ' + mc.position + ') was not sent because cab slot ' + mc.slot + ' could not be confirmed by the pedal.');
+          } else {
+            const micOk = await env.setCabMic(mc.mic, mc.position);
+            if (micOk === false || env.isLocked()) return false;
+            appliedCabMic = true;
+          }
+        }
+      }
+
+      if (bypassAfter) {
+        // Apply tone before bypassing so cab tone lands on the slot before bypass.
+        const toneOk = await env.setCabTone(plan.cab.tone);
+        if (env.isLocked()) return false;
+        const offOk = await env.setCabSlot(0);
+        return toneOk !== false && offOk !== false;
+      }
+      return true;
+    };
+
     if (plan.cab.action === 'bypass') {
       appliedCab = true;
       addStep('Cab / IR off', () => env.setCabSlot(0));
+      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
     } else if (plan.cab.action === 'select-slot') {
       appliedCab = true;
-      addStep('Cab slot ' + plan.cab.slot + ' (“' + plan.cab.name + '”)', () => env.setCabSlot(plan.cab.slot));
-      if (plan.cab.micChange) {
-        appliedCabMic = true;
-        const mc = plan.cab.micChange;
-        addStep('Cab mic ' + mc.mic + ', position ' + mc.position, () => env.setCabMic(mc.mic, mc.position));
-      }
+      addStep('Cab slot ' + plan.cab.slot + ' (“' + plan.cab.name + '”)', () => runCabSlotAndOptionalMic({ bypassAfter: false }));
+      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+    } else if (plan.cab.action === 'select-then-bypass') {
+      appliedCab = true;
+      addStep('Cab slot ' + plan.cab.slot + ' (“' + plan.cab.name + '”) then off', () => runCabSlotAndOptionalMic({ bypassAfter: true }));
+    } else if (plan.cab.action === 'bypass-missing') {
+      appliedCab = true;
+      addStep('Cab / IR off (missing bypassed “' + plan.cab.name + '”)', () => env.setCabSlot(0));
+      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+      skipped.push(plan.cab.message + ' Cab / IR was switched off.');
     } else if (plan.cab.action === 'missing') {
       if (missingCab === 'bypass') {
         appliedCab = true;
@@ -744,23 +832,27 @@
       } else {
         skipped.push('Cab / IR “' + plan.cab.name + '” is not on this pedal; kept the current cab.');
       }
+      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
     }
-    addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
 
     // All 5 FX slots — INCLUDING switched-off blocks (never querying off effects!)
     for (const slot of SLOTS) {
       const fx = plan.effects[slot];
       if (fx.action === 'skip-newer') continue;
       if (fx.action === 'clear') {
-        addStep(slot + ' cleared (off)', () => env.clearBlock(slot));
+        addStep(slot + ' off (empty in file)', async () => {
+          const ok = await env.clearBlock(slot);
+          if (fx.existingModel) {
+            skipped.push(slot + ': switched off, but Nano Cortex firmware cannot clear “' + fx.existingModel + '” to empty.');
+          }
+          return ok;
+        });
         continue;
       }
-      // If target is OFF and currently ON, switch OFF first before loading model/params to avoid noise burst.
       addStep(slot + ' model “' + fx.model + '”', async () => {
         if (!fx.on && env.getBlockOn(slot)) {
           const offOk = await env.setBlockOn(slot, false);
-          if (offOk === false) return false;
-          if (env.isLocked()) return false;
+          if (offOk === false || env.isLocked()) return false;
         }
         return env.setBlockModel(slot, fx.model);
       });
@@ -768,7 +860,7 @@
         for (const p of fx.params) {
           addStep(slot + ' ' + fx.model + ' ' + p.name, () => env.setBlockParam(slot, p));
         }
-        addStep(slot + ' record params', () => { env.markBlockParamsKnown(slot, fx.model); return true; });
+        addStep(slot + ' record off-block params', () => { env.markBlockParamsKnown(slot, fx.model); return true; });
       }
       addStep(slot + ' ' + (fx.on ? 'on' : 'off'), () => env.setBlockOn(slot, fx.on));
     }
@@ -815,8 +907,13 @@
       return { ok: false, aborted: aborted.reason, message: msg, applied, remaining: aborted.remaining, skipped, failed, diffs: [] };
     }
 
-    // Wait for read-back and verify the pedal matches what we imported
-    const rb = await env.readBack({ expression: Boolean(plan.expression && plan.expression.action === 'apply') });
+    // Wait for fresh read-back replies from the pedal and verify every part
+    const expectOnFxSlots = SLOTS.filter((s) => plan.effects[s] && plan.effects[s].action === 'apply' && plan.effects[s].on && !plan.effects[s].unread);
+    const rb = await env.readBack({
+      expression: Boolean(plan.expression && plan.expression.action === 'apply'),
+      expectCabTone: Boolean(appliedCab && plan.cab.on && cabSlotSucceeded),
+      expectOnFxSlots,
+    });
     const lockAfterRead = env.isLocked();
     if (lockAfterRead) {
       const msg = lockAfterRead === 'disconnected'
@@ -826,8 +923,8 @@
     }
 
     const diffs = rb && rb.ok && rb.actual
-      ? compareReadBack({ plan, options: { missingCapture, missingCab }, actual: rb.actual, appliedCapture, appliedCab, appliedCabMic })
-      : ['Could not read back the current state from the pedal to verify every control.'];
+      ? compareReadBack({ plan, options: { missingCapture, missingCab, applyCabMic }, actual: rb.actual, appliedCapture, appliedCab, appliedCabMic })
+      : ['Could not read back a fresh state reply from the pedal to verify the imported preset.'];
 
     if (applied.length > 0 && env.markUnsaved) env.markUnsaved();
 
@@ -841,16 +938,18 @@
     };
   }
 
-  // ------------------------------------------------------------------ 5. read-back comparison
+  // ------------------------------------------------------------------ 5. read-back comparison (strict fresh-reply checks)
   function compareReadBack({ plan, options = {}, actual, appliedCapture = true, appliedCab = true, appliedCabMic = false }) {
     const diffs = [];
-    if (!actual) return diffs;
+    if (!actual) return ['No fresh pedal state was received to verify the import.'];
 
     // Gate
     if (Boolean(actual.gate.on) !== Boolean(plan.gate.on)) {
       diffs.push('Gate is ' + (actual.gate.on ? 'on' : 'off') + ' (imported ' + (plan.gate.on ? 'on' : 'off') + ').');
     }
-    if (actual.gate.raw !== null && actual.gate.raw !== undefined && Math.abs(actual.gate.raw - plan.gate.raw) > 1) {
+    if (actual.gate.raw === null || actual.gate.raw === undefined) {
+      diffs.push('Gate reduction could not be verified from the pedal read-back.');
+    } else if (Math.abs(actual.gate.raw - plan.gate.raw) > 1) {
       diffs.push('Gate reduction read back as raw ' + actual.gate.raw + ' (imported raw ' + plan.gate.raw + ').');
     }
 
@@ -866,8 +965,9 @@
       const wantCapOn = plan.capture.action === 'select-slot';
       if (Boolean(actual.capture.on) !== wantCapOn) {
         diffs.push('Capture is ' + (actual.capture.on ? 'on' : 'off') + ' (imported ' + (wantCapOn ? 'on' : 'off') + ').');
-      } else if (wantCapOn && plan.capture.name && actual.capture.name && !sameName(actual.capture.name, plan.capture.name)) {
-        diffs.push('Capture read back as “' + actual.capture.name + '” (imported “' + plan.capture.name + '”).');
+      } else if (wantCapOn && plan.capture.name) {
+        if (!actual.capture.name) diffs.push('Capture name could not be verified from the pedal read-back.');
+        else if (!sameName(actual.capture.name, plan.capture.name)) diffs.push('Capture read back as “' + actual.capture.name + '” (imported “' + plan.capture.name + '”).');
       }
     }
     const actualCapVolRaw = captureDbToRaw(actual.capture.volumeDb || 0);
@@ -875,24 +975,37 @@
       diffs.push('Capture volume read back as ' + Number(actual.capture.volumeDb || 0).toFixed(1) + ' dB (imported ' + plan.capture.volumeDb.toFixed(1) + ' dB).');
     }
 
-    // Cab
+    // Cab (explicitly reports missing mic/position and unverified cab tone!)
+    const wantCabOn = appliedCab && plan.cab.action === 'select-slot';
     if (appliedCab) {
-      const wantCabOn = plan.cab.action === 'select-slot';
       if (Boolean(actual.cab.on) !== wantCabOn) {
         diffs.push('Cab / IR is ' + (actual.cab.on ? 'on' : 'off') + ' (imported ' + (wantCabOn ? 'on' : 'off') + ').');
       } else if (wantCabOn) {
-        if (plan.cab.name && actual.cab.name && !sameName(actual.cab.name, plan.cab.name)) {
-          diffs.push('Cab / IR read back as “' + actual.cab.name + '” (imported “' + plan.cab.name + '”).');
+        if (plan.cab.name) {
+          if (!actual.cab.name) diffs.push('Cab / IR name could not be verified from the pedal read-back.');
+          else if (!sameName(actual.cab.name, plan.cab.name)) diffs.push('Cab / IR read back as “' + actual.cab.name + '” (imported “' + plan.cab.name + '”).');
         }
-        if (plan.cab.factory && plan.cab.wantMic && actual.cab.mic && !sameName(actual.cab.mic, plan.cab.wantMic)) {
-          diffs.push('Cab microphone read back as “' + actual.cab.mic + '” (imported “' + plan.cab.wantMic + '”).');
+        // Only check mic/pos when it was expected to match (either already matched or opted in and applied)
+        const expectMicPos = plan.cab.factory && (!plan.cab.micChange || appliedCabMic);
+        if (expectMicPos && plan.cab.wantMic) {
+          if (actual.cab.micVerified === false || !actual.cab.mic) {
+            diffs.push('Cab microphone could not be verified from the pedal read-back (expected “' + plan.cab.wantMic + '”).');
+          } else if (!sameName(actual.cab.mic, plan.cab.wantMic)) {
+            diffs.push('Cab microphone read back as “' + actual.cab.mic + '” (imported “' + plan.cab.wantMic + '”).');
+          }
         }
-        if (plan.cab.factory && plan.cab.wantPos && actual.cab.position && Number(actual.cab.position) !== Number(plan.cab.wantPos)) {
-          diffs.push('Cab mic position read back as ' + actual.cab.position + ' (imported ' + plan.cab.wantPos + ').');
+        if (expectMicPos && plan.cab.wantPos) {
+          if (actual.cab.micVerified === false || !actual.cab.position) {
+            diffs.push('Cab mic position could not be verified from the pedal read-back (expected position ' + plan.cab.wantPos + ').');
+          } else if (Number(actual.cab.position) !== Number(plan.cab.wantPos)) {
+            diffs.push('Cab mic position read back as ' + actual.cab.position + ' (imported ' + plan.cab.wantPos + ').');
+          }
         }
       }
     }
-    if (actual.cab.toneKnown) {
+    if (wantCabOn && !actual.cab.toneKnown) {
+      diffs.push('Cab level and filters could not be verified (no fresh cab settings reply from the pedal).');
+    } else if (actual.cab.toneKnown) {
       if (Math.abs((actual.cab.levelDb || 0) - plan.cab.tone.levelDb) > 0.35) {
         diffs.push('Cab level read back as ' + Number(actual.cab.levelDb).toFixed(1) + ' dB (imported ' + plan.cab.tone.levelDb.toFixed(1) + ' dB).');
       }
@@ -904,7 +1017,7 @@
       }
     }
 
-    // Effects
+    // Effects (require fresh replies for ON effects; detect short/missing FX param arrays!)
     for (const slot of SLOTS) {
       const fx = plan.effects[slot];
       const act = actual.effects && actual.effects[slot];
@@ -919,27 +1032,80 @@
       if (Boolean(act.on) !== Boolean(fx.on)) {
         diffs.push(slot + ' (“' + fx.model + '”) is ' + (act.on ? 'on' : 'off') + ' (imported ' + (fx.on ? 'on' : 'off') + ').');
       }
-      if (!fx.unread && act.paramsKnown && Array.isArray(act.params)) {
-        for (const p of fx.params) {
-          const ap = act.params.find((x) => sameName(x.name, p.name));
-          if (!ap) continue;
-          if (p.isEnum) {
-            if (Number(ap.value) !== Number(p.value)) {
-              diffs.push(slot + ' ' + fx.model + ' ' + p.name + ' read back differently.');
+      if (!fx.unread && fx.params.length > 0) {
+        const fresh = act.paramsFresh !== undefined ? Boolean(act.paramsFresh) : Boolean(act.paramsKnown);
+        if (fx.on) {
+          if (!fresh) {
+            diffs.push(slot + ' (“' + fx.model + '”) parameters could not be verified (no fresh reply from the pedal).');
+            continue;
+          }
+          if (!Array.isArray(act.params) || act.params.length < fx.params.length) {
+            diffs.push(slot + ' (“' + fx.model + '”) read-back parameter list was incomplete (' + (Array.isArray(act.params) ? act.params.length : 0) + ' of ' + fx.params.length + ').');
+          }
+          for (const p of fx.params) {
+            const ap = Array.isArray(act.params) ? act.params.find((x) => sameName(x.name, p.name)) : null;
+            if (!ap) {
+              diffs.push(slot + ' ' + fx.model + ' ' + p.name + ' was missing from the pedal read-back.');
+              continue;
             }
-          } else {
-            const tol = Math.max(p.spec.step * 1.5, (p.spec.max - p.spec.min) * 0.01);
-            if (Math.abs(Number(ap.value) - Number(p.value)) > tol) {
-              diffs.push(slot + ' ' + fx.model + ' ' + p.name + ' read back as ' + ap.value + ' (imported ' + p.value + ').');
+            if (p.isEnum) {
+              if (Number(ap.value) !== Number(p.value)) {
+                diffs.push(slot + ' ' + fx.model + ' ' + p.name + ' read back differently.');
+              }
+            } else {
+              const tol = Math.max(p.spec.step * 1.5, (p.spec.max - p.spec.min) * 0.01);
+              if (Math.abs(Number(ap.value) - Number(p.value)) > tol) {
+                diffs.push(slot + ' ' + fx.model + ' ' + p.name + ' read back as ' + ap.value + ' (imported ' + p.value + ').');
+              }
             }
           }
         }
+        // Switched-off effects are intentionally NEVER queried via type 137 (pedal crash risk), so their
+        // parameters cannot be verified from a fresh pedal reply while off; we do not silently verify local copies.
       }
     }
 
     // Tempo
-    if (plan.tempo.action === 'apply' && Number.isFinite(Number(actual.tempo)) && Math.abs(Number(actual.tempo) - plan.tempo.bpm) > 0.25) {
-      diffs.push('Tempo read back as ' + actual.tempo + ' BPM (imported ' + plan.tempo.bpm + ' BPM).');
+    if (plan.tempo.action === 'apply') {
+      if (!Number.isFinite(Number(actual.tempo))) {
+        diffs.push('Tempo could not be verified from the pedal read-back.');
+      } else if (Math.abs(Number(actual.tempo) - plan.tempo.bpm) > 0.25) {
+        diffs.push('Tempo read back as ' + actual.tempo + ' BPM (imported ' + plan.tempo.bpm + ' BPM).');
+      }
+    }
+
+    // Expression (require fresh expression reply when expression was imported!)
+    if (plan.expression && plan.expression.action === 'apply') {
+      if (!actual.expression || !actual.expression.fresh) {
+        diffs.push('Expression assignments could not be verified (no fresh reply from the pedal).');
+      } else {
+        for (const [coreKey, fmtKey] of SWEEP_KEYS) {
+          const want = plan.expression.sweeps[coreKey];
+          const got = actual.expression.sweeps && actual.expression.sweeps[coreKey];
+          if (Boolean(want) !== Boolean(got)) {
+            diffs.push('Expression sweep ' + fmtKey + ' did not match on read-back.');
+          } else if (want && got) {
+            if (Math.abs(got.heelRaw - want.heelRaw) > 1 || Math.abs(got.toeRaw - want.toeRaw) > 1 || Boolean(got.inverted) !== Boolean(want.inverted)) {
+              diffs.push('Expression sweep ' + fmtKey + ' values differed on read-back.');
+            }
+          }
+        }
+        for (const k of SWITCH_KEYS) {
+          const want = plan.expression.switches[k];
+          const got = actual.expression.switches && actual.expression.switches[k];
+          if (Boolean(want) !== Boolean(got)) {
+            diffs.push('Expression switch ' + k + ' did not match on read-back.');
+          } else if (want && got) {
+            const sameMode = got.mode === want.mode;
+            const sameCfg = want.mode === 'switch'
+              ? Boolean(got.inverted) === Boolean(want.inverted) && Boolean(got.latch) === Boolean(want.latch)
+              : want.mode === 'stop'
+                ? Math.abs(Number(got.delayMs) - Number(want.delayMs)) <= 1
+                : Boolean(got.inverted) === Boolean(want.inverted) && Math.abs(Number(got.delayMs) - Number(want.delayMs)) <= 1;
+            if (!sameMode || !sameCfg) diffs.push('Expression switch ' + k + ' settings differed on read-back.');
+          }
+        }
+      }
     }
 
     return diffs;

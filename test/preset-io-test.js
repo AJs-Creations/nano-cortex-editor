@@ -7,6 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const F = require('../pro/preset-format');
 const IO = require('../pro/preset-io');
 const { createPresetFiles, sanitizePresetFilename, loadFormat, MAX_PRESET_BYTES } = require('../src/preset-files');
@@ -83,7 +84,7 @@ function sampleState() {
 }
 
 async function run() {
-  // ------------------------------------------------------------------ 1. src/preset-files.js
+  // ------------------------------------------------------------------ 1. src/preset-files.js (safe bounded I/O)
   {
     check('sanitizePresetFilename strips illegal chars, trims, avoids Windows reserved names, adds .nano-preset.json',
       sanitizePresetFilename('JP2C: Lead / Solo?') === 'JP2C Lead Solo.nano-preset.json'
@@ -96,10 +97,10 @@ async function run() {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-preset-files-'));
     try {
       const target = path.join(tmp, 'saved.nano-preset.json');
-      let lastSave = null, nextOpen = target;
+      let lastSave = null, nextSave = target, nextOpen = target;
       const pf = createPresetFiles({
         formatDir,
-        chooseSave: async (opts) => { lastSave = opts; return target; },
+        chooseSave: async (opts) => { lastSave = opts; return nextSave; },
         chooseOpen: async () => nextOpen,
       });
       const fmt = await pf.handle('format');
@@ -110,11 +111,56 @@ async function run() {
       check('preset-files export refuses payloads larger than 256 KB', !tooBig.ok && /256 KB/.test(tooBig.error));
       const opened = await pf.handle('open');
       check('preset-files open returns filename and exact bytes', opened.ok && opened.name === 'saved.nano-preset.json' && Buffer.from(opened.bytes).toString('utf8') === '{"ok":true}\n');
+
+      // Bounded read: oversized file > 4 MB
       const huge = path.join(tmp, 'huge.json');
       fs.writeFileSync(huge, Buffer.alloc(4 * 1024 * 1024 + 5, 0x20));
       nextOpen = huge;
       const openedHuge = await pf.handle('open');
-      check('preset-files open flags files over 4 MB as tooLarge without OOM', openedHuge.ok && openedHuge.tooLarge === true);
+      check('preset-files open flags files over 4 MB as tooLarge via bounded fd read', openedHuge.ok && openedHuge.tooLarge === true);
+
+      // Dot-segments rejected on open and save (use raw path strings so path.join doesn't normalize them away)
+      nextOpen = tmp + path.sep + 'sub' + path.sep + '..' + path.sep + 'saved.nano-preset.json';
+      const openDot = await pf.handle('open');
+      nextSave = tmp + path.sep + '.' + path.sep + 'dot-out.nano-preset.json';
+      const saveDot = await pf.handle('export', { suggestedName: 'x', json: '{}' });
+      check('preset-files rejects dot-segments (./..) on both open and export',
+        !openDot.ok && /\.\.|"\."/.test(openDot.error) && !saveDot.ok && /\.\.|"\."/.test(saveDot.error),
+        [openDot.error, saveDot.error]);
+
+      // Symlink target & symlink parent dir rejected on open and save
+      const symFile = path.join(tmp, 'link.nano-preset.json');
+      fs.symlinkSync(target, symFile);
+      nextOpen = symFile;
+      const openSym = await pf.handle('open');
+      nextSave = symFile;
+      const saveSym = await pf.handle('export', { suggestedName: 'x', json: '{}' });
+      const realSub = path.join(tmp, 'real-sub'); fs.mkdirSync(realSub);
+      const symDir = path.join(tmp, 'sym-sub'); fs.symlinkSync(realSub, symDir);
+      nextSave = path.join(symDir, 'out.nano-preset.json');
+      const saveSymDir = await pf.handle('export', { suggestedName: 'x', json: '{}' });
+      check('preset-files rejects symlinks (file and parent folder) on both open and export',
+        !openSym.ok && /symbolic link/i.test(openSym.error)
+        && !saveSym.ok && /symbolic link/i.test(saveSym.error)
+        && !saveSymDir.ok && /symbolic link/i.test(saveSymDir.error),
+        [openSym.error, saveSym.error, saveSymDir.error]);
+
+      // Non-regular files (directory and POSIX FIFO) rejected cleanly without hanging
+      nextOpen = realSub;
+      const openDir = await pf.handle('open');
+      let fifoOk = true, fifoErr = '';
+      if (process.platform !== 'win32') {
+        const fifo = path.join(tmp, 'pipe.json');
+        execFileSync('mkfifo', [fifo]);
+        nextOpen = fifo;
+        const openFifo = await pf.handle('open');
+        fifoOk = !openFifo.ok && /regular/i.test(openFifo.error);
+        fifoErr = openFifo.error;
+      }
+      check('preset-files rejects non-regular files (directory and POSIX FIFO) without hanging',
+        !openDir.ok && /regular/i.test(openDir.error) && fifoOk,
+        [openDir.error, fifoErr]);
+
       nextOpen = null;
       const cancelled = await pf.handle('open');
       check('preset-files open handles dialog cancel', cancelled.canceled === true);
@@ -123,7 +169,7 @@ async function run() {
     }
   }
 
-  // ------------------------------------------------------------------ 2. serializePreset & schema validation
+  // ------------------------------------------------------------------ 2. serializePreset & lossy export refusal (Finding 5)
   const st = sampleState();
   const exp = IO.serializePreset({
     formatVersion: F.VERSION,
@@ -137,6 +183,7 @@ async function run() {
     cabToneKnown: () => true,
     gateRaw: 148,
     gatePercent: 40,
+    gateExactRaw: 148,
     appVersion: '1.3.1',
     exportedAt: new Date('2026-12-20T12:00:00Z'),
     isDemo: false,
@@ -146,8 +193,8 @@ async function run() {
   });
   const checked = checker.check(exp.json);
   check('exported preset passes NanoPresetFormat checker with 0 errors and 0 warnings',
-    exp.ok && checked.ok && checked.errors.length === 0 && checked.warnings.length === 0,
-    { ok: exp.ok, err: exp.error, errors: checked.errors, warnings: checked.warnings });
+    exp.ok && checked.ok && checked.errors.length === 0 && checked.warnings.length === 0 && exp.notices.length === 0,
+    { ok: exp.ok, err: exp.error, errors: checked.errors, warnings: checked.warnings, notices: exp.notices });
   check('exported preset references capture only (no audio, no wav, no serial/pedal name) and keeps cab mic + position',
     exp.data.format === 'nano-preset'
     && exp.data.formatVersion === F.VERSION
@@ -162,6 +209,39 @@ async function run() {
     && exp.data.preset.effects.post2.params.Mix.value === 28
     && exp.data.preset.expression.sweeps.captureVolume.inverted === true
     && exp.data.preset.expression.switches.pre1.latch === true);
+
+  // Finding 5: refuse lossy exports when gate, cab tone, or tempo are unknown; warn on fractional gate raw rounding
+  {
+    const noGate = IO.serializePreset({
+      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'No Gate',
+      activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+      gateRaw: null, gatePercent: null, isDemo: false, effects, checker,
+    });
+    const noCabTone = IO.serializePreset({
+      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'No Cab Tone',
+      activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: (k) => k !== 'level',
+      gateRaw: 148, gatePercent: 40, isDemo: false, effects, checker,
+    });
+    const stNoTempo = { ...sampleState(), presetTempo: null };
+    const noTempo = IO.serializePreset({
+      formatVersion: F.VERSION, state: stNoTempo, presetNumber: 2, presetName: 'No Tempo',
+      activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+      gateRaw: 148, gatePercent: 40, isDemo: false, effects, checker,
+    });
+    const fracGate = IO.serializePreset({
+      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'Frac Gate',
+      activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+      gateRaw: 128, gatePercent: 20, gateExactRaw: 128.42, isDemo: false, effects, checker,
+    });
+    check('lossy export refused when gate, cab tone, or tempo is unknown (never invents defaults)',
+      !noGate.ok && /gate reduction/i.test(noGate.error)
+      && !noCabTone.ok && /cab level/i.test(noCabTone.error)
+      && !noTempo.ok && /tempo/i.test(noTempo.error),
+      [noGate.error, noCabTone.error, noTempo.error]);
+    check('fractional gate raw rounding surfaces an explicit warning notice on export',
+      fracGate.ok && fracGate.notices.some((n) => /128\.42.*rounded to whole byte 128/.test(n)),
+      fracGate.notices);
+  }
 
   // Off effect with unread params on a real pedal -> exports unread:true with NO params property
   {
@@ -222,9 +302,8 @@ async function run() {
     check('nano-backup rejected for single-preset import with clear message', !backupRes.ok && /whole-pedal backup/i.test(backupRes.errors[0].message));
   }
 
-  // ------------------------------------------------------------------ 4. planImport matching (capture hash/name, cab+mic+pos, missing warnings)
+  // ------------------------------------------------------------------ 4. planImport matching (capture hash/name, cab+mic+pos, bypassed refs, null FX, missing warnings)
   {
-    // Target pedal has 412 V30 in slot 3 (NOT slotHint 1!) and Silver Jubilee Ch1 in slot 4 (NOT slotHint 1!)
     const pedalMoved = {
       captureSlots: new Map([[1, '5150 Lead'], [2, 'JP2C Ch3'], [4, 'Silver Jubilee Ch1']]),
       cabSlots: new Map([[1, '412 Greenback'], [2, '412 Recto'], [3, '412 V30']]),
@@ -235,18 +314,32 @@ async function run() {
       currentCapture: { name: '5150 Lead', id: '' },
       activeCaptureSlot: 1,
       currentCab: { slot: 1, name: '412 Greenback', mic: 'Dynamic 57', position: 1 },
+      currentEffects: { pre1: { model: 'OD250', on: true }, pre2: { model: 'Utility Gate', on: true }, post1: { model: 'None', on: false }, post2: { model: 'None', on: false }, post3: { model: 'None', on: false } },
       micsByCab: {},
       tempoLocked: false,
       tempoRange: { min: 40, max: 240, decimals: true },
     };
     const plan = IO.planImport({ preset: exp.data.preset, pedal: pedalMoved, effects });
     check('capture matches by hash/name into slot 4 (not stale slotHint 1)', plan.capture.action === 'select-slot' && plan.capture.slot === 4);
-    check('cab matches by name into slot 3 (not stale slotHint 1) and plans mic+pos Ribbon 160 pos 4 with shared-slot warning',
-      plan.cab.action === 'select-slot' && plan.cab.slot === 3 && plan.cab.micChange && plan.cab.micChange.mic === 'Ribbon 160' && plan.cab.micChange.position === 4 && plan.warnings.some((w) => /slot 3/.test(w)));
+    check('cab matches by name into slot 3 (not stale slotHint 1) and flags persistent shared-slot mic change for explicit opt-in',
+      plan.cab.action === 'select-slot' && plan.cab.slot === 3 && plan.hasSharedCabMicChange
+      && plan.cab.micChange.mic === 'Ribbon 160' && plan.cab.micChange.position === 4
+      && plan.warnings.some((w) => /slot 3/.test(w)));
     check('switched-off effects post1 & post2 are planned to be applied with all params and on:false',
       plan.effects.post1.action === 'apply' && plan.effects.post1.on === false && plan.effects.post1.params.length > 0
       && plan.effects.post2.action === 'apply' && plan.effects.post2.on === false && plan.effects.post2.params.find((p) => p.name === 'Mix').value === 28);
-    check('null slot pre2 explicitly plans clear (never assumes target preset is blank)', plan.effects.pre2.action === 'clear' && plan.effects.pre2.on === false);
+    check('null slot pre2 warns honestly when firmware cannot clear existing Utility Gate to empty',
+      plan.effects.pre2.action === 'clear' && plan.effects.pre2.existingModel === 'Utility Gate'
+      && plan.warnings.some((w) => /Utility Gate/.test(w) && /cannot clear/i.test(w)));
+
+    // Finding 4: bypassed capture & bypassed cab references are STILL resolved to their matching slots!
+    const pBypass = JSON.parse(exp.json).preset;
+    pBypass.capture.on = false;
+    pBypass.cab.on = false;
+    const bypassPlan = IO.planImport({ preset: pBypass, pedal: pedalMoved, effects });
+    check('bypassed capture and bypassed cab still resolve their referenced slots (select-then-bypass)',
+      bypassPlan.capture.action === 'select-then-bypass' && bypassPlan.capture.slot === 4
+      && bypassPlan.cab.action === 'select-then-bypass' && bypassPlan.cab.slot === 3);
 
     // Missing capture & cab: never silently substitute slotHint!
     const pedalMissing = {
@@ -263,7 +356,7 @@ async function run() {
       && missingPlan.needsChoice === true);
   }
 
-  // ------------------------------------------------------------------ 5. applyImportPlan: round-trip, never saves, never queries off FX, preset-switch & disconnect aborts, read-back diffs
+  // ------------------------------------------------------------------ 5. applyImportPlan & strict read-back (Findings 1, 3, 4)
   {
     const pedal = {
       captureSlots: new Map([[1, '5150 Lead'], [4, 'Silver Jubilee Ch1']]),
@@ -275,88 +368,170 @@ async function run() {
       currentCapture: { name: '5150 Lead', id: '' },
       activeCaptureSlot: 1,
       currentCab: { slot: 1, name: '412 Greenback', mic: 'Dynamic 57', position: 1 },
+      currentEffects: { pre1: { model: 'OD250', on: true }, pre2: { model: 'Utility Gate', on: true }, post1: { model: 'None', on: false }, post2: { model: 'None', on: false }, post3: { model: 'None', on: false } },
       micsByCab: {},
       tempoLocked: false,
       tempoRange: { min: 40, max: 240, decimals: true },
     };
     const plan = IO.planImport({ preset: exp.data.preset, pedal, effects });
-    const log = [];
-    let fileBusyDuringWrites = true, saveCalled = false, offParamReadCalled = false, markedUnsaved = false;
-    const mockActual = {
-      gate: { on: false, raw: 108 },
-      amp: { gain: 0, bass: 0, mid: 0, treble: 0, level: 0 },
-      capture: { on: false, name: '', volumeDb: 0 },
-      cab: { on: false, name: '', mic: '', position: 1, toneKnown: true, levelDb: 0, highPassHz: 20, lowPassHz: 20000 },
-      effects: Object.fromEntries(IO.SLOTS.map((s) => [s, { model: 'None', on: false, paramsKnown: true, params: [] }])),
-      tempo: 120,
-    };
-    let busy = false;
-    const makeEnv = ({ lockAfter = Infinity, lockReason = 'preset-switched', mutateReadBack = null } = {}) => {
-      let writeCount = 0;
+    const makeMock = ({ lockAfter = Infinity, lockReason = 'preset-switched', failCabSlot = false, confirmCab = true, failParam = null, mutateReadBack = null } = {}) => {
+      const log = [];
+      let writeCount = 0, busy = false, fileBusyDuringWrites = true, markedUnsaved = false;
+      const actual = {
+        gate: { on: false, raw: 108 },
+        amp: { gain: 0, bass: 0, mid: 0, treble: 0, level: 0 },
+        capture: { on: false, name: '', volumeDb: 0 },
+        cab: { on: false, name: '', mic: 'Dynamic 57', position: 1, micVerified: true, toneKnown: true, levelDb: 0, highPassHz: 20, lowPassHz: 20000 },
+        effects: Object.fromEntries(IO.SLOTS.map((s) => [s, { model: 'None', on: false, paramsFresh: false, params: [] }])),
+        tempo: 120,
+        expression: { fresh: true, sweeps: {}, switches: {} },
+      };
       const tick = () => { writeCount++; if (!busy) fileBusyDuringWrites = false; };
-      return {
+      const env = {
         isLocked: () => (writeCount >= lockAfter ? lockReason : ''),
         setFileBusy: (v) => { busy = Boolean(v); },
-        setGate: async (on, raw) => { tick(); log.push(['gate', on, raw]); mockActual.gate = { on, raw }; return true; },
-        setAmp: async (k, raw) => { tick(); log.push(['amp', k, raw]); mockActual.amp[k] = raw; return true; },
-        setCaptureSlot: async (slot) => { tick(); log.push(['capSlot', slot]); mockActual.capture.on = slot > 0; mockActual.capture.name = pedal.captureSlots.get(slot) || ''; return true; },
-        setCaptureVolume: async (db) => { tick(); log.push(['capVol', db]); mockActual.capture.volumeDb = db; return true; },
-        setCabSlot: async (slot) => { tick(); log.push(['cabSlot', slot]); mockActual.cab.on = slot > 0; mockActual.cab.name = pedal.cabSlots.get(slot) || ''; return true; },
-        setCabMic: async (mic, pos) => { tick(); log.push(['cabMic', mic, pos]); mockActual.cab.mic = mic; mockActual.cab.position = pos; return true; },
-        setCabTone: async (t) => { tick(); log.push(['cabTone', t.levelDb, t.highPassHz, t.lowPassHz]); Object.assign(mockActual.cab, t); return true; },
-        getBlockOn: (slot) => mockActual.effects[slot].on,
-        setBlockOn: async (slot, on) => { tick(); log.push(['fxOn', slot, on]); mockActual.effects[slot].on = on; return true; },
-        clearBlock: async (slot) => { tick(); log.push(['fxClear', slot]); mockActual.effects[slot] = { model: 'None', on: false, paramsKnown: true, params: [] }; return true; },
-        setBlockModel: async (slot, model) => { tick(); log.push(['fxModel', slot, model]); mockActual.effects[slot].model = model; mockActual.effects[slot].params = []; return true; },
-        setBlockParam: async (slot, p) => { tick(); log.push(['fxParam', slot, p.name, p.value]); mockActual.effects[slot].params.push({ name: p.name, value: p.value }); return true; },
-        markBlockParamsKnown: (slot) => { mockActual.effects[slot].paramsKnown = true; },
-        setTempo: async (bpm) => { tick(); log.push(['tempo', bpm]); mockActual.tempo = bpm; return true; },
-        setExpression: async (e) => { tick(); log.push(['exp', Object.keys(e.sweeps).length, Object.keys(e.switches).length]); return true; },
-        readBack: async () => { if (mutateReadBack) mutateReadBack(mockActual); return { ok: true, actual: mockActual }; },
+        setGate: async (on, raw) => { tick(); log.push(['gate', on, raw]); actual.gate = { on, raw }; return true; },
+        setAmp: async (k, raw) => { tick(); log.push(['amp', k, raw]); actual.amp[k] = raw; return true; },
+        setCaptureSlot: async (slot) => { tick(); log.push(['capSlot', slot]); actual.capture.on = slot > 0; actual.capture.name = pedal.captureSlots.get(slot) || ''; return true; },
+        setCaptureVolume: async (db) => { tick(); log.push(['capVol', db]); actual.capture.volumeDb = db; return true; },
+        setCabSlot: async (slot) => {
+          tick(); log.push(['cabSlot', slot]);
+          if (failCabSlot && slot > 0) return false;
+          actual.cab.on = slot > 0; actual.cab.name = pedal.cabSlots.get(slot) || '';
+          return true;
+        },
+        confirmCabSlot: async (slot, name) => { log.push(['confirmCab', slot, name]); return confirmCab; },
+        setCabMic: async (mic, pos) => { tick(); log.push(['cabMic', mic, pos]); actual.cab.mic = mic; actual.cab.position = pos; return true; },
+        setCabTone: async (t) => { tick(); log.push(['cabTone', t.levelDb, t.highPassHz, t.lowPassHz]); Object.assign(actual.cab, t); return true; },
+        getBlockOn: (slot) => actual.effects[slot].on,
+        setBlockOn: async (slot, on) => { tick(); log.push(['fxOn', slot, on]); actual.effects[slot].on = on; actual.effects[slot].paramsFresh = on; return true; },
+        clearBlock: async (slot) => { tick(); log.push(['fxClear', slot]); actual.effects[slot].on = false; return true; },
+        setBlockModel: async (slot, model) => { tick(); log.push(['fxModel', slot, model]); actual.effects[slot].model = model; actual.effects[slot].params = []; return true; },
+        setBlockParam: async (slot, p) => {
+          tick(); log.push(['fxParam', slot, p.name, p.value]);
+          if (failParam && failParam === slot + ':' + p.name) return false;
+          actual.effects[slot].params.push({ name: p.name, value: p.value });
+          return true;
+        },
+        markBlockParamsKnown: () => {},
+        setTempo: async (bpm) => { tick(); log.push(['tempo', bpm]); actual.tempo = bpm; return true; },
+        setExpression: async (e) => {
+          tick(); log.push(['exp', Object.keys(e.sweeps).length, Object.keys(e.switches).length]);
+          actual.expression = { fresh: true, sweeps: e.sweeps, switches: e.switches };
+          return true;
+        },
+        readBack: async () => { if (mutateReadBack) mutateReadBack(actual); return { ok: true, actual }; },
         markUnsaved: () => { markedUnsaved = true; },
       };
+      return { env, log, actual, state: () => ({ fileBusyDuringWrites, markedUnsaved, busy }) };
     };
 
-    const res = await IO.applyImportPlan({ plan, env: makeEnv() });
-    check('round-trip applyImportPlan succeeds with 0 diffs, 0 failed, fileBusy held during writes, marked unsaved, never saves',
-      res.ok && res.diffs.length === 0 && res.failed.length === 0 && fileBusyDuringWrites && markedUnsaved && !saveCalled && !offParamReadCalled,
-      { ok: res.ok, diffs: res.diffs, failed: res.failed, fileBusyDuringWrites, markedUnsaved });
-    check('switched-off post2 (Analog Delay) had its model + Mix=28 written and ended OFF',
-      log.some((e) => e[0] === 'fxModel' && e[1] === 'post2' && e[2] === 'Analog Delay')
-      && log.some((e) => e[0] === 'fxParam' && e[1] === 'post2' && e[2] === 'Mix' && e[3] === 28)
-      && mockActual.effects.post2.on === false);
-    check('cab mic + position preserved on read-back (Ribbon 160, pos 4)',
-      mockActual.cab.name === '412 V30' && mockActual.cab.mic === 'Ribbon 160' && mockActual.cab.position === 4);
+    // Finding 1 (P0): default live-edit import does NOT mutate persistent shared cab slot mic!
+    {
+      const m = makeMock();
+      const res = await IO.applyImportPlan({ plan, env: m.env });
+      check('default live-edit import skips persistent shared cab mic write, reports it in skipped, reports null-FX firmware limitation, 0 diffs, marked unsaved',
+        res.ok && res.diffs.length === 0 && res.failed.length === 0
+        && !m.log.some((e) => e[0] === 'cabMic')
+        && res.skipped.some((s) => /Cab microphone.*shared slot 3.*not changed/i.test(s))
+        && res.skipped.some((s) => /pre2.*cannot clear.*Utility Gate/i.test(s))
+        && m.state().fileBusyDuringWrites && m.state().markedUnsaved,
+        { diffs: res.diffs, failed: res.failed, skipped: res.skipped });
+      check('switched-off post2 (Analog Delay) had its model + Mix=28 written and ended OFF',
+        m.log.some((e) => e[0] === 'fxModel' && e[1] === 'post2' && e[2] === 'Analog Delay')
+        && m.log.some((e) => e[0] === 'fxParam' && e[1] === 'post2' && e[2] === 'Mix' && e[3] === 28)
+        && m.actual.effects.post2.on === false);
+    }
 
-    // Read-back diff detection: pedal refused a model and kept a different amp gain
-    const resDiff = await IO.applyImportPlan({
-      plan,
-      env: makeEnv({ mutateReadBack: (a) => { a.amp.gain = 10; a.effects.post3.model = 'Room'; } }),
-    });
-    check('read-back diff detection reports mismatched amp gain and refused FX model',
-      resDiff.ok && resDiff.diffs.some((d) => /Amp gain/.test(d)) && resDiff.diffs.some((d) => /post3/.test(d)),
-      resDiff.diffs);
+    // Finding 1 (P0): opt-in applyCabMic=true with failed setCabSlot or unconfirmed confirmCabSlot sends ZERO cabMic writes!
+    {
+      const mFail = makeMock({ failCabSlot: true });
+      const rFail = await IO.applyImportPlan({ plan, options: { applyCabMic: true }, env: mFail.env });
+      check('failed cab-slot select sends ZERO cabMic writes even with applyCabMic=true',
+        !mFail.log.some((e) => e[0] === 'cabMic')
+        && rFail.failed.some((f) => /Cab slot 3/.test(f))
+        && rFail.skipped.some((s) => /selecting cab slot 3 failed/i.test(s)),
+        { failed: rFail.failed, skipped: rFail.skipped });
 
-    // Preset switch before first write stops immediately with 0 writes
-    log.length = 0; markedUnsaved = false;
-    const resPreSwitch = await IO.applyImportPlan({ plan, env: makeEnv({ lockAfter: 0, lockReason: 'preset-switched' }) });
-    check('preset switch before first write stops immediately with 0 writes sent',
-      !resPreSwitch.ok && resPreSwitch.aborted === 'preset-switched' && log.length === 0 && !markedUnsaved && !busy,
-      { aborted: resPreSwitch.aborted, writes: log.length, busy });
+      const mUnconf = makeMock({ confirmCab: false });
+      const rUnconf = await IO.applyImportPlan({ plan, options: { applyCabMic: true }, env: mUnconf.env });
+      check('unconfirmed cab-slot select sends ZERO cabMic writes even with applyCabMic=true',
+        !mUnconf.log.some((e) => e[0] === 'cabMic')
+        && rUnconf.skipped.some((s) => /could not be confirmed/i.test(s)),
+        { skipped: rUnconf.skipped });
 
-    // Preset switch mid-import stops immediately
-    log.length = 0; markedUnsaved = false;
-    const resSwitched = await IO.applyImportPlan({ plan, env: makeEnv({ lockAfter: 3, lockReason: 'preset-switched' }) });
-    check('preset switch mid-import stops immediately (at most 3 writes), does not mark unsaved, reports remaining',
-      !resSwitched.ok && resSwitched.aborted === 'preset-switched' && log.length === 3 && resSwitched.remaining.length > 0 && !markedUnsaved && !busy,
-      { aborted: resSwitched.aborted, writes: log.length, remaining: resSwitched.remaining.length, busy });
+      const mOptIn = makeMock({ confirmCab: true });
+      const rOptIn = await IO.applyImportPlan({ plan, options: { applyCabMic: true }, env: mOptIn.env });
+      check('opt-in applyCabMic=true with confirmed cab slot writes cabMic and preserves Ribbon 160 pos 4 on read-back',
+        rOptIn.ok && rOptIn.diffs.length === 0
+        && mOptIn.log.some((e) => e[0] === 'confirmCab' && e[1] === 3)
+        && mOptIn.log.some((e) => e[0] === 'cabMic' && e[1] === 'Ribbon 160' && e[2] === 4)
+        && mOptIn.actual.cab.mic === 'Ribbon 160' && mOptIn.actual.cab.position === 4,
+        { diffs: rOptIn.diffs });
+    }
 
-    // Disconnect mid-import stops immediately
-    log.length = 0; markedUnsaved = false;
-    const resDisc = await IO.applyImportPlan({ plan, env: makeEnv({ lockAfter: 2, lockReason: 'disconnected' }) });
-    check('disconnect mid-import stops immediately (at most 2 writes), clears fileBusy',
-      !resDisc.ok && resDisc.aborted === 'disconnected' && log.length === 2 && !busy,
-      { aborted: resDisc.aborted, writes: log.length, busy });
+    // Finding 3 (P1): dropped FX write -> failed (not applied); missing mic/pos, short FX array, unread ON FX, missing cab tone, absent expression -> ALL reported in diffs!
+    {
+      const mDrop = makeMock({ failParam: 'pre1:Tone' });
+      const rDrop = await IO.applyImportPlan({ plan, env: mDrop.env });
+      check('dropped FX param write is recorded in failed (not applied) and reported on read-back',
+        rDrop.failed.includes('pre1 Green 808 Tone')
+        && !rDrop.applied.includes('pre1 Green 808 Tone')
+        && rDrop.diffs.some((d) => /pre1.*Tone.*missing/i.test(d)),
+        { failed: rDrop.failed, diffs: rDrop.diffs });
+
+      const mPartial = makeMock({
+        mutateReadBack: (a) => {
+          a.cab.micVerified = false;
+          a.cab.toneKnown = false;
+          a.effects.pre1.params = a.effects.pre1.params.slice(0, 1);   // short array!
+          a.effects.post3.paramsFresh = false;                         // unread ON FX!
+          a.expression = { fresh: false, sweeps: {}, switches: {} };   // absent expression reply!
+        },
+      });
+      const rPartial = await IO.applyImportPlan({ plan, options: { applyCabMic: true }, env: mPartial.env });
+      check('missing mic/pos, unverified cab tone, short FX param array, unread ON FX, and absent expression reply are ALL reported explicitly in diffs',
+        rPartial.diffs.some((d) => /Cab microphone could not be verified/.test(d))
+        && rPartial.diffs.some((d) => /Cab mic position could not be verified/.test(d))
+        && rPartial.diffs.some((d) => /Cab level and filters could not be verified/.test(d))
+        && rPartial.diffs.some((d) => /pre1.*incomplete/.test(d))
+        && rPartial.diffs.some((d) => /post3.*no fresh reply/.test(d))
+        && rPartial.diffs.some((d) => /Expression assignments could not be verified/.test(d)),
+        rPartial.diffs);
+    }
+
+    // Finding 4 (P1): bypassed capture & bypassed cab execute select-then-bypass cleanly!
+    {
+      const pBypass = JSON.parse(exp.json).preset;
+      pBypass.capture.on = false; pBypass.cab.on = false;
+      const bypassPlan = IO.planImport({ preset: pBypass, pedal, effects });
+      const mBy = makeMock();
+      const rBy = await IO.applyImportPlan({ plan: bypassPlan, env: mBy.env });
+      const capSlots = mBy.log.filter((e) => e[0] === 'capSlot').map((e) => e[1]);
+      const cabSlots = mBy.log.filter((e) => e[0] === 'cabSlot').map((e) => e[1]);
+      check('bypassed capture & cab apply referenced slot then bypass (4->0, 3->0) without mutating shared mic',
+        rBy.ok && JSON.stringify(capSlots) === '[4,0]' && JSON.stringify(cabSlots) === '[3,0]'
+        && !mBy.log.some((e) => e[0] === 'cabMic'),
+        { capSlots, cabSlots, diffs: rBy.diffs });
+    }
+
+    // Preset switch before first write, mid-import, and disconnect mid-import
+    {
+      const m0 = makeMock({ lockAfter: 0, lockReason: 'preset-switched' });
+      const r0 = await IO.applyImportPlan({ plan, env: m0.env });
+      check('preset switch before first write stops immediately with 0 writes sent',
+        !r0.ok && r0.aborted === 'preset-switched' && m0.log.length === 0 && !m0.state().markedUnsaved && !m0.state().busy);
+
+      const m3 = makeMock({ lockAfter: 3, lockReason: 'preset-switched' });
+      const r3 = await IO.applyImportPlan({ plan, env: m3.env });
+      check('preset switch mid-import stops immediately (at most 3 writes), does not mark unsaved, reports remaining',
+        !r3.ok && r3.aborted === 'preset-switched' && m3.log.length === 3 && r3.remaining.length > 0 && !m3.state().markedUnsaved && !m3.state().busy);
+
+      const mDisc = makeMock({ lockAfter: 2, lockReason: 'disconnected' });
+      const rDisc = await IO.applyImportPlan({ plan, env: mDisc.env });
+      check('disconnect mid-import stops immediately (at most 2 writes), clears fileBusy',
+        !rDisc.ok && rDisc.aborted === 'disconnected' && mDisc.log.length === 2 && !mDisc.state().busy);
+    }
   }
 
   console.log(`\n${passed}/${passed + failed} passed`);

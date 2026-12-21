@@ -71,20 +71,25 @@
   // then, `raw` the byte, and the knob only rests at the nearer end. Every write to the amount goes through here, so
   // the percentage of an earlier preset can't stay behind.
   const GATE_RAW_MIN = 108, GATE_RAW_MAX = 208;
+  let gateExactRaw = null;
   const gate = {
     get percent() { return state.gate.outside ? null : Number(state.gate.params[0].value); },
     get raw() { return state.gate.outside ? state.gate.outside.raw : Math.round(Number(state.gate.params[0].value)) + GATE_RAW_MIN; },
+    get exactRaw() { return gateExactRaw; },
+    get rawRounded() { return gateExactRaw !== null && Math.abs(gateExactRaw - Math.round(gateExactRaw)) > 1e-3; },
     // What the pedal reported: a byte, or null when it could not be read. True when the amount changed.
-    setRaw(raw) {
+    setRaw(raw, exact = raw) {
+      gateExactRaw = exact === null || exact === undefined ? null : Number(exact);
       const known = raw !== null && raw >= GATE_RAW_MIN && raw <= GATE_RAW_MAX;
-      if (known) return gate.setPercent(raw - GATE_RAW_MIN);
+      if (known) return gate.setPercent(raw - GATE_RAW_MIN, gateExactRaw);
       if (state.gate.outside && state.gate.outside.raw === raw) return false;
       state.gate.outside = { raw };
       state.gate.params[0].value = raw !== null && raw > GATE_RAW_MAX ? 100 : 0;
       return true;
     },
     // An amount this editor chose (or the expression pedal's position in its assigned range), 0–100 %.
-    setPercent(value) {
+    setPercent(value, exact = Math.round(Number(value)) + GATE_RAW_MIN) {
+      gateExactRaw = exact === null || exact === undefined ? null : Number(exact);
       if (!state.gate.outside && state.gate.params[0].value === value) return false;
       state.gate.outside = null;
       state.gate.params[0].value = value;
@@ -96,7 +101,9 @@
       const entry = field(fields, 53);
       if (!entry) return gate.setRaw(Object.keys(fields).some(n => Number(n) > 53) ? 0 : null);
       const v = fixed32(entry);
-      return gate.setRaw(v === null ? null : Math.round(v * 255));
+      if (v === null) return gate.setRaw(null, null);
+      const scaled = v * 255;
+      return gate.setRaw(Math.round(scaled), scaled);
     },
   };
 
@@ -549,7 +556,10 @@
   const coreParseExp = window.parseExpAssignments;
   window.parseExpAssignments = function () {
     const result = coreParseExp.apply(this, arguments);
-    if (expressionLoaded()) edits.seen((key) => key === 'expression', askedAt[EXPRESSION_READ]);
+    if (expressionLoaded()) {
+      state.exp.freshAt = Date.now();
+      edits.seen((key) => key === 'expression', askedAt[EXPRESSION_READ]);
+    }
     reapplyExpression();
     return result;
   };
@@ -558,7 +568,10 @@
   window.handleFXParamRefreshResponse = function () {
     const key = state.pendingParamBlock, cfg = key && blockSlotConfig[key];
     const result = coreParamReply.apply(this, arguments);
-    if (cfg && state.blocks[key].paramsLoaded && !state.blocks[key].paramsFromCache) edits.seen((k) => k.startsWith('param:' + cfg.modelSlot + ':'), askedAt[PARAM_READ]);
+    if (cfg && state.blocks[key].paramsLoaded && !state.blocks[key].paramsFromCache) {
+      state.blocks[key].paramsFreshAt = Date.now();
+      edits.seen((k) => k.startsWith('param:' + cfg.modelSlot + ':'), askedAt[PARAM_READ]);
+    }
     return result;
   };
 

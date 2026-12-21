@@ -648,6 +648,8 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 .preset-io-choice { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--raised); }
 .preset-io-choice p { margin: 0 0 8px; font-size: 13px; color: var(--warn); }
 .preset-io-choice select { width: 100%; }
+.preset-io-opt { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--raised); font-size: 13px; line-height: 1.4; cursor: pointer; }
+.preset-io-opt input { margin-top: 2px; flex: none; }
 
 /* ---- tuner */
 .tuner { position: fixed; inset: 0; z-index: 45; display: flex; align-items: center; justify-content: center; background: #0008; }

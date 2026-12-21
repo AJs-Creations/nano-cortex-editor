@@ -4090,7 +4090,7 @@
   // the values of the cabs in its slots.)
   const CAB_PARAMS = { 0x2D: 'level', 0x35: 'highPass', 0x3D: 'lowPass' };   // in a type-94 write
   const cabTone = {
-    token: null, at: '', values: new Set(), asked: [], off: false, parsing: false,
+    token: null, at: '', values: new Set(), asked: [], off: false, parsing: false, freshAt: 0,
     place: () => [NanoLive.presetToken(), state.cabIR.fromLibrary ? 'library' : activeIRSlot(), String(state.currentIR.shortName || '').trim().toLowerCase()].join('|'),
     current: () => cabTone.token !== null && cabTone.token === NanoLive.presetToken() && (!state.cabIR.on || cabTone.at === cabTone.place()),
     known: (value) => Boolean((ui.demo && !state.cabIR.fromLibrary) || (cabTone.current() && cabTone.values.has(value))),
@@ -4103,7 +4103,7 @@
       cabTone.parsing = false;
       for (const a of cabTone.asked) if (a.parsing) Object.assign(a, { parsing: false, place: NanoLive.presetSettled() ? cabTone.place() : null });
     },
-    forget() { cabTone.token = null; cabTone.values.clear(); },
+    forget() { cabTone.token = null; cabTone.values.clear(); cabTone.freshAt = 0; },
     note(values) {
       if (!cabTone.current()) { cabTone.token = NanoLive.presetToken(); cabTone.at = cabTone.place(); cabTone.values = new Set(); }
       for (const v of values) cabTone.values.add(v);
@@ -4117,7 +4117,7 @@
     const { levelDb, highPassHz, lowPassHz } = state.cabIR;
     if (asked && asked.place === cabTone.place()) {
       const result = coreCabReply.apply(this, arguments);
-      if (state.cabIR.paramsLoaded) { cabTone.note(Object.values(CAB_PARAMS)); NanoLive.edits.seen(key => /^cab:/.test(key), asked.at); render(); }
+      if (state.cabIR.paramsLoaded) { cabTone.freshAt = Date.now(); cabTone.note(Object.values(CAB_PARAMS)); NanoLive.edits.seen(key => /^cab:/.test(key), asked.at); render(); }
       return result;
     }
     const result = coreCabReply.apply(this, arguments);   // another cab's: only its list of mics is of use
@@ -6910,22 +6910,41 @@
     return '';
   }
 
-  function snapshotActualForReadBack() {
+  function snapshotActualForReadBack({ readStartedAt = 0 } = {}) {
     const effects = {};
     for (const slot of NanoPresetIO.SLOTS) {
       const b = state.blocks[slot];
-      const paramsKnown = Boolean(
-        ui.demo
-        || (b.paramsLoaded && !b.paramsFromCache)
-        || (b.importedModel === b.model && b.importedPreset === state.selectedPreset)
-      );
+      const on = actualStageEnabled(slot);
+      // Require a fresh pedal param reply for ON effects (never verify optimistic local writes against themselves!).
+      const paramsFresh = ui.demo
+        ? Boolean(!demo.hooks.dropFxReply && on)
+        : Boolean(b.paramsFreshAt >= readStartedAt && b.paramsLoaded && !b.paramsFromCache);
       effects[slot] = {
         model: b.model,
-        on: actualStageEnabled(slot),
-        paramsKnown,
+        on,
+        paramsFresh,
         params: (b.params || []).map((p) => ({ name: p.name, value: p.value })),
       };
     }
+    const expFresh = Boolean(state.exp && state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset);
+    const sweeps = {};
+    const switches = {};
+    if (expFresh) {
+      for (const [coreKey] of NanoPresetIO.SWEEP_KEYS) {
+        const r = state.exp.ranges && state.exp.ranges[coreKey];
+        if (r && r.on) sweeps[coreKey] = { heelRaw: rawOfPct(r.min), toeRaw: rawOfPct(r.max), inverted: Boolean(r.inverted) };
+      }
+      for (const k of NanoPresetIO.SWITCH_KEYS) {
+        const sw = state.exp.bypass && state.exp.bypass[k];
+        if (sw && sw.on) switches[k] = { mode: sw.mode, inverted: Boolean(sw.inverted), delayMs: Math.round(Number(sw.delay) || 0), latch: Boolean(sw.latch) };
+      }
+    }
+    const cabToneFresh = ui.demo
+      ? Boolean(!state.cabIR.fromLibrary && !demo.hooks.dropCabReply)
+      : Boolean(cabTone.freshAt >= readStartedAt && cabTone.allKnown());
+    const cabMicVerified = ui.demo
+      ? Boolean(!demo.hooks.dropCabMic && state.cabIR.mic && Number(state.cabIR.position) >= 1)
+      : Boolean(state.cabIR.micFromState && state.cabIR.mic && Number(state.cabIR.position) >= 1);
     return {
       gate: { on: actualStageEnabled('gate'), raw: NanoLive.gate.raw },
       amp: { ...state.amp },
@@ -6939,26 +6958,35 @@
         name: state.currentIR.shortName || (activeIRSlot() ? state.irNames.get(activeIRSlot()) : '') || '',
         mic: state.cabIR.mic || '',
         position: Number(state.cabIR.position) || 0,
-        toneKnown: cabTone.allKnown(),
+        micVerified: cabMicVerified,
+        toneKnown: cabToneFresh,
         levelDb: state.cabIR.levelDb,
         highPassHz: state.cabIR.highPassHz,
         lowPassHz: state.cabIR.lowPassHz,
       },
       effects,
       tempo: state.presetTempo,
+      expression: { fresh: expFresh, sweeps, switches },
     };
   }
 
+  // Runs a write function while tracking every writeC304 call it triggers; returns false if any write failed or was dropped.
+  async function runTrackedWrite(fn, { allowNoop = false } = {}) {
+    const done = trackEditWrites();
+    let result, writes;
+    try { result = await fn(); } catch { result = false; } finally { writes = await done(); }
+    if (result === false) return false;
+    if (!writes.every(Boolean)) return false;
+    if (!writes.length && !allowNoop && result !== true) return false;
+    return true;
+  }
+
   async function doExportPreset() {
+    // Synchronously check busy/connection and claim ownership + pin target BEFORE the first await!
     const busyWhy = presetIOBusyReason();
-    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy }; }
-    const unread = await refuseStart();
-    if (unread) return { ok: false, error: unread };
-    if (!NanoLive.presetSettled()) {
-      const why = presetUnread();
-      toast(why);
-      return { ok: false, error: why };
-    }
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
     if (NanoLive.edits.pending() || gattWriteQueue.length || gattWritePumpRunning) {
       const why = 'Wait a moment while edits finish syncing to the pedal before exporting.';
       toast(why);
@@ -6966,9 +6994,20 @@
     }
 
     const link = ui.links, sound = currentSound();
+    const pinnedName = storedName(sound.n), pinnedEmpty = presetEmpty(sound.n);
     ui.presetIOBusy = true;
     renderHead();
     try {
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      if (!state.connected || link !== ui.links || !stillOn(sound) || !NanoLive.presetSettled()) {
+        const why = !state.connected || link !== ui.links
+          ? 'The connection to the pedal changed before export finished.'
+          : !stillOn(sound) ? 'The pedal switched presets before export finished.' : presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+
       const { checker, effects } = await ensurePresetFormat();
       if (!state.library.loaded) await ensureLibrary();
       if (!state.connected || link !== ui.links || !stillOn(sound) || !NanoLive.presetSettled()) {
@@ -6982,15 +7021,16 @@
       const serialized = NanoPresetIO.serializePreset({
         formatVersion: NanoPresetFormat.VERSION,
         state,
-        presetNumber: state.selectedPreset,
-        presetName: storedName(state.selectedPreset),
-        presetEmpty: presetEmpty(state.selectedPreset),
+        presetNumber: sound.n,
+        presetName: pinnedName,
+        presetEmpty: pinnedEmpty,
         activeCaptureSlot: activeCaptureSlot(),
         activeIRSlot: activeIRSlot(),
         selectedIRIsFactory: selectedIRIsFactory(),
         cabToneKnown: cabTone.known,
         gateRaw: NanoLive.gate.raw,
         gatePercent: NanoLive.gate.percent,
+        gateExactRaw: NanoLive.gate.exactRaw,
         appVersion: LINKS.version || null,
         isDemo: ui.demo,
         effects,
@@ -7008,8 +7048,10 @@
         await modal({ title: 'Could not export preset', body: saved.error || 'The file could not be written.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
         return { ok: false, error: saved.error || 'write failed' };
       }
-      log('Exported preset ' + state.selectedPreset + ' “' + serialized.suggestedName + '” to ' + saved.name);
-      toast('Exported “' + serialized.suggestedName + '” to ' + saved.name);
+      log('Exported preset ' + sound.n + ' “' + serialized.suggestedName + '” to ' + saved.name
+        + (serialized.notices.length ? ' (' + serialized.notices.join(' ') + ')' : ''));
+      toast('Exported “' + serialized.suggestedName + '” to ' + saved.name
+        + (serialized.notices.length ? ' — ' + serialized.notices[0] : ''));
       return { ok: true, name: saved.name, suggestedName: serialized.suggestedName, notices: serialized.notices };
     } catch (err) {
       log('ERROR: export preset: ' + err.message);
@@ -7022,140 +7064,150 @@
   }
 
   async function doImportPreset() {
+    // Synchronously check busy/connection and claim import ownership + pin target BEFORE the first await!
     const busyWhy = presetIOBusyReason();
-    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy }; }
-    const unread = await refuseStart();
-    if (unread) return { ok: false, error: unread };
-    if (!NanoLive.presetSettled()) {
-      const why = presetUnread();
-      toast(why);
-      return { ok: false, error: why };
-    }
-    if (!(await stopAnyAudition('importing a preset'))) return { ok: false, error: 'audition active' };
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
 
     const link = ui.links, sound = currentSound();
-    let format;
-    try { format = await ensurePresetFormat(); } catch (err) {
-      await modal({ title: 'Could not import preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, error: err.message };
-    }
-
-    const opened = await presetFileBridge('open', {});
-    if (!opened || opened.canceled) return { canceled: true };
-    if (!opened.ok) {
-      await modal({ title: 'Could not open preset file', body: opened.error || 'The file could not be read.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, error: opened.error || 'open failed' };
-    }
-    if (opened.tooLarge) {
-      const msg = '“' + opened.name + '” is larger than the 256 KB limit for a preset file.';
-      await modal({ title: 'Cannot import preset', body: msg, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, error: msg };
-    }
-
-    const validated = NanoPresetIO.validatePresetFile(opened.bytes, format.checker);
-    if (!validated.ok) {
-      const shown = validated.errors.slice(0, 12);
-      const more = validated.errors.length - shown.length;
-      const content = el('div', { dataset: { fk: 'import-errors' } },
-        el('p', { text: '“' + opened.name + '” is not a valid Nano Cortex preset file, so nothing was sent to the pedal:' }),
-        el('ul', { class: 'preset-io-list err' },
-          ...shown.map((e) => el('li', { text: (e.path ? e.path + ': ' : '') + e.message })),
-          more > 0 ? el('li', { text: '… and ' + more + ' more problem' + (more === 1 ? '' : 's') + '.' }) : null));
-      await modal({ title: 'Cannot import preset', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, errors: validated.errors };
-    }
-
-    if (!state.library.loaded) await ensureLibrary();
-    if (!state.connected || link !== ui.links || !stillOn(sound)) {
-      const why = !state.connected || link !== ui.links
-        ? 'The connection to the pedal was lost before import started.'
-        : 'The pedal switched to another preset before import started, so nothing was sent.';
-      toast(why);
-      return { ok: false, error: why };
-    }
-
-    const pedalSnapshot = {
-      captureSlots: state.captureNames,
-      cabSlots: state.irNames,
-      libraryFactory: state.library.factory || [],
-      libraryUser: state.library.user || [],
-      irFactory: state.library.irFactory || [],
-      irUser: state.library.irUser || [],
-      currentCapture: state.currentCapture,
-      activeCaptureSlot: activeCaptureSlot(),
-      currentCab: {
-        slot: activeIRSlot(),
-        name: state.currentIR.shortName || '',
-        mic: state.cabIR.mic || '',
-        position: Number(state.cabIR.position) || 0,
-      },
-      micsByCab: state.cabIR.micsByCab || {},
-      tempoLocked: Boolean(tempo23() && scr.extClock),
-      tempoRange: tempo23() ? { min: METRO_BPM[0], max: METRO_BPM[1], decimals: true } : { min: 30, max: 300, decimals: false },
-    };
-
-    const plan = NanoPresetIO.planImport({
-      preset: validated.preset,
-      pedal: pedalSnapshot,
-      effects: format.effects,
-      formatWarnings: validated.warnings,
-    });
-
-    // Confirmation summary before writing a single byte (FORMAT.md §Checks step 5)
-    let capChoiceEl = null, cabChoiceEl = null;
-    const bodyNodes = [
-      el('p', {
-        text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + presetName(sound.n) + '” as unsaved live edits. Nothing is saved to the pedal until you choose Save or Save as.',
-      }),
-    ];
-    if (isDirtyNow()) {
-      bodyNodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
-    }
-    if (plan.capture.action === 'missing') {
-      capChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-capture-choice' }, 'aria-label': 'Missing capture handling' },
-        el('option', { value: 'keep', text: 'Keep current capture' }),
-        el('option', { value: 'bypass', text: 'Switch capture off' }));
-      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-capture' } },
-        el('p', { text: plan.capture.message }), capChoiceEl));
-    }
-    if (plan.cab.action === 'missing') {
-      cabChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-cab-choice' }, 'aria-label': 'Missing cab handling' },
-        el('option', { value: 'keep', text: 'Keep current cab / IR' }),
-        el('option', { value: 'bypass', text: 'Switch cab / IR off' }));
-      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
-        el('p', { text: plan.cab.message }), cabChoiceEl));
-    }
-    const allNotes = [...plan.warnings, ...plan.skipped];
-    if (allNotes.length) {
-      bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
-        el('h4', { text: 'Notes & warnings' }),
-        el('ul', { class: 'preset-io-list warn' }, ...allNotes.map((w) => el('li', { text: w })))));
-    }
-
-    const choice = await modal({
-      title: 'Import “' + plan.preset.name + '”?',
-      wide: true,
-      content: el('div', { dataset: { fk: 'preset-import-modal' } }, ...bodyNodes),
-      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Import as live edits', primary: true }],
-    });
-    if (choice !== 'ok') { render(); return { canceled: true }; }
-
-    const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
-    const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
-
-    if (!state.connected || link !== ui.links || !stillOn(sound)) {
-      const why = !state.connected || link !== ui.links
-        ? 'The connection to the pedal was lost while the dialog was open, so nothing was sent.'
-        : 'The pedal switched to another preset while the dialog was open, so nothing was sent.';
-      toast(why);
-      return { ok: false, error: why };
-    }
-
+    const pinnedLabel = presetName(sound.n);
     ui.presetIOBusy = true;
-    ui.lastAction = 'Importing “' + plan.preset.name + '”…';
-    render();
-    let result;
+    renderHead();
     try {
+      const checkPinned = (phase) => {
+        if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+        if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+        return '';
+      };
+
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      { const err = checkPinned('while waiting for the pedal'); if (err) { toast(err); return { ok: false, error: err }; } }
+      if (!NanoLive.presetSettled()) {
+        const why = presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+      if (!(await stopAnyAudition('importing a preset'))) return { ok: false, error: 'audition active' };
+      { const err = checkPinned('while stopping the preview'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Could not import preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+
+      const opened = await presetFileBridge('open', {});
+      if (!opened || opened.canceled) return { canceled: true };
+      if (!opened.ok) {
+        await modal({ title: 'Could not open preset file', body: opened.error || 'The file could not be read.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: opened.error || 'open failed' };
+      }
+      if (opened.tooLarge) {
+        const msg = '“' + opened.name + '” is larger than the 256 KB limit for a preset file.';
+        await modal({ title: 'Cannot import preset', body: msg, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: msg };
+      }
+
+      const validated = NanoPresetIO.validatePresetFile(opened.bytes, format.checker);
+      if (!validated.ok) {
+        const shown = validated.errors.slice(0, 12);
+        const more = validated.errors.length - shown.length;
+        const content = el('div', { dataset: { fk: 'import-errors' } },
+          el('p', { text: '“' + opened.name + '” is not a valid Nano Cortex preset file, so nothing was sent to the pedal:' }),
+          el('ul', { class: 'preset-io-list err' },
+            ...shown.map((e) => el('li', { text: (e.path ? e.path + ': ' : '') + e.message })),
+            more > 0 ? el('li', { text: '… and ' + more + ' more problem' + (more === 1 ? '' : 's') + '.' }) : null));
+        await modal({ title: 'Cannot import preset', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, errors: validated.errors };
+      }
+
+      if (!state.library.loaded) await ensureLibrary();
+      { const err = checkPinned('before import started'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      const pedalSnapshot = {
+        captureSlots: state.captureNames,
+        cabSlots: state.irNames,
+        libraryFactory: state.library.factory || [],
+        libraryUser: state.library.user || [],
+        irFactory: state.library.irFactory || [],
+        irUser: state.library.irUser || [],
+        currentCapture: state.currentCapture,
+        activeCaptureSlot: activeCaptureSlot(),
+        currentCab: {
+          slot: activeIRSlot(),
+          name: state.currentIR.shortName || '',
+          mic: state.cabIR.mic || '',
+          position: Number(state.cabIR.position) || 0,
+        },
+        currentEffects: Object.fromEntries(NanoPresetIO.SLOTS.map((s) => [s, { model: state.blocks[s].model, on: actualStageEnabled(s) }])),
+        micsByCab: state.cabIR.micsByCab || {},
+        tempoLocked: Boolean(tempo23() && scr.extClock),
+        tempoRange: tempo23() ? { min: METRO_BPM[0], max: METRO_BPM[1], decimals: true } : { min: 30, max: 300, decimals: false },
+      };
+
+      const plan = NanoPresetIO.planImport({
+        preset: validated.preset,
+        pedal: pedalSnapshot,
+        effects: format.effects,
+        formatWarnings: validated.warnings,
+      });
+
+      // Confirmation summary before writing a single byte (FORMAT.md §Checks step 5)
+      let capChoiceEl = null, cabChoiceEl = null, applyMicEl = null;
+      const bodyNodes = [
+        el('p', {
+          text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. Nothing is saved to the pedal until you choose Save or Save as.',
+        }),
+      ];
+      if (isDirtyNow()) {
+        bodyNodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
+      }
+      if (plan.capture.action === 'missing') {
+        capChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-capture-choice' }, 'aria-label': 'Missing capture handling' },
+          el('option', { value: 'keep', text: 'Keep current capture' }),
+          el('option', { value: 'bypass', text: 'Switch capture off' }));
+        bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-capture' } },
+          el('p', { text: plan.capture.message }), capChoiceEl));
+      }
+      if (plan.cab.action === 'missing') {
+        cabChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-cab-choice' }, 'aria-label': 'Missing cab handling' },
+          el('option', { value: 'keep', text: 'Keep current cab / IR' }),
+          el('option', { value: 'bypass', text: 'Switch cab / IR off' }));
+        bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
+          el('p', { text: plan.cab.message }), cabChoiceEl));
+      }
+      if (plan.cab.micChange) {
+        const mc = plan.cab.micChange;
+        applyMicEl = el('input', { type: 'checkbox', dataset: { fk: 'import-apply-cab-mic' } });
+        bodyNodes.push(el('label', { class: 'preset-io-opt' },
+          applyMicEl,
+          el('span', { text: 'Also update persistent cab slot ' + mc.slot + ' (“' + mc.cabName + '”) microphone to ' + mc.mic + ', position ' + mc.position + ' (changes slot ' + mc.slot + ' for every preset using it)' })));
+      }
+      const allNotes = [...plan.warnings, ...plan.skipped];
+      if (allNotes.length) {
+        bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
+          el('h4', { text: 'Notes & warnings' }),
+          el('ul', { class: 'preset-io-list warn' }, ...allNotes.map((w) => el('li', { text: w })))));
+      }
+
+      const choice = await modal({
+        title: 'Import “' + plan.preset.name + '”?',
+        wide: true,
+        content: el('div', { dataset: { fk: 'preset-import-modal' } }, ...bodyNodes),
+        buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Import as live edits', primary: true }],
+      });
+      if (choice !== 'ok') return { canceled: true };
+
+      const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
+      const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
+      const applyCabMic = Boolean(applyMicEl && applyMicEl.checked);
+
+      { const err = checkPinned('while the dialog was open'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      ui.lastAction = 'Importing “' + plan.preset.name + '”…';
+      render();
       const pause = (ms) => new Promise((r) => setTimeout(r, ms));
       const env = {
         isLocked() {
@@ -7165,66 +7217,88 @@
         },
         setFileBusy(on) { state.fileBusy = Boolean(on); },
         async setGate(on, raw) {
-          const okOn = await setStageOn('gate', on);
-          if (okOn === false || env.isLocked()) return false;
+          const okOn = await runTrackedWrite(() => setStageOn('gate', on), { allowNoop: true });
+          if (!okOn || env.isLocked()) return false;
           if (raw >= 108 && raw <= 208) {
             const pct = raw - 108;
             NanoLive.gate.setPercent(pct);
             noteExpressionLocalOverride('gate', 'range', pct);
-            return setGateReduction(pct);
+            return runTrackedWrite(() => setGateReduction(pct));
           }
           NanoLive.gate.setRaw(raw);
           const encodedBytes = encodeVarint(clamp(Math.round(raw), 0, 255));
           const payload = new Uint8Array([0x00, 0xC0, 0x18, 0x0B, 0x20, ...encodedBytes, 0x28, 0x00, 0x1A, 0x00, 0x00, 0x00]);
           payload[0] = payload.length - 2;
-          return writeC304('Gate reduction raw ' + raw, payload, 'gate-reduction');
+          return runTrackedWrite(() => writeC304('Gate reduction raw ' + raw, payload, 'gate-reduction'));
         },
         setAmp(k, raw) {
           state.amp[k] = raw;
           noteExpressionLocalOverride(k, 'range', raw);
-          return setAmpKnob(k, raw);
+          return runTrackedWrite(() => setAmpKnob(k, raw));
         },
-        setCaptureSlot(slot) {
-          if (slot === 0) return setStageOn('capture', false);
-          if (state.capture.on && !state.capture.fromLibrary && activeCaptureSlot() === slot) return Promise.resolve(true);
-          return pickCaptureSlot(slot);
+        async setCaptureSlot(slot) {
+          if (slot === 0) return runTrackedWrite(() => setStageOn('capture', false), { allowNoop: true });
+          if (state.capture.on && !state.capture.fromLibrary && activeCaptureSlot() === slot) return true;
+          const prevSlot = activeCaptureSlot(), prevOn = state.capture.on, prevCap = { ...state.currentCapture };
+          const ok = await runTrackedWrite(() => setCapture(slot));
+          if (!ok) {
+            state.capture.on = prevOn; state.capture.selectedSlot = prevSlot; state.currentCapture = prevCap; render();
+            return false;
+          }
+          if (ui.demo) demo.pickCapture(slot);
+          render();
+          return true;
         },
         setCaptureVolume(db) {
           state.captureVolumeDb = db;
           noteExpressionLocalOverride('level', 'range', db);
-          return setCaptureVolumeDb(db);
+          return runTrackedWrite(() => setCaptureVolumeDb(db));
         },
-        setCabSlot(slot) {
-          if (slot === 0) return setStageOn('cab', false);
-          if (state.cabIR.on && !state.cabIR.fromLibrary && activeIRSlot() === slot) return Promise.resolve(true);
-          return pickCabSlot(slot);
+        async setCabSlot(slot) {
+          if (slot === 0) return runTrackedWrite(() => setStageOn('cab', false), { allowNoop: true });
+          if (state.cabIR.on && !state.cabIR.fromLibrary && activeIRSlot() === slot) return true;
+          const prevSlot = activeIRSlot(), prevOn = state.cabIR.on, prevIR = { ...state.currentIR }, prevMic = state.cabIR.mic, prevPos = state.cabIR.position;
+          const ok = await runTrackedWrite(() => selectCabIRSlot(slot));
+          if (!ok) {
+            state.cabIR.on = prevOn; state.cabIR.selectedSlot = prevSlot; state.currentIR = prevIR; state.cabIR.mic = prevMic; state.cabIR.position = prevPos; render();
+            return false;
+          }
+          if (ui.demo) demo.pickIR(slot);
+          render();
+          return true;
+        },
+        async confirmCabSlot(slot, cabName) {
+          await waitUntil(() => env.isLocked() || (gattWriteQueue.length === 0 && !gattWritePumpRunning), 3000);
+          if (env.isLocked()) return false;
+          await waitUntil(() => env.isLocked() || state.stateMode === 'idle', 2000);
+          if (env.isLocked()) return false;
+          const beforeReads = NanoLive.stateReads;
+          const ok = await NanoLive.readCurrentState(3000);
+          if (!ok || NanoLive.stateReads <= beforeReads || env.isLocked()) return false;
+          return Boolean(actualStageEnabled('cab') && activeIRSlot() === slot && sameName(state.currentIR.shortName, cabName));
         },
         async setCabMic(mic, position) {
-          return setCabIRMicPosition(mic, position);
+          return runTrackedWrite(() => setCabIRMicPosition(mic, position));
         },
         async setCabTone(tone) {
-          const a = await setCabIRLevelDb(tone.levelDb);
-          if (a === false || env.isLocked()) return false;
-          const b = await setCabIRHighPassHz(tone.highPassHz);
-          if (b === false || env.isLocked()) return false;
-          return setCabIRLowPassHz(tone.lowPassHz);
+          const a = await runTrackedWrite(() => setCabIRLevelDb(tone.levelDb));
+          if (!a || env.isLocked()) return false;
+          const b = await runTrackedWrite(() => setCabIRHighPassHz(tone.highPassHz));
+          if (!b || env.isLocked()) return false;
+          return runTrackedWrite(() => setCabIRLowPassHz(tone.lowPassHz));
         },
         getBlockOn(slot) { return actualStageEnabled(slot); },
-        setBlockOn(slot, on) { return setStageOn(slot, on); },
+        setBlockOn(slot, on) { return runTrackedWrite(() => setStageOn(slot, on), { allowNoop: true }); },
         async clearBlock(slot) {
           const b = state.blocks[slot];
           if (!b) return true;
-          delete b.unknownId;
-          b.model = 'None';
-          b.params = [];
-          b.paramsLoaded = false;
-          b.paramsFromCache = false;
-          if (b.on || stageEnabled(slot)) return setStageOn(slot, false);
+          // Switch off on the pedal honestly without fabricating empty model state if firmware keeps the previous model.
+          if (b.on || stageEnabled(slot)) return runTrackedWrite(() => setStageOn(slot, false), { allowNoop: true });
           return true;
         },
         setBlockModel(slot, modelName) {
           // readBack = false: NEVER ask the pedal for parameters during import (especially for switched-off blocks!).
-          return setFXModel(slot, modelName, false);
+          return runTrackedWrite(() => setFXModel(slot, modelName, false));
         },
         setBlockParam(slot, paramPlan) {
           const b = state.blocks[slot];
@@ -7232,15 +7306,14 @@
           if (!p) return Promise.resolve(false);
           p.value = coerceParamValue(p, paramPlan.value);
           noteExpressionLocalOverride(slot, 'param', p);
-          return setFXParam(slot, p);
+          return runTrackedWrite(() => setFXParam(slot, p));
         },
         markBlockParamsKnown(slot, modelName) {
           const b = state.blocks[slot];
           if (!b) return;
+          // Remember for subsequent exports without faking a fresh pedal read-back reply (paramsFreshAt stays 0).
           b.importedModel = modelName;
           b.importedPreset = state.selectedPreset;
-          b.paramsLoaded = true;
-          b.paramsFromCache = false;
           b.paramsPreset = state.selectedPreset;
           saveCurrentFxParamCache(slot);
         },
@@ -7269,30 +7342,41 @@
           });
           const frame = expSaveFrame();
           if (frame.length - 2 > 255) return false;
-          return writeC304('Save expression assignments (preset ' + state.exp.preset + ')', frame, 'exp-save');
+          return runTrackedWrite(() => writeC304('Save expression assignments (preset ' + state.exp.preset + ')', frame, 'exp-save'));
         },
-        async readBack({ expression }) {
+        async readBack({ expression, expectCabTone, expectOnFxSlots }) {
           await waitUntil(() => env.isLocked() || (gattWriteQueue.length === 0 && !gattWritePumpRunning), 3000);
           await Promise.race([ui.bypassWriteChain, pause(2000)]);
           if (env.isLocked()) return { ok: false, actual: null };
           await pause(350);   // let any slot-select confirmatory state read kick off
           await waitUntil(() => env.isLocked() || state.stateMode === 'idle', 2000);
           if (env.isLocked()) return { ok: false, actual: null };
+
+          const readStartedAt = Date.now();
+          const beforeReads = NanoLive.stateReads;
+          if (!ui.demo) cabTone.forget();
           state.protocol.skipFXModelApply = false;
           const lastAsked = Math.max(0, ...Object.values(typeof modelAsked !== 'undefined' ? modelAsked : {}).map((a) => (a && a.at) || 0));
           while (Date.now() <= lastAsked) await pause(2);
           const ok = await NanoLive.readCurrentState(4000);
+          const gotFreshState = Boolean(ok && NanoLive.stateReads > beforeReads);
           if (env.isLocked()) return { ok: false, actual: null };
-          if (state.cabIR.on && !state.cabIR.fromLibrary && !cabTone.settled()) {
+
+          if (expectCabTone && !ui.demo && cabTone.freshAt < readStartedAt) {
             requestCabIRParamRefresh();
-            await waitUntil(() => env.isLocked() || cabTone.settled(), 1500);
+            await waitUntil(() => env.isLocked() || (cabTone.freshAt >= readStartedAt && cabTone.allKnown()), 1500);
+          }
+          if (expectOnFxSlots && expectOnFxSlots.length && !ui.demo && !env.isLocked()) {
+            await waitUntil(() => env.isLocked() || expectOnFxSlots.every((s) => state.blocks[s].paramsFreshAt >= readStartedAt && state.blocks[s].paramsLoaded && !state.blocks[s].paramsFromCache), 2500);
           }
           if (expression && !env.isLocked()) {
+            state.exp.loaded = false;
+            state.exp.freshAt = 0;
             requestExpAssignments();
-            await waitUntil(() => env.isLocked() || (state.exp.loaded && state.exp.preset === state.selectedPreset), 2000);
+            await waitUntil(() => env.isLocked() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset), 2000);
           }
           render();
-          return { ok, actual: snapshotActualForReadBack() };
+          return { ok: gotFreshState, actual: gotFreshState ? snapshotActualForReadBack({ readStartedAt }) : null };
         },
         markUnsaved() {
           if (state.connected && stillOn(sound)) {
@@ -7302,56 +7386,57 @@
         },
       };
 
-      result = await NanoPresetIO.applyImportPlan({ plan, options: { missingCapture, missingCab }, env });
+      const result = await NanoPresetIO.applyImportPlan({ plan, options: { missingCapture, missingCab, applyCabMic }, env });
+
+      if (!result.ok) {
+        log('Import stopped (' + result.aborted + '): ' + result.message);
+        const content = el('div', { dataset: { fk: 'import-aborted' } },
+          el('p', { text: result.message }),
+          el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. Nothing was saved.' }));
+        await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return result;
+      }
+
+      log('Imported preset “' + result.presetName + '” as unsaved live edits (' + result.applied.length + ' steps'
+        + (result.skipped.length ? ', ' + result.skipped.length + ' skipped' : '')
+        + (result.failed.length ? ', ' + result.failed.length + ' failed' : '')
+        + (result.diffs.length ? ', ' + result.diffs.length + ' read-back diff(s)' : '') + ')');
+
+      if (result.skipped.length || result.failed.length || result.diffs.length) {
+        const sections = [
+          el('p', { text: '“' + result.presetName + '” was applied to Preset ' + sound.n + ' as unsaved live edits. Choose Save, Save as, or Discard when ready.' }),
+        ];
+        if (result.skipped.length) {
+          sections.push(el('div', { class: 'preset-io-section' },
+            el('h4', { text: 'Skipped' }),
+            el('ul', { class: 'preset-io-list warn' }, ...result.skipped.map((s) => el('li', { text: s })))));
+        }
+        if (result.failed.length) {
+          sections.push(el('div', { class: 'preset-io-section' },
+            el('h4', { text: 'Could not apply' }),
+            el('ul', { class: 'preset-io-list err' }, ...result.failed.map((s) => el('li', { text: s })))));
+        }
+        if (result.diffs.length) {
+          sections.push(el('div', { class: 'preset-io-section' },
+            el('h4', { text: 'Differed on read-back' }),
+            el('ul', { class: 'preset-io-list warn' }, ...result.diffs.map((s) => el('li', { text: s })))));
+        }
+        await modal({
+          title: 'Imported “' + result.presetName + '” with notes',
+          wide: true,
+          content: el('div', { dataset: { fk: 'import-report' } }, ...sections),
+          buttons: [{ id: 'ok', label: 'OK', primary: true }],
+        });
+      } else {
+        toast('Imported “' + result.presetName + '” as unsaved edits. Save, Save as, or Discard when ready.');
+      }
+      return result;
     } finally {
       state.fileBusy = false;
       ui.presetIOBusy = false;
       ui.lastAction = '';
       render();
     }
-
-    if (!result.ok) {
-      log('Import stopped (' + result.aborted + '): ' + result.message);
-      const content = el('div', { dataset: { fk: 'import-aborted' } },
-        el('p', { text: result.message }),
-        el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. Nothing was saved.' }));
-      await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return result;
-    }
-
-    log('Imported preset “' + result.presetName + '” as unsaved live edits (' + result.applied.length + ' steps'
-      + (result.skipped.length ? ', ' + result.skipped.length + ' skipped' : '')
-      + (result.diffs.length ? ', ' + result.diffs.length + ' read-back diff(s)' : '') + ')');
-
-    if (result.skipped.length || result.failed.length || result.diffs.length) {
-      const sections = [
-        el('p', { text: '“' + result.presetName + '” was applied to Preset ' + state.selectedPreset + ' as unsaved live edits. Choose Save, Save as, or Discard when ready.' }),
-      ];
-      if (result.skipped.length) {
-        sections.push(el('div', { class: 'preset-io-section' },
-          el('h4', { text: 'Skipped' }),
-          el('ul', { class: 'preset-io-list warn' }, ...result.skipped.map((s) => el('li', { text: s })))));
-      }
-      if (result.failed.length) {
-        sections.push(el('div', { class: 'preset-io-section' },
-          el('h4', { text: 'Could not apply' }),
-          el('ul', { class: 'preset-io-list err' }, ...result.failed.map((s) => el('li', { text: s })))));
-      }
-      if (result.diffs.length) {
-        sections.push(el('div', { class: 'preset-io-section' },
-          el('h4', { text: 'Differed on read-back' }),
-          el('ul', { class: 'preset-io-list warn' }, ...result.diffs.map((s) => el('li', { text: s })))));
-      }
-      await modal({
-        title: 'Imported “' + result.presetName + '” with notes',
-        wide: true,
-        content: el('div', { dataset: { fk: 'import-report' } }, ...sections),
-        buttons: [{ id: 'ok', label: 'OK', primary: true }],
-      });
-    } else {
-      toast('Imported “' + result.presetName + '” as unsaved edits. Save, Save as, or Discard when ready.');
-    }
-    return result;
   }
 
   window.__presetIO = {
@@ -7738,9 +7823,11 @@
       else if (type === 50) { const idx = bytes[5]; presetList[idx] = null; setTimeout(() => { notify(buildFrame([0x08, 0x01], 31)); if (!hooks.dropDeleteReply) notify(buildFrame([0x08, 0x06, 0x18, idx, 0x20, 0x01], 51)); }, hooks.deleteReplyDelay || 0); }   // via onC305, where the delete ack is read
       else if (type === MSG.RetrieveExpAssignmentsRequest) {
         // 60 {1:3 3:index} → 64 {1:1 3:2} (meaning unknown, seen in the trace) and 61 {1:1, records at field − 1}.
-        const n = framePayloadFields(bytes)[3][0].value + 1;
-        reply(buildFrame([0x08, 0x01, 0x18, 0x02], 64));
-        reply(buildFrame([0x08, 0x01, ...expOf(n).flatMap(([k, raw]) => field(k - 1, raw))], MSG.RetrieveExpAssignmentsResponse));
+        if (!hooks.dropExpReply) {
+          const n = framePayloadFields(bytes)[3][0].value + 1;
+          reply(buildFrame([0x08, 0x01, 0x18, 0x02], 64));
+          reply(buildFrame([0x08, 0x01, ...expOf(n).flatMap(([k, raw]) => field(k - 1, raw))], MSG.RetrieveExpAssignmentsResponse));
+        }
       } else if (type === MSG.SaveExpAssignmentsRequest) {
         // 62 replaces the whole set → 63 {1:1 3:1} and 115 dirty (clean again when it matches the saved set).
         const f = framePayloadFields(bytes);
