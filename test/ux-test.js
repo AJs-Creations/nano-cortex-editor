@@ -7871,6 +7871,77 @@ async function run() {
         JSON.stringify({ unconfRes, txUnconf, relinkText: relinkText.slice(0, 120) }));
     }
 
+    // B3b. Astra P0/P1 UI-layer regressions:
+    //      - non-1 nonzero field 16 byte (2) is rejected (reportedMuteOutput === null)
+    //      - mid-write stale type-66 report (before writeValueWithResponse resolves) does NOT confirm Mute ON
+    //      - dropped post-write readback keeps recovery marker & banner (never cleared by stale pre-write OFF!)
+    {
+      const wireMuteCheck = await js(`(async () => {
+        // 1. Feed real type-66 frame with field 16 = 2 (0x80 0x02): must NOT be treated as ON!
+        const nonOneFrame = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x02], 66);
+        window.handleTypedMessage(nonOneFrame);
+        const nonOne = { raw: __dev.reportedMuteOutputRaw, bool: __dev.reportedMuteOutput };
+
+        // 2. Restore clean OFF, then delay Mute ON write and inject a mid-write type-66 ON report before write resolves
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.dropDeviceSettings = true;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            // Emit a stale/mid-write type-66 report with field 16 = 1 BEFORE the write completes!
+            const midWriteFrame = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x01], 66);
+            window.handleTypedMessage(midWriteFrame);
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return origWrite(bytes);
+        };
+        let midRes;
+        try {
+          midRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 0 });
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.dropDeviceSettings = false;
+          __devDemo.store.muteOutput = false;
+          __devDemo.emitSettings();
+        }
+        return { nonOne, midRes };
+      })()`);
+      await settle();
+
+      // 3. Dropped post-write readback during backup aborts with ZERO switches and KEEPS recovery banner/marker!
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await js('__demo.hooks.dropDeviceSettings = true; 0');
+      const mDrop = await mark();
+      const pDrop = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const dropRes = await pDrop;
+      const txDrop = await txSince(mDrop);
+      const dropBannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+      const dropMarkerExists = fs.existsSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'));
+      // Clean up recovery banner & restore demo state
+      await js('__demo.hooks.dropDeviceSettings = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await click('[data-fk="backup-recovery-dismiss"]');
+      await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+
+      check('Astra P0/P1 UI regressions: non-1 field 16 rejected, mid-write stale reply ignored, dropped post-write readback keeps recovery banner',
+        wireMuteCheck.nonOne.raw === 2 && wireMuteCheck.nonOne.bool === null
+        && wireMuteCheck.midRes && wireMuteCheck.midRes.confirmed === false && wireMuteCheck.midRes.fresh === false
+        && wireMuteCheck.midRes.reportedMuteOutput === null
+        && dropRes && !dropRes.ok && dropRes.code === 'mute_unconfirmed' && dropRes.switchedAny === false
+        && !txDrop.some((t) => /Preset change/.test(t))
+        && dropBannerHidden === false && dropMarkerExists === true,
+        JSON.stringify({ wireMuteCheck, dropRes, dropBannerHidden, dropMarkerExists }));
+    }
+
     // B4. Full happy-path muted 64-preset backup:
     //     - preset #3 literally named "Empty" via real FE wire bytes (non-empty entry!) IS backed up
     //     - empty slot #26 has hidden leftovers planted (__demo.store(26)) yet is NEVER loaded and recorded empty

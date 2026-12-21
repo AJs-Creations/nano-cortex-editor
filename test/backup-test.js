@@ -13,7 +13,8 @@ const IO = require('../pro/preset-io');
 const B = require('../pro/backup-restore');
 const { loadFormat } = require('../src/preset-files');
 const {
-  createPresetLibrary, isValidBackupId, BACKUP_FILENAME, MANIFEST_FILENAME, INTERRUPTED_FILENAME, MAX_BACKUP_BYTES,
+  createPresetLibrary, isValidBackupId, spawnFlockHolder,
+  BACKUP_FILENAME, MANIFEST_FILENAME, INTERRUPTED_FILENAME, MAX_BACKUP_BYTES,
 } = require('../src/preset-library');
 const { captureCloudId } = require('../pro/capture-text');
 
@@ -94,8 +95,14 @@ function makeMockBackupEnv({
   names = { 1: 'Clean One', 2: 'Lead Two', 3: 'Empty' },
   originPreset = 2,
   initialMute = false,
+  freshMuteRaw = undefined,
+  freshMuteOk = true,
   confirmMuteOn = true,
+  confirmMuteOnRaw = undefined,
+  confirmMuteOnFresh = true,
   confirmMuteOff = true,
+  failOriginRestore = false,
+  checkpointThrowOn = null,
   disconnectAfter = null,
   stateOptsFor = () => ({}),
   hiddenLeftoverSlots = [],
@@ -118,6 +125,7 @@ function makeMockBackupEnv({
     irUser: [],
   };
   let completedScans = 0;
+  let saveCalls = 0;
 
   const env = {
     trace,
@@ -147,7 +155,13 @@ function makeMockBackupEnv({
     captureCloudIdFn: captureCloudId,
     storage: {
       create: (arg) => lib.backupCreate(arg),
-      save: (arg) => lib.backupSave(arg),
+      save: (arg) => {
+        saveCalls++;
+        if (checkpointThrowOn !== null && arg && arg.backup && saveCalls >= checkpointThrowOn) {
+          return Promise.reject(new Error('Simulated IPC checkpoint failure'));
+        }
+        return lib.backupSave(arg);
+      },
       list: () => lib.backupList(),
       get: (arg) => lib.backupGet(arg),
       interrupted: () => lib.backupInterrupted(),
@@ -167,21 +181,54 @@ function makeMockBackupEnv({
         library,
       };
     },
+    async readFreshMuteOutput() {
+      trace.push('mute:read-fresh');
+      if (!freshMuteOk) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Fresh Mute readback timed out' };
+      }
+      const raw = freshMuteRaw !== undefined ? freshMuteRaw : (muteOutput ? 1 : 0);
+      return {
+        ok: true,
+        fresh: true,
+        reportedMuteOutputRaw: raw,
+        reportedMuteOutput: raw === 1 ? true : raw === 0 ? false : null,
+      };
+    },
     async setAndConfirmMuteOutput(want) {
       trace.push('mute:' + (want ? 'on' : 'off'));
       if (want && !confirmMuteOn) {
-        return { ok: false, confirmed: false, reportedMuteOutput: false, error: 'Mute ON not confirmed' };
+        const raw = confirmMuteOnRaw !== undefined ? confirmMuteOnRaw : (confirmMuteOnFresh ? 0 : null);
+        return {
+          ok: false,
+          confirmed: false,
+          fresh: confirmMuteOnFresh,
+          reportedMuteOutputRaw: raw,
+          reportedMuteOutput: confirmMuteOnFresh ? (raw === 1 ? true : raw === 0 ? false : null) : false,   // simulates stale cached OFF when fresh===false!
+          error: 'Mute ON not confirmed',
+        };
+      }
+      if (want && confirmMuteOnRaw !== undefined && confirmMuteOnRaw !== 1) {
+        return {
+          ok: true,
+          confirmed: true,
+          fresh: confirmMuteOnFresh,
+          reportedMuteOutputRaw: confirmMuteOnRaw,
+          reportedMuteOutput: true,
+        };
       }
       if (!want && !confirmMuteOff) {
-        return { ok: false, confirmed: false, reportedMuteOutput: true, error: 'Mute OFF not confirmed' };
+        return { ok: false, confirmed: false, fresh: false, reportedMuteOutput: true, reportedMuteOutputRaw: 1, error: 'Mute OFF not confirmed' };
       }
       muteOutput = Boolean(want);
-      return { ok: true, confirmed: true, reportedMuteOutput: muteOutput };
+      return { ok: true, confirmed: true, fresh: true, reportedMuteOutput: muteOutput, reportedMuteOutputRaw: muteOutput ? 1 : 0 };
     },
     async loadAndSettlePreset(n, { originRestore = false } = {}) {
       trace.push((originRestore ? 'restore-origin:' : 'switch:') + n);
       switchedPresets.push(n);
       if (hiddenLeftoverSlots.includes(n)) throw new Error('BUG: empty slot ' + n + ' with hidden leftovers must NEVER be loaded!');
+      if (originRestore && failOriginRestore) {
+        return { ok: false, error: 'Origin preset ' + n + ' failed to reload.' };
+      }
       currentPreset = n;
       if (!originRestore) {
         completedScans++;
@@ -450,9 +497,10 @@ async function run() {
         stateOptsFor: (n) => (n === 1 ? { activeUnread: true } : { missingExpression: true }),
       });
       const res = await B.runBackup({ env, checker });
-      check('unread active FX and missing expression produce status:"partial", complete:false, and preserve pre-existing Mute ON',
+      check('unread active FX and missing expression produce status:"partial", complete:false, and freshly confirm pre-existing Mute ON',
         res.ok && res.state === B.STATES.PARTIAL && res.complete === false
         && res.counts.partial === 2 && res.counts.ok === 0 && res.counts.empty === 62
+        && env.trace.includes('mute:read-fresh')
         && !env.trace.includes('mute:on') && !env.trace.includes('mute:off') && env.muteOutput === true,
         { state: res.state, counts: res.counts, trace: env.trace });
     } finally {
@@ -508,6 +556,183 @@ async function run() {
         && intr.interrupted.muteWasForcedOn === true
         && fs.existsSync(path.join(tmp, 'backups', INTERRUPTED_FILENAME)),
         { state: res.state, intr, manifest: onDisk.manifest });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 9. Astra Finding 1 (P0): cached Mute ON without fresh readback OR non-1 nonzero byte MUST abort with ZERO switches
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f1-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir });
+      // 9a: cached Mute ON when fresh readback fails/drops
+      const envCached = makeMockBackupEnv({ lib, initialMute: true, freshMuteOk: false });
+      const resCached = await B.runBackup({ env: envCached, checker });
+      check('Finding 1a (P0): cached Mute ON without fresh readback aborts with mute_unconfirmed and ZERO switches',
+        !resCached.ok && resCached.code === 'mute_unconfirmed' && resCached.switchedAny === false && envCached.switchedPresets.length === 0,
+        { resCached, trace: envCached.trace });
+
+      // 9b: cached Mute ON when pedal reports non-1 nonzero byte (e.g. field 16 = 2)
+      const envNonOneCached = makeMockBackupEnv({ lib, initialMute: true, freshMuteRaw: 2 });
+      const resNonOneCached = await B.runBackup({ env: envNonOneCached, checker });
+      check('Finding 1b (P0): non-1 nonzero field 16 byte (2) on fresh readback is rejected with ZERO switches',
+        !resNonOneCached.ok && resNonOneCached.code === 'mute_unconfirmed' && resNonOneCached.switchedAny === false && envNonOneCached.switchedPresets.length === 0,
+        { resNonOneCached, trace: envNonOneCached.trace });
+
+      // 9c: post-write Mute ON reply carrying non-1 nonzero byte (2) or non-fresh reply is rejected
+      const envNonOneWrite = makeMockBackupEnv({ lib, initialMute: false, confirmMuteOn: true, confirmMuteOnRaw: 2 });
+      const resNonOneWrite = await B.runBackup({ env: envNonOneWrite, checker });
+      check('Finding 1c (P0): post-write Mute ON with non-1 nonzero byte (2) aborts with ZERO switches',
+        !resNonOneWrite.ok && resNonOneWrite.code === 'mute_unconfirmed' && resNonOneWrite.switchedAny === false && envNonOneWrite.switchedPresets.length === 0,
+        { resNonOneWrite, trace: envNonOneWrite.trace });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 10. Astra Finding 2 (P1): dropped post-write readback / stale OFF MUST NOT clear recovery marker!
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f2-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir });
+      const env = makeMockBackupEnv({ lib, initialMute: false, confirmMuteOn: false, confirmMuteOnFresh: false });
+      const res = await B.runBackup({ env, checker });
+      const intr = await lib.backupInterrupted();
+      check('Finding 2 (P1): dropped readback / stale OFF after Mute ON write keeps interrupted recovery marker on disk',
+        !res.ok && res.code === 'mute_unconfirmed'
+        && intr.ok && intr.interrupted !== null
+        && intr.interrupted.backupId === res.backupId
+        && intr.interrupted.muteWasForcedOn === true
+        && fs.existsSync(path.join(tmp, 'backups', INTERRUPTED_FILENAME)),
+        { res, intr });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 11. Astra Finding 3 (P1): failed origin restore MUST NOT unmute silently or claim success!
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f3-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir });
+      const env = makeMockBackupEnv({ lib, usedPresets: [1, 2, 3], originPreset: 2, initialMute: false, failOriginRestore: true });
+      const res = await B.runBackup({ env, checker });
+      const intr = await lib.backupInterrupted();
+      check('Finding 3 (P1): failed origin restore keeps Mute ON (does NOT unmute), keeps recovery marker, and does NOT claim DONE/ok',
+        res.ok === false && res.state !== B.STATES.DONE && res.originRestored === false
+        && !env.trace.includes('mute:off') && env.muteOutput === true
+        && res.muteRestored === false && Boolean(res.originRestoreWarning)
+        && intr.ok && intr.interrupted !== null && intr.interrupted.muteWasForcedOn === true,
+        { state: res.state, ok: res.ok, originRestored: res.originRestored, muteRestored: res.muteRestored, mute: env.muteOutput, trace: env.trace, intr });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 12. Astra Finding 4 (P1): empty origin preset MUST NEVER be reloaded on return!
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f4-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir });
+      // Origin preset 26 is empty (and planted in hiddenLeftoverSlots so loading it throws!).
+      const env = makeMockBackupEnv({ lib, usedPresets: [1, 2], originPreset: 26, initialMute: false, hiddenLeftoverSlots: [26] });
+      const res = await B.runBackup({ env, checker });
+      check('Finding 4 (P1): empty origin preset is never reloaded on return and is explicitly noted',
+        res.ok === true && res.complete === true
+        && !env.switchedPresets.includes(26)
+        && !env.trace.includes('restore-origin:26')
+        && res.originSkippedEmpty === true
+        && Boolean(res.originNote)
+        && env.muteOutput === false && res.muteRestored === true,
+        { res: { ok: res.ok, state: res.state, originSkippedEmpty: res.originSkippedEmpty, originNote: res.originNote, muteRestored: res.muteRestored }, switched: env.switchedPresets, trace: env.trace });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 13. Astra Finding 5 (P1): rejected checkpoint IPC MUST still run pedal cleanup (return to origin + restore Mute)!
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f5-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir });
+      const env = makeMockBackupEnv({ lib, usedPresets: [1, 2, 3, 4, 5], originPreset: 2, initialMute: false, checkpointThrowOn: 3 });
+      let threw = false;
+      let res = null;
+      try {
+        res = await B.runBackup({ env, checker, timing: { checkpointEvery: 2 } });
+      } catch {
+        threw = true;
+      }
+      check('Finding 5 (P1): rejected checkpoint IPC still runs origin return + Mute restore and surfaces error + cleanup outcome',
+        !threw && res && res.ok === false
+        && env.currentPreset === 2 && env.muteOutput === false
+        && res.originRestored === true && res.muteRestored === true
+        && /Simulated IPC checkpoint failure/i.test(String(res.error || '') + JSON.stringify(res.errors || [])),
+        { threw, state: res && res.state, current: env.currentPreset, mute: env.muteOutput, err: res && res.error, errors: res && res.errors });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 14. Astra Finding 6 (P1): .index.lock flock, finalized-folder guard, and validate manifest BEFORE writing JSON!
+  {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-f6-'));
+    try {
+      const lib = createPresetLibrary({ dir: tmp, formatDir, lockTimeoutMs: 250 });
+      const c = await lib.backupCreate({ startedAt: '2026-12-21T11:00:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 2 } });
+      const emptyBackup = B.buildBackupDocument({
+        formatVersion: F.VERSION,
+        appVersion: '1.3.1',
+        firmware: '2.3.0',
+        exportedAt: '2026-12-21T11:00:00Z',
+        pedal: { footswitches: { IA: 1, IB: null, IIA: null, IIB: null }, captureSlots: [], cabSlots: [] },
+        entriesByNumber: new Map(Array.from({ length: 64 }, (_, i) => [i + 1, { number: i + 1, status: 'empty', preset: null }])),
+      });
+
+      // 14a: Invalid manifest (e.g. contains serialNumber or bad type) must fail BEFORE writing backup.nano-backup.json!
+      const badManifestSave = await lib.backupSave({
+        backupId: c.backupId,
+        backup: emptyBackup,
+        manifest: 'not-an-object',
+      });
+      const jsonWrittenOnBadManifest = fs.existsSync(path.join(tmp, 'backups', c.backupId, BACKUP_FILENAME));
+      check('Finding 6a (P1): invalid manifest is rejected BEFORE writing backup.nano-backup.json',
+        !badManifestSave.ok && !jsonWrittenOnBadManifest,
+        { badManifestSave, jsonWrittenOnBadManifest });
+
+      // 14b: Finalize folder, then verify subsequent backupSave refuses to overwrite finalized folder!
+      const fin = await lib.backupSave({
+        backupId: c.backupId,
+        backup: emptyBackup,
+        manifest: { state: 'complete', inProgress: false, interrupted: false, incomplete: false, muteConfirmed: true, muteRestored: true, relinkedWarningShown: true },
+        interruptedMarker: null,
+      });
+      const overwriteAttempt = await lib.backupSave({
+        backupId: c.backupId,
+        backup: emptyBackup,
+        manifest: { state: 'partial', inProgress: false },
+      });
+      check('Finding 6b (P1): finalized backup folder refuses subsequent backupSave overwrite',
+        fin.ok && !overwriteAttempt.ok && overwriteAttempt.finalized === true,
+        { finOk: fin.ok, overwriteAttempt });
+
+      // 14c: Shared persistent .index.lock flock blocks backupCreate while external holder owns .index.lock
+      const lockPath = path.join(tmp, '.index.lock');
+      const held = await spawnFlockHolder(lockPath, 2000);
+      let blockedRes = null;
+      try {
+        blockedRes = await lib.backupCreate({ startedAt: '2026-12-21T11:05:00Z', manifest: { state: 'in_progress', inProgress: true } });
+      } finally {
+        if (held && held.child) {
+          const closed = new Promise((resolve) => held.child.once('close', resolve));
+          try { held.child.stdin.end(); } catch { /* ignore */ }
+          await closed;
+        }
+      }
+      check('Finding 6c (P1): backup operations coordinate under shared persistent .index.lock flock',
+        held.ok && blockedRes && !blockedRes.ok && /lock/i.test(blockedRes.error || ''),
+        { heldOk: held.ok, blockedRes });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

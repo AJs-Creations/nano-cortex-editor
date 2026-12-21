@@ -3829,7 +3829,7 @@
       if (d) {
         d.info = null; d.alive = null; d.settings = null; d.reading = false;
         d.settingsRequestedForConnection = false;
-        d.settingsSeq = 0; d.settingsAt = 0; d.reportedMuteOutput = null;
+        d.settingsSeq = 0; d.settingsAt = 0; d.reportedMuteOutput = null; d.reportedMuteOutputRaw = null;
         d.monitorPending = {}; d.monitorAcks.length = 0;
         clearTimeout(d.monitorReadTimer); d.monitorReadTimer = null;
       }
@@ -6288,7 +6288,7 @@
   const USB_DB = { min: -20, max: 0, step: 0.5 };
   const dev = { info: null, alive: null, settings: null, reading: false, redraw: null, capWait: null,
     monitorPending: {}, monitorAcks: [], monitorReadTimer: null, muteInputRevision: 0,
-    settingsRequestedForConnection: false, settingsSeq: 0, settingsAt: 0, reportedMuteOutput: null };
+    settingsRequestedForConnection: false, settingsSeq: 0, settingsAt: 0, reportedMuteOutput: null, reportedMuteOutputRaw: null };
   window.__dev = dev;
   // Tuner and Mute Input: the pedal still reports the input muted after the tuner closes, but its audio path needs a
   // fresh off → on edge to mute again (seen on a pedal, #14). So: note the mute when the tuner opens; when it closes,
@@ -6433,10 +6433,12 @@
         if (pending) delete dev.monitorPending[key];
       }
     }
-    const rawMuteOutput = Boolean(pf.int(f, DEV_MONITOR.muteOutput.readField) || 0);
+    const rawMuteField = pf.int(f, DEV_MONITOR.muteOutput.readField);
+    const rawMuteValue = rawMuteField === undefined ? 0 : rawMuteField;
     dev.settingsSeq++;
     dev.settingsAt = Date.now();
-    dev.reportedMuteOutput = rawMuteOutput;
+    dev.reportedMuteOutputRaw = rawMuteValue;
+    dev.reportedMuteOutput = rawMuteValue === 1 ? true : rawMuteValue === 0 ? false : null;
     dev.settings = next;
     renderMuteButton();
     renderBackupRecoveryBanner();
@@ -7798,38 +7800,80 @@
     return null;
   }
 
-  // Writes Mute Guitar Output (type 67 field 13) and genuinely confirms read-back from type 66 field 16
-  // (using dev.reportedMuteOutput + dev.settingsSeq, never optimistic UI state!).
+  // Requests a fresh type 65 -> type 66 read-back and returns the exact raw field 16 byte (0 or 1; non-0/1 rejected).
+  async function readFreshMuteOutput({ timeoutMs = 3000, retries = 1 } = {}) {
+    const link = ui.links;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      const beforeSeq = dev.settingsSeq;
+      requestDeviceSettings();
+      const got = await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > beforeSeq, timeoutMs);
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      if (got && dev.settingsSeq > beforeSeq) {
+        return {
+          ok: true,
+          fresh: true,
+          reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+          reportedMuteOutput: dev.reportedMuteOutput,
+        };
+      }
+    }
+    return {
+      ok: false,
+      fresh: false,
+      reportedMuteOutput: null,
+      reportedMuteOutputRaw: null,
+      error: 'Could not read a fresh Mute Guitar Output confirmation from the pedal.',
+    };
+  }
+
+  // Writes Mute Guitar Output (type 67 field 13) and genuinely confirms a FRESH post-write read-back
+  // from type 66 field 16 === (want ? 1 : 0). Never accepts mid-write stale reports, cached UI state,
+  // or non-1 nonzero bytes, and never reports a stale pre-write OFF on dropped readbacks.
   async function setAndConfirmMuteOutput(want, { timeoutMs = 3000, retries = 1 } = {}) {
     want = Boolean(want);
+    const wantRaw = want ? 1 : 0;
     const link = ui.links;
+    let lastFreshReply = false;
+    let lastFreshRaw = null;
+    let lastFreshBool = null;
+
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (!state.connected || ui.links !== link || !dev.settings) {
         return {
           ok: false,
           confirmed: false,
-          reportedMuteOutput: dev.reportedMuteOutput,
+          fresh: false,
+          reportedMuteOutput: null,
+          reportedMuteOutputRaw: null,
           error: 'Connection lost while setting Mute Guitar Output.',
         };
       }
-      const beforeSeq = dev.settingsSeq;
       const writeP = writeMonitorSetting('muteOutput', want);
       const sent = writeP ? await writeP : false;
       if (!state.connected || ui.links !== link) {
         return {
           ok: false,
           confirmed: false,
-          reportedMuteOutput: dev.reportedMuteOutput,
+          fresh: false,
+          reportedMuteOutput: null,
+          reportedMuteOutputRaw: null,
           error: 'Connection lost while setting Mute Guitar Output.',
         };
       }
       if (!sent) continue;
-      // Guarantee an explicit type-65 -> type-66 read-back even if the type-68 ACK was slow or dropped.
+
+      // Capture sequence strictly AFTER the write completes so any mid-write/pre-write report is ignored!
+      const afterWriteSeq = dev.settingsSeq;
       const askTimer = setTimeout(() => {
-        if (state.connected && ui.links === link && dev.settingsSeq === beforeSeq) requestDeviceSettings();
+        if (state.connected && ui.links === link && dev.settingsSeq === afterWriteSeq) requestDeviceSettings();
       }, 120);
       const got = await waitUntil(
-        () => !state.connected || ui.links !== link || (dev.settingsSeq > beforeSeq && dev.reportedMuteOutput === want),
+        () => !state.connected || ui.links !== link || (dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw === wantRaw),
         timeoutMs
       );
       clearTimeout(askTimer);
@@ -7837,19 +7881,43 @@
         return {
           ok: false,
           confirmed: false,
-          reportedMuteOutput: dev.reportedMuteOutput,
+          fresh: false,
+          reportedMuteOutput: null,
+          reportedMuteOutputRaw: null,
           error: 'Connection lost while confirming Mute Guitar Output.',
         };
       }
-      if (got && dev.settingsSeq > beforeSeq && dev.reportedMuteOutput === want) {
-        return { ok: true, confirmed: true, reportedMuteOutput: dev.reportedMuteOutput };
+      if (dev.settingsSeq > afterWriteSeq) {
+        lastFreshReply = true;
+        lastFreshRaw = dev.reportedMuteOutputRaw;
+        lastFreshBool = dev.reportedMuteOutput;
       }
-      if (dev.settingsSeq > beforeSeq && dev.reportedMuteOutput !== want) {
+      if (got && dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw === wantRaw) {
+        return {
+          ok: true,
+          confirmed: true,
+          fresh: true,
+          reportedMuteOutput: dev.reportedMuteOutput,
+          reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+        };
+      }
+      if (dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw !== wantRaw) {
         const seq2 = dev.settingsSeq;
         requestDeviceSettings();
         await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > seq2, Math.min(800, timeoutMs));
-        if (state.connected && ui.links === link && dev.settingsSeq > seq2 && dev.reportedMuteOutput === want) {
-          return { ok: true, confirmed: true, reportedMuteOutput: dev.reportedMuteOutput };
+        if (state.connected && ui.links === link && dev.settingsSeq > seq2) {
+          lastFreshReply = true;
+          lastFreshRaw = dev.reportedMuteOutputRaw;
+          lastFreshBool = dev.reportedMuteOutput;
+          if (dev.reportedMuteOutputRaw === wantRaw) {
+            return {
+              ok: true,
+              confirmed: true,
+              fresh: true,
+              reportedMuteOutput: dev.reportedMuteOutput,
+              reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+            };
+          }
         }
       }
     }
@@ -7861,8 +7929,10 @@
     return {
       ok: false,
       confirmed: false,
-      reportedMuteOutput: dev.reportedMuteOutput,
-      error: 'Could not confirm Mute Guitar Output ' + (want ? 'ON' : 'OFF') + ' from the pedal.',
+      fresh: lastFreshReply,
+      reportedMuteOutput: lastFreshReply ? lastFreshBool : null,
+      reportedMuteOutputRaw: lastFreshReply ? lastFreshRaw : null,
+      error: 'Could not confirm Mute Guitar Output ' + (want ? 'ON' : 'OFF') + ' (type 66 field 16 === ' + wantRaw + ') from the pedal.',
     };
   }
 
@@ -7969,7 +8039,7 @@
       isListReady: () => Boolean(state.protocol.metadataLoaded && NanoLive.positionsKnown() && !ui.presetUnknown && NanoLive.presetToken() !== null),
       listUnknownReason: () => pedalUnread() || 'The preset list and positions are not known yet. Wait a moment or click Refresh.',
       isDirty: () => Boolean(isDirtyNow()),
-      getMuteOutput: () => (dev.settings && typeof dev.settings.muteOutput === 'boolean' ? dev.settings.muteOutput : null),
+      getMuteOutput: () => (!dev.monitorPending.muteOutput && dev.settings && typeof dev.reportedMuteOutput === 'boolean' ? dev.reportedMuteOutput : null),
       getSelectedPreset: () => Number(state.selectedPreset),
       isPresetEmpty: (n) => presetEmpty(n),
     };
@@ -8203,6 +8273,7 @@
           library: state.library,
         };
       },
+      readFreshMuteOutput: (opts) => readFreshMuteOutput(opts),
       setAndConfirmMuteOutput: (want, opts) => setAndConfirmMuteOutput(want, opts),
       async loadAndSettlePreset(n, { timeoutMs = 5000, retries = 1, originRestore = false } = {}) {
         for (let attempt = 0; attempt <= retries; attempt++) {
@@ -8322,16 +8393,24 @@
             + ' were not queried for pedal safety and are recorded transparently as unread (status: ok).',
         }));
       }
-      if (result.muteRestoreWarning) {
+      if (result.originRestoreWarning) {
+        nodes.push(el('p', { class: 'warn', text: result.originRestoreWarning }));
+      } else if (result.muteRestoreWarning) {
         nodes.push(el('p', { class: 'warn', text: result.muteRestoreWarning }));
       } else if (result.state === NanoBackupRestore.STATES.INTERRUPTED) {
         nodes.push(el('p', { class: 'warn', text: NanoBackupRestore.INTERRUPTED_BANNER_TEXT }));
-      } else if (result.state === NanoBackupRestore.STATES.DONE || result.state === NanoBackupRestore.STATES.PARTIAL || result.state === NanoBackupRestore.STATES.CANCELLED) {
+      } else if (result.originSkippedEmpty) {
         nodes.push(el('p', {
           class: 'note',
-          text: 'Returned to Preset ' + result.originPreset + ' and '
-            + (result.originalMuteOutput ? 'kept Mute Guitar Output ON.' : 'restored Mute Guitar Output to OFF.'),
+          text: (result.originNote || ('Origin Preset ' + result.originPreset + ' is empty and was not reloaded.')) + ' '
+            + (result.originalMuteOutput ? 'Kept Mute Guitar Output ON.' : (result.muteRestored ? 'Restored Mute Guitar Output to OFF.' : 'Mute Guitar Output may still be ON.')),
         }));
+      } else if (result.state === NanoBackupRestore.STATES.DONE || result.state === NanoBackupRestore.STATES.PARTIAL || result.state === NanoBackupRestore.STATES.CANCELLED || result.state === NanoBackupRestore.STATES.FAILED) {
+        if (result.switchedAny || result.muteWasForcedOn) {
+          const origPart = result.originRestored ? ('Returned to Preset ' + result.originPreset) : ('Could not return to Preset ' + result.originPreset);
+          const mutePart = result.originalMuteOutput ? 'kept Mute Guitar Output ON.' : (result.muteRestored ? 'restored Mute Guitar Output to OFF.' : 'Mute Guitar Output may still be ON.');
+          nodes.push(el('p', { class: result.originRestored && result.muteRestored ? 'note' : 'warn', text: origPart + ' and ' + mutePart }));
+        }
       }
       if (Array.isArray(result.errors) && result.errors.length && !result.error) {
         nodes.push(el('ul', { class: 'preset-io-list err' },
@@ -8350,6 +8429,7 @@
   window.__backup = {
     start: doBackupPedal,
     checkPreflight: () => NanoBackupRestore.checkPreflight(buildBackupPreflightEnv()),
+    readFreshMuteOutput,
     setAndConfirmMuteOutput,
     refreshRecoveryBanner: refreshBackupRecoveryBanner,
     setTiming: (t) => { backupTiming = t && typeof t === 'object' ? { ...t } : {}; },

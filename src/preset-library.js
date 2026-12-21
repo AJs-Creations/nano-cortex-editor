@@ -201,6 +201,7 @@ function sanitizeManifest(raw, backupId) {
     startedAt: sanitizeIso(m.startedAt, nowIso),
     finishedAt: sanitizeIso(m.finishedAt, null),
     originPreset: sanitizePresetSlotNum(m.originPreset),
+    originSkippedEmpty: Boolean(m.originSkippedEmpty),
     originalMuteOutput: typeof m.originalMuteOutput === 'boolean' ? m.originalMuteOutput : null,
     muteConfirmed: Boolean(m.muteConfirmed),
     muteWasForcedOn: Boolean(m.muteWasForcedOn),
@@ -235,6 +236,7 @@ function sanitizeInterruptedMarker(raw, fallbackBackupId = null) {
     startedAt: sanitizeIso(m.startedAt, nowIso),
     updatedAt: sanitizeIso(m.updatedAt, nowIso),
     originPreset: sanitizePresetSlotNum(m.originPreset),
+    originSkippedEmpty: Boolean(m.originSkippedEmpty),
     originalMuteOutput: typeof m.originalMuteOutput === 'boolean' ? m.originalMuteOutput : null,
     muteConfirmed: Boolean(m.muteConfirmed),
     muteWasForcedOn: Boolean(m.muteWasForcedOn),
@@ -863,12 +865,28 @@ function createPresetLibrary({
     return writeAtomicFile(markerPath, buf, { noOverwrite: false });
   }
 
-  async function backupCreate(arg = {}) {
+  function isFinalizedManifest(m) {
+    return Boolean(m && m.inProgress === false && ['complete', 'partial', 'cancelled', 'interrupted', 'failed'].includes(m.state));
+  }
+
+  async function withLockedRoot(fn) {
     return serialized(async () => {
       const rootDir = currentDir();
       const prep = await ensureStructure(rootDir);
       if (!prep.ok) return prep;
+      return withIndexLock(rootDir, { lockTimeoutMs }, () => fn(rootDir));
+    });
+  }
 
+  async function backupCreate(arg = {}) {
+    if (arg.manifest !== undefined && (!arg.manifest || typeof arg.manifest !== 'object' || Array.isArray(arg.manifest))) {
+      return { ok: false, error: 'manifest must be a plain object.' };
+    }
+    if (arg.manifest) {
+      const guardErr = checkNoCaptureOrPrivacyViolation(arg.manifest);
+      if (guardErr) return { ok: false, error: guardErr };
+    }
+    return withLockedRoot(async (rootDir) => {
       const alloc = await allocateBackupDir(rootDir, arg.startedAt);
       if (!alloc.ok) return alloc;
 
@@ -877,6 +895,14 @@ function createPresetLibrary({
       if (manifestBuf.length > MAX_MANIFEST_BYTES) {
         return { ok: false, error: 'Backup manifest exceeds size limit.' };
       }
+      if (arg.interruptedMarker !== undefined && arg.interruptedMarker !== null) {
+        if (typeof arg.interruptedMarker !== 'object' || Array.isArray(arg.interruptedMarker)) {
+          return { ok: false, error: 'interruptedMarker must be a plain object or null.' };
+        }
+        const cleanMarker = sanitizeInterruptedMarker({ ...arg.interruptedMarker, backupId: alloc.backupId });
+        if (!cleanMarker) return { ok: false, error: 'Invalid interrupted backup marker.' };
+      }
+
       const mWr = await writeAtomicFile(path.join(alloc.dirPath, MANIFEST_FILENAME), manifestBuf, { noOverwrite: false });
       if (!mWr.ok) return mWr;
 
@@ -894,15 +920,49 @@ function createPresetLibrary({
     const backupId = arg && arg.backupId;
     if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
 
-    return serialized(async () => {
-      const rootDir = currentDir();
-      const prep = await ensureStructure(rootDir);
-      if (!prep.ok) return prep;
-
+    return withLockedRoot(async (rootDir) => {
       const backupDir = path.join(rootDir, 'backups', backupId);
       const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
       if (dirErr) return { ok: false, error: dirErr };
 
+      // Finalized-folder guard: inspect existing manifest.json under .index.lock before ANY write!
+      const manifestPath = path.join(backupDir, MANIFEST_FILENAME);
+      let existingManifest = null;
+      let existingManifestPresent = false;
+      try {
+        const mst = await fs.promises.lstat(manifestPath);
+        if (mst.isSymbolicLink() || !mst.isFile()) {
+          return { ok: false, error: 'Backup manifest.json must be a regular file (not a symbolic link).' };
+        }
+        existingManifestPresent = true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          return { ok: false, error: 'Could not inspect existing backup manifest.json: ' + err.message };
+        }
+      }
+      if (existingManifestPresent) {
+        const mRd = await readBoundedRegularFile(manifestPath, MAX_MANIFEST_BYTES);
+        if (!mRd.ok) return { ok: false, error: 'Could not read existing backup manifest.json: ' + mRd.error };
+        try {
+          existingManifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId);
+        } catch {
+          return { ok: false, error: 'Existing backup manifest.json is corrupt; refusing to overwrite.' };
+        }
+        if (isFinalizedManifest(existingManifest)) {
+          return { ok: false, finalized: true, error: 'Backup folder “' + backupId + '” is already finalized and cannot be overwritten.' };
+        }
+      } else {
+        // Refuse overwriting a folder that already has backup.nano-backup.json without a valid in-progress manifest.
+        try {
+          await fs.promises.lstat(path.join(backupDir, BACKUP_FILENAME));
+          return { ok: false, finalized: true, error: 'Backup folder “' + backupId + '” has no in-progress manifest; refusing to overwrite.' };
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') return { ok: false, error: 'Could not inspect backup folder: ' + err.message };
+        }
+      }
+
+      // Phase 1: Validate ALL inputs (backup JSON, manifest, interruptedMarker) BEFORE writing ANY file!
+      let backupBuf = null;
       let sha256 = null;
       let bytesWritten = 0;
       let warnings = [];
@@ -929,26 +989,50 @@ function createPresetLibrary({
         const safe = validateBackupSafety(buf);
         if (!safe.ok) return safe;
 
-        const wr = await writeAtomicFile(path.join(backupDir, BACKUP_FILENAME), buf, { noOverwrite: false });
-        if (!wr.ok) return wr;
+        backupBuf = buf;
         sha256 = crypto.createHash('sha256').update(buf).digest('hex');
         bytesWritten = buf.length;
         warnings = safe.checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message }));
       }
 
       let savedManifest = null;
-      if (arg.manifest && typeof arg.manifest === 'object') {
+      let manifestBuf = null;
+      if (arg.manifest !== undefined && arg.manifest !== null) {
+        if (typeof arg.manifest !== 'object' || Array.isArray(arg.manifest)) {
+          return { ok: false, error: 'manifest must be a plain object.' };
+        }
+        const mGuardErr = checkNoCaptureOrPrivacyViolation(arg.manifest);
+        if (mGuardErr) return { ok: false, error: mGuardErr };
         const merged = { ...arg.manifest };
         if (sha256) merged.backupSha256 = sha256;
+        else if (!merged.backupSha256 && existingManifest && existingManifest.backupSha256) merged.backupSha256 = existingManifest.backupSha256;
         savedManifest = sanitizeManifest(merged, backupId);
-        const mBuf = Buffer.from(JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
-        if (mBuf.length > MAX_MANIFEST_BYTES) {
+        manifestBuf = Buffer.from(JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
+        if (manifestBuf.length > MAX_MANIFEST_BYTES) {
           return { ok: false, error: 'Backup manifest exceeds size limit.' };
         }
-        const mWr = await writeAtomicFile(path.join(backupDir, MANIFEST_FILENAME), mBuf, { noOverwrite: false });
-        if (!mWr.ok) return mWr;
       }
 
+      if (arg.interruptedMarker !== undefined && arg.interruptedMarker !== null) {
+        if (typeof arg.interruptedMarker !== 'object' || Array.isArray(arg.interruptedMarker)) {
+          return { ok: false, error: 'interruptedMarker must be a plain object or null.' };
+        }
+        const cleanMarker = sanitizeInterruptedMarker({ ...arg.interruptedMarker, backupId });
+        if (!cleanMarker) return { ok: false, error: 'Invalid interrupted backup marker.' };
+        if (Buffer.byteLength(JSON.stringify(cleanMarker, null, 2) + '\n', 'utf8') > MAX_MANIFEST_BYTES) {
+          return { ok: false, error: 'Interrupted backup marker exceeds size limit.' };
+        }
+      }
+
+      // Phase 2: Publish atomically ONLY after every payload has passed validation!
+      if (backupBuf !== null) {
+        const wr = await writeAtomicFile(path.join(backupDir, BACKUP_FILENAME), backupBuf, { noOverwrite: false });
+        if (!wr.ok) return wr;
+      }
+      if (manifestBuf !== null) {
+        const mWr = await writeAtomicFile(manifestPath, manifestBuf, { noOverwrite: false });
+        if (!mWr.ok) return mWr;
+      }
       if (arg.interruptedMarker === null) {
         const clr = await writeInterruptedMarkerFile(rootDir, null);
         if (!clr.ok) return clr;
@@ -962,11 +1046,7 @@ function createPresetLibrary({
   }
 
   async function backupList() {
-    return serialized(async () => {
-      const rootDir = currentDir();
-      const prep = await ensureStructure(rootDir);
-      if (!prep.ok) return prep;
-
+    return withLockedRoot(async (rootDir) => {
       const backupsRoot = path.join(rootDir, 'backups');
       let entries;
       try { entries = await fs.promises.readdir(backupsRoot); } catch (err) {
@@ -1005,11 +1085,7 @@ function createPresetLibrary({
     const backupId = arg && arg.backupId;
     if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
 
-    return serialized(async () => {
-      const rootDir = currentDir();
-      const prep = await ensureStructure(rootDir);
-      if (!prep.ok) return prep;
-
+    return withLockedRoot(async (rootDir) => {
       const backupDir = path.join(rootDir, 'backups', backupId);
       const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
       if (dirErr) return { ok: false, error: dirErr };
@@ -1043,11 +1119,7 @@ function createPresetLibrary({
   }
 
   async function backupInterrupted() {
-    return serialized(async () => {
-      const rootDir = currentDir();
-      const prep = await ensureStructure(rootDir);
-      if (!prep.ok) return prep;
-
+    return withLockedRoot(async (rootDir) => {
       const markerPath = path.join(rootDir, 'backups', INTERRUPTED_FILENAME);
       let markerExists = false;
       try {
@@ -1113,11 +1185,7 @@ function createPresetLibrary({
   }
 
   async function backupClearInterrupted(arg = {}) {
-    return serialized(async () => {
-      const rootDir = currentDir();
-      const prep = await ensureStructure(rootDir);
-      if (!prep.ok) return prep;
-
+    return withLockedRoot(async (rootDir) => {
       const clr = await writeInterruptedMarkerFile(rootDir, null);
       if (!clr.ok) return clr;
 
