@@ -229,22 +229,34 @@ const rgbOf = (css) => {
 };
 
 // AI assistants (MCP): the shell's agent half (src/mcp-shell.js, the module main uses) on a temporary NANO_MCP_DIR,
-// wired to this window. The window's preload is exactly the nanoAgent block of src/editor-preload.js.
+// wired to this window. The window's preload is the nanoAgent + nanoLibrary blocks of src/editor-preload.js.
 const agentT = { on: false, opened: [], focus: 0, log: [] };
 function setUpAgent() {
   const { createAgentShell } = require('../src/mcp-shell');
   const { setupInfo } = require('../src/mcp-setup');
+  const { createPresetLibrary } = require('../src/preset-library');
   const tmp = fs.realpathSync(os.tmpdir());
   agentT.dir = fs.mkdtempSync(path.join(tmp, 'nano-mcp-'));
   fs.chmodSync(agentT.dir, 0o700);
   agentT.home = fs.mkdtempSync(path.join(tmp, 'nano-home-'));
+  agentT.libraryDir = path.join(agentT.home, 'Nano Cortex Library');
   agentT.env = { ...process.env, NANO_MCP_DIR: agentT.dir, APPDATA: path.join(agentT.home, 'AppData'), CODEX_HOME: path.join(agentT.home, '.codex') };
   agentT.setup = setupInfo({ exe: process.execPath, helper: path.join(__dirname, '..', 'mcp', 'helper.js'), env: agentT.env, home: agentT.home });
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'editor-preload.js'), 'utf8');
   const block = /\/\/ <nanoAgent>[\s\S]*?\/\/ <\/nanoAgent>/.exec(src);
   if (!block) throw new Error('src/editor-preload.js has no // <nanoAgent> … // </nanoAgent> block');
+  const libBlock = /\/\/ <nanoLibrary>[\s\S]*?\/\/ <\/nanoLibrary>/.exec(src);
+  if (!libBlock) throw new Error('src/editor-preload.js has no // <nanoLibrary> … // </nanoLibrary> block');
   agentT.preload = path.join(agentT.home, 'agent-preload.js');
-  fs.writeFileSync(agentT.preload, "const { contextBridge, ipcRenderer } = require('electron');\n" + block[0] + '\n');
+  fs.writeFileSync(agentT.preload, "const { contextBridge, ipcRenderer } = require('electron');\n" + block[0] + '\n' + libBlock[0] + '\n');
+  agentT.library = createPresetLibrary({
+    dir: agentT.libraryDir,
+    formatDir: path.join(__dirname, '..', 'format'),
+    log: (line) => agentT.log.push('[preset-library] ' + line),
+  });
+  ipcMain.handle('preset-library', (e, op, arg) => (wc && !wc.isDestroyed() && e.sender === wc
+    ? agentT.library.handle(String(op), arg && typeof arg === 'object' ? arg : {})
+    : { ok: false, error: 'Not allowed.' }));
   agentT.shell = createAgentShell({
     ipcMain, getPage: () => wc, env: agentT.env, version: require('../package.json').version, setup: agentT.setup,
     store: { get: () => agentT.on, set: (v) => { agentT.on = v; } },
@@ -6782,6 +6794,145 @@ async function run() {
     await mc.call('discard_edits');
     await waitFor('!state.presetDirty');
 
+    // Phase A MCP preset & local library tools (contract v2: 7 new tools, offline allowlist, unsaved-only import, zero off-FX reads)
+    {
+      await mc.call('select_preset', { number: 1 });   // Princeton Clean has Analog Delay OFF in post2
+      await settle();
+      await js('__demo.fx.bad.length = 0; 0');
+
+      // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
+      const expRes = await mc.call('export_current_preset', { meta: { author: 'MCP Test', description: 'Clean test' } });
+      const expNoRaw = await mc.call('export_current_preset', { include_raw: false, include_expression: false });
+      check('MCP export_current_preset exports valid nano-preset v1.0-draft.1 with zero off-FX reads and supports include_raw:false',
+        !expRes.isError && expRes.data.preset && expRes.data.preset.format === 'nano-preset'
+        && expRes.data.preset.formatVersion === '1.0-draft.1'
+        && expRes.data.preset.meta && expRes.data.preset.meta.author === 'MCP Test'
+        && !('wav' in expRes.data.preset.preset.cab)
+        && Array.isArray(expRes.data.unread_slots)
+        && Array.isArray(expRes.data.incomplete) && expRes.data.incomplete.includes('irPhase')
+        && !expNoRaw.isError && !('raw' in expNoRaw.data.preset.preset.amp.gain) && !('expression' in expNoRaw.data.preset.preset)
+        && (await js('__demo.fx.bad.length')) === 0,
+        JSON.stringify({ err: expRes.text && expRes.text.slice(0, 200), badFx: await js('__demo.fx.bad') }));
+
+      // 2. save_preset_to_library (from_current: true) + never overwrites
+      const save1 = await mc.call('save_preset_to_library', {
+        from_current: true,
+        tags: ['Clean', 'Live'],
+        folder: 'Gig Rig',
+        notes: 'Neck pickup',
+        favorite: true,
+      });
+      const save2 = await mc.call('save_preset_to_library', {
+        from_current: true,
+        name: 'Princeton Alt',
+        tags: ['Studio'],
+        folder: 'Studio',
+      });
+      check('MCP save_preset_to_library (from_current) saves unique opaque IDs without overwriting',
+        !save1.isError && save1.data.saved === true && /^p_[0-9a-f]{8}$/.test(save1.data.id)
+        && !save2.isError && save2.data.saved === true && save2.data.id !== save1.data.id
+        && save2.data.name === 'Princeton Alt'
+        && (await js('__demo.fx.bad.length')) === 0,
+        JSON.stringify({ save1: save1.data || save1.text, save2: save2.data || save2.text }));
+
+      // 3. inspect_preset (connected -> enriched pedal_check) + invalid preset + both/neither args refusal
+      const inspConn = await mc.call('inspect_preset', { library_id: save1.data.id });
+      const inspBad = await mc.call('inspect_preset', { preset: { format: 'nano-preset', formatVersion: '1.0-draft.1', preset: { name: 'Bad' } } });
+      const inspBoth = await mc.call('inspect_preset', { preset: expRes.data.preset, library_id: save1.data.id });
+      check('MCP inspect_preset validates library_id with pedal_check when connected, reports errors on invalid JSON, and refuses both args',
+        !inspConn.isError && inspConn.data.ok === true && inspConn.data.pedal_check && inspConn.data.pedal_check.connected === true
+        && inspConn.data.pedal_check.capture.found === true && inspConn.data.pedal_check.cab.found === true
+        && !inspBad.isError && inspBad.data.ok === false && inspBad.data.errors.length > 0
+        && inspBoth.isError && /not both/i.test(inspBoth.text),
+        JSON.stringify({ conn: inspConn.data && inspConn.data.pedal_check, bad: inspBad.data && inspBad.data.ok, both: inspBoth.text }));
+
+      // 4. import_preset: cancel, preset-switch-while-open, and confirmed unsaved-only apply (apply_expression default false, zero Save/cabMic/exp/off-FX packets)
+      await mc.call('select_preset', { number: 2 });
+      await settle();
+      await js('__demo.fx.bad.length = 0; 0');
+      // 4a. Cancel
+      n0 = await mark();
+      let impPend = mc.call('import_preset', { library_id: save1.data.id }, 60000);
+      await waitFor('!!document.querySelector(\'[data-fk="agent-import-modal"]\')');
+      const askedLine = await modalAsked();
+      const impTitle = await js('document.querySelector(".modal h2")?.textContent || ""');
+      await click(modalButton('cancel'));
+      const impCancel = await impPend;
+      check('MCP import_preset dialog shows Asked by + title, and Cancel sends 0 writes',
+        askedLine === MSG.askedBy.replace('{client}', 'Claude Code')
+        && /Apply “Princeton Clean” to preset 2 as unsaved edits\?/.test(impTitle)
+        && impCancel.isError && impCancel.text === ERR.cancelled
+        && (await txSince(n0)).length === 0,
+        JSON.stringify({ askedLine, impTitle, impCancel: impCancel.text }));
+
+      // 4b. Preset switch while dialog open -> refuses with 0 writes
+      n0 = await mark();
+      impPend = mc.call('import_preset', { library_id: save1.data.id }, 60000);
+      await waitFor('!!document.querySelector(\'[data-fk="agent-import-modal"]\')');
+      await js('NanoLive.loadStarts(); state.selectedPreset = 3; __demo.load(3); NanoLive.presetKnown(); 0');
+      await click(modalButton('ok'));
+      const impSwitched = await impPend;
+      check('MCP import_preset refuses with 0 writes when pedal switches presets while dialog is open',
+        impSwitched.isError && /switched to another preset/i.test(impSwitched.text)
+        && !(await txSince(n0)).some((t) => !/^TX Expression assignments/.test(t)),
+        impSwitched.text);
+
+      // 4c. Confirmed apply onto preset 3 (with loudness jump & expression present in file, apply_expression omitted -> false!)
+      const loudPreset = JSON.parse(JSON.stringify(expRes.data.preset));
+      loudPreset.preset.amp.level = { value: 9.8, raw: 250 };
+      loudPreset.preset.expression = { sweeps: { gain: { heel: { raw: 20 }, toe: { raw: 200 }, inverted: false } }, switches: {} };
+      n0 = await mark();
+      impPend = mc.call('import_preset', { preset: loudPreset }, 60000);
+      await waitFor('!!document.querySelector(\'[data-fk="agent-import-modal"]\')');
+      const hasLoudNotice = await js('!!document.querySelector(\'[data-fk="agent-import-loudness"]\')');
+      await click(modalButton('ok'));
+      const impOk = await impPend;
+      const impTx = await txSince(n0);
+      check('MCP import_preset shows loudness notice, applies unsaved live edits only (0 Save, 0 cabMic, 0 exp-save, 0 off-FX reads)',
+        hasLoudNotice && !impOk.isError && impOk.data.applied === true && impOk.data.unsaved === true && impOk.data.number === 3
+        && (await js('state.presetDirty')) === true
+        && !impTx.some((t) => /^TX (Save preset|Store preset|save preset)/i.test(t))
+        && !impTx.some((t) => /Cab mic\/position/.test(t))
+        && !impTx.some((t) => /Save expression assignments/.test(t))
+        && (await js('__demo.fx.bad.length')) === 0,
+        JSON.stringify({ hasLoudNotice, impOk: impOk.data || impOk.text, badFx: await js('__demo.fx.bad') }));
+      await mc.call('discard_edits');
+      await waitFor('!state.presetDirty');
+
+      // 5. Offline allowlist (disconnected pedal): inspect + 4 library tools succeed; pedal-required tools refuse with errors.notConnected
+      await js('__demo.stop()');
+      await waitFor('!state.connected');
+      const offList = await mc.call('list_library_presets', { sort: 'name' });
+      const offGet = await mc.call('get_library_preset', { library_id: save1.data.id, include_raw: false });
+      const offSearch = await mc.call('search_library_presets', { tag: 'live', favorite: true });
+      const offInspect = await mc.call('inspect_preset', { library_id: save1.data.id });
+      const offSaveInline = await mc.call('save_preset_to_library', { preset: expRes.data.preset, name: 'Offline Added', tags: ['Offline'] });
+      const offSaveLive = await mc.call('save_preset_to_library', { from_current: true });
+      const offExport = await mc.call('export_current_preset', {});
+      const offImport = await mc.call('import_preset', { library_id: save1.data.id });
+      check('offline allowlist: list/get/search/inspect/save(inline) work with pedal disconnected; export/import/save(from_current) return errors.notConnected',
+        !offList.isError && offList.data.total === 2 && offList.data.library_ready === true
+        && !offGet.isError && offGet.data.id === save1.data.id && !('raw' in offGet.data.preset.preset.amp.gain)
+        && !offSearch.isError && offSearch.data.total === 1 && offSearch.data.presets[0].id === save1.data.id
+        && !offInspect.isError && offInspect.data.ok === true && offInspect.data.pedal_check === null
+        && !offSaveInline.isError && offSaveInline.data.saved === true && offSaveInline.data.name === 'Offline Added'
+        && offSaveLive.isError && offSaveLive.text === ERR.notConnected
+        && offExport.isError && offExport.text === ERR.notConnected
+        && offImport.isError && offImport.text === ERR.notConnected,
+        JSON.stringify({
+          offList: offList.isError ? offList.text : offList.data.total,
+          offGet: offGet.isError ? offGet.text : offGet.data.id,
+          offSearch: offSearch.isError ? offSearch.text : offSearch.data.total,
+          offInspect: offInspect.isError ? offInspect.text : offInspect.data.pedal_check,
+          offSaveInline: offSaveInline.isError ? offSaveInline.text : offSaveInline.data.id,
+          offSaveLive: offSaveLive.text,
+          offExport: offExport.text,
+          offImport: offImport.text,
+        }));
+      await js('__demo.start()');
+      await waitFor(BOOTED); await settle();
+    }
+
     // Not connected: every pedal tool says so; get_status still answers.
     await js('__demo.stop()');
     await waitFor('!state.connected');
@@ -6802,10 +6953,11 @@ async function run() {
       setTimeout(() => c2.destroy(), 3000);
     });
     const tok = fs.readFileSync(tokenFile, 'utf8').trim();
-    const bad = JSON.parse(await hello({ type: 'hello', token: 'f'.repeat(64), contract: 1, client: { name: 'x' } }) || '{}');
+    const bad = JSON.parse(await hello({ type: 'hello', token: 'f'.repeat(64), contract: CONTRACT.contractVersion, client: { name: 'x' } }) || '{}');
+    const oldContract = JSON.parse(await hello({ type: 'hello', token: tok, contract: 1, client: { name: 'x' } }) || '{}');
     const other = JSON.parse(await hello({ type: 'hello', token: tok, contract: 99, client: { name: 'x' } }) || '{}');
     check('socket: a wrong token is refused (hello ok:false) and the connection closed', bad.type === 'hello' && bad.ok === false, JSON.stringify(bad));
-    check('socket: another contract version is refused with messages.contractMismatch', other.ok === false && other.error === MSG.contractMismatch, JSON.stringify(other));
+    check('socket: contract v1 and another contract version are refused with messages.contractMismatch', oldContract.ok === false && oldContract.error === MSG.contractMismatch && other.ok === false && other.error === MSG.contractMismatch, JSON.stringify({ oldContract, other }));
     const { createMcpServer, ANOTHER_EDITOR } = require('../src/mcp-server');
     const second = createMcpServer({ env: A.env, onCall: async () => ({ ok: true }), retryMs: 200 });
     second.start();

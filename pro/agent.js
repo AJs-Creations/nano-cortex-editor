@@ -116,7 +116,13 @@
     if (typeof v === 'string') {
       if (s.minLength !== undefined && v.length < s.minLength) return name + ' must have at least ' + s.minLength + ' characters.';
       if (s.maxLength !== undefined && v.length > s.maxLength) return name + ' must have at most ' + s.maxLength + ' characters.';
-      if (s.pattern && !new RegExp(s.pattern).test(v)) return name + (/product/i.test(where) ? ' is not a Cortex Cloud product id (a UUID from cloud_search).' : ' has the wrong format.');
+      if (s.pattern && !new RegExp(s.pattern).test(v)) {
+        return name + (/product/i.test(where)
+          ? ' is not a Cortex Cloud product id (a UUID from cloud_search).'
+          : /library_id/i.test(where)
+            ? ' is not a valid local library preset id (for example p_9f2c1a7b).'
+            : ' has the wrong format.');
+      }
     }
     if (Array.isArray(v)) {
       if (s.maxItems !== undefined && v.length > s.maxItems) return name + ' may have at most ' + s.maxItems + ' items.';
@@ -376,10 +382,16 @@
   // While a preset loads, the state still holds the last one's amounts: wait for the read, else the editor is busy.
   // Edits are checked against those amounts (loudness steps), so they wait as well.
   const PRESET_READ_MS = 5000;
-  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
+  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic', 'import_preset']);
   const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
-  // Every other tool needs the pedal, and nothing is known about it before its lists and state were read on this connection.
-  const WITHOUT_PEDAL = new Set(['get_status', 'cloud_search', 'cloud_open']);
+  // Tools that work without a connected pedal (mcp/PROTOCOL.md §4). save_preset_to_library works offline when given
+  // inline `preset` JSON and needs the pedal only when `from_current: true`.
+  const ALWAYS_OFFLINE = new Set(['get_status', 'cloud_search', 'cloud_open', 'inspect_preset', 'list_library_presets', 'get_library_preset', 'search_library_presets']);
+  function needsPedal(tool, args) {
+    if (ALWAYS_OFFLINE.has(tool)) return false;
+    if (tool === 'save_preset_to_library') return Boolean(args && args.from_current === true);
+    return true;
+  }
   async function pedalRead() {
     const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad || NanoLive.readingList || U.ui.presetReorderBusy;
     if (U.pedalUnread()) await waitUntil(() => !state.connected || !U.pedalUnread() || !coming(), PRESET_READ_MS);
@@ -825,7 +837,407 @@
       if (!outcome.sent) refuseWith(outcome.error || 'The capture was not sent.');
       return { line: 'sent ' + quote(outcome.name) + ' to the pedal’s library', result: { sent: true, name: outcome.name } };
     },
+
+    async export_current_preset(a) {
+      await presetRead({ cab: true });
+      const exp = await U.exportCurrentPresetData({
+        includeRaw: a.include_raw !== false,
+        includeExpression: a.include_expression !== false,
+        meta: a.meta || null,
+      });
+      if (!exp || !exp.ok) refuseWith((exp && exp.error) || 'Could not export the current preset.');
+      const warnings = [
+        ...(exp.notices || []),
+        ...(exp.warnings || []).map((w) => (w.path ? w.path + ': ' : '') + w.message),
+      ];
+      const summary = 'exported preset ' + exp.number + ' ' + quote(exp.name);
+      return {
+        line: summary,
+        result: {
+          summary,
+          preset: exp.data,
+          warnings,
+          unread_slots: exp.unreadSlots || [],
+          incomplete: Array.isArray(exp.data.preset.incomplete) ? [...exp.data.preset.incomplete] : [],
+        },
+      };
+    },
+
+    async inspect_preset(a) {
+      const hasPreset = a.preset !== undefined;
+      const hasId = a.library_id !== undefined;
+      if (hasPreset === hasId) refuseWith(hasPreset ? 'Give either preset or library_id, not both.' : 'Give either preset or library_id.');
+      const format = await U.ensurePresetFormat();
+      let sourceObj = a.preset;
+      let label = 'inline preset';
+      if (hasId) {
+        const lib = needNanoLibrary();
+        const got = await lib.get({ library_id: a.library_id, include_raw: true });
+        if (!got || !got.ok) refuseWith((got && got.error) || 'Could not read library preset ' + quote(a.library_id) + '.');
+        sourceObj = got.preset;
+        label = 'library preset ' + quote(got.name || a.library_id);
+      }
+      let json;
+      try { json = JSON.stringify(sourceObj); } catch { refuseWith('preset must be plain JSON data.'); }
+      const validated = NanoPresetIO.validatePresetFile(json, format.checker);
+      if (!validated.ok) {
+        return {
+          line: 'inspected ' + label + ' (' + validated.errors.length + ' error' + (validated.errors.length === 1 ? '' : 's') + ')',
+          result: {
+            ok: false,
+            format_version: (sourceObj && typeof sourceObj.formatVersion === 'string') ? sourceObj.formatVersion : null,
+            summary: null,
+            errors: validated.errors,
+            warnings: validated.warnings,
+            pedal_check: null,
+          },
+        };
+      }
+
+      const p = validated.preset;
+      const numVal = (entry, spec) => {
+        if (!entry) return null;
+        if (entry.value !== undefined && entry.value !== null) return entry.value;
+        if (entry.raw !== undefined && spec) {
+          const shown = spec.shown(entry.raw);
+          return typeof shown === 'number' ? round1(shown) : shown;
+        }
+        return null;
+      };
+      const gateRed = p.gate.reduction;
+      const gatePct = gateRed.value !== undefined ? gateRed.value
+        : (gateRed.raw >= 108 && gateRed.raw <= 208 ? gateRed.raw - 108 : null);
+      const summary = {
+        name: p.name,
+        tempo_bpm: p.tempo.value,
+        amp: {
+          gain: numVal(p.amp.gain, format.checker.controls.knob),
+          bass: numVal(p.amp.bass, format.checker.controls.knob),
+          mid: numVal(p.amp.mid, format.checker.controls.knob),
+          treble: numVal(p.amp.treble, format.checker.controls.knob),
+          level: numVal(p.amp.level, format.checker.controls.knob),
+          volume_db: numVal(p.capture.volume, format.checker.controls.volume),
+        },
+        capture: {
+          on: Boolean(p.capture.on),
+          source: p.capture.source,
+          name: p.capture.name || null,
+          hash: p.capture.hash || null,
+          cloudId: p.capture.cloudId || null,
+        },
+        cab: {
+          on: Boolean(p.cab.on),
+          source: p.cab.source,
+          name: p.cab.name || null,
+          mic: p.cab.mic || null,
+          position: p.cab.position || null,
+          has_wav: Boolean(p.cab.wav),
+        },
+        gate: {
+          on: Boolean(p.gate.on),
+          reduction_percent: gatePct,
+          raw: gateRed.raw !== undefined ? gateRed.raw : null,
+        },
+        effects: SLOTS.filter((s) => Boolean(p.effects[s])).map((s) => {
+          const fx = p.effects[s];
+          return {
+            slot: s,
+            model: fx.model || null,
+            ...(fx.id !== undefined && fx.id !== null ? { id: fx.id } : {}),
+            on: Boolean(fx.on),
+            unread: Boolean(fx.unread),
+          };
+        }),
+        expression_count: p.expression
+          ? Object.keys(p.expression.sweeps || {}).length + Object.keys(p.expression.switches || {}).length
+          : 0,
+        incomplete: Array.isArray(p.incomplete) ? [...p.incomplete] : [],
+      };
+
+      let pedalCheck = null;
+      if (state.connected && !U.pedalUnread()) {
+        if (!state.library.loaded) { try { await U.ensureLibrary(); } catch { /* inspect still succeeds */ } }
+        const snap = U.buildPedalSnapshot();
+        const plan = NanoPresetIO.planImport({ preset: p, pedal: snap, effects: format.effects, formatWarnings: validated.warnings });
+        const wantHash = p.capture.hash ? String(p.capture.hash).trim().toLowerCase() : null;
+        const wantCapName = p.capture.name ? String(p.capture.name).trim() : '';
+        const findCapIn = (list) => (list || []).find((it) => (wantHash && it.hash && ci(it.hash, wantHash)) || (wantCapName && ci(it.name, wantCapName)));
+        const capFac = findCapIn(snap.libraryFactory);
+        const capUsr = capFac ? null : findCapIn(snap.libraryUser);
+        const capLib = capFac || capUsr || null;
+        const capByHash = Boolean(capLib && wantHash && capLib.hash && ci(capLib.hash, wantHash));
+
+        const wantCabName = p.cab.name ? String(p.cab.name).trim() : '';
+        const cabFac = wantCabName ? (snap.irFactory || []).find((it) => ci(it.name, wantCabName)) : null;
+        const cabUsr = !cabFac && wantCabName ? (snap.irUser || []).find((it) => ci(it.name, wantCabName)) : null;
+        const cabLib = cabFac || cabUsr || null;
+
+        pedalCheck = {
+          connected: true,
+          capture: {
+            found: plan.capture.action === 'select-slot' || plan.capture.action === 'select-then-bypass' || Boolean(capLib),
+            match_by: plan.capture.matchedBy || (capLib ? (capByHash ? 'hash' : 'name') : 'none'),
+            slot: plan.capture.slot || null,
+            in_library: Boolean(capLib),
+            source: capFac ? 'factory' : capUsr ? 'user' : null,
+          },
+          cab: {
+            found: plan.cab.action === 'select-slot' || plan.cab.action === 'select-then-bypass' || Boolean(cabLib),
+            slot: plan.cab.slot || null,
+            in_library: Boolean(cabLib),
+            source: cabFac ? 'factory' : cabUsr ? 'user' : null,
+            mic_differs: Boolean(plan.cab.micChange),
+          },
+          unknown_effects: SLOTS.filter((s) => plan.effects[s] && plan.effects[s].action === 'skip-newer').map((s) => ({ slot: s, id: plan.effects[s].id })),
+          shared_slot_impact: {
+            capture_slot_users: plan.capture.slot ? usersOf('capture', plan.capture.slot) : null,
+            cab_slot_users: plan.cab.slot ? usersOf('cab', plan.cab.slot) : null,
+          },
+        };
+      }
+
+      return {
+        line: 'inspected preset ' + quote(p.name),
+        result: {
+          ok: true,
+          format_version: validated.data.formatVersion,
+          summary,
+          errors: [],
+          warnings: validated.warnings,
+          pedal_check: pedalCheck,
+        },
+      };
+    },
+
+    async import_preset(a, ctx) {
+      const hasPreset = a.preset !== undefined;
+      const hasId = a.library_id !== undefined;
+      if (hasPreset === hasId) refuseWith(hasPreset ? 'Give either preset or library_id, not both.' : 'Give either preset or library_id.');
+      const format = await U.ensurePresetFormat();
+      let sourceObj = a.preset;
+      if (hasId) {
+        const lib = needNanoLibrary();
+        const got = await lib.get({ library_id: a.library_id, include_raw: true });
+        if (!got || !got.ok) refuseWith((got && got.error) || 'Could not read library preset ' + quote(a.library_id) + '.');
+        sourceObj = got.preset;
+      }
+      let json;
+      try { json = JSON.stringify(sourceObj); } catch { refuseWith('preset must be plain JSON data.'); }
+      const validated = NanoPresetIO.validatePresetFile(json, format.checker);
+      if (!validated.ok) {
+        refuseWith('Preset validation failed: ' + validated.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' '));
+      }
+
+      const missingCapture = a.missing_capture === 'off' ? 'bypass' : 'keep';
+      const missingCab = a.missing_cab === 'off' ? 'bypass' : 'keep';
+      const applyExpression = Boolean(a.apply_expression);   // defaults to false (Decision #4)
+
+      const res = await U.runAgentImport({
+        validated,
+        options: { missingCapture, missingCab, applyExpression },
+        confirm: async ({ plan, sound, pinnedLabel }) => {
+          await opensDialog();
+          const el = U.el;
+          const nodes = [
+            el('p', {
+              text: 'Apply ' + quote(plan.preset.name) + ' to Preset ' + sound.n + ' · ' + quote(pinnedLabel)
+                + ' as unsaved live edits. Nothing is saved on the pedal until you click Save.',
+            }),
+          ];
+          if (U.isDirtyNow()) {
+            nodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
+          }
+
+          // Loudness jump notices so the user explicitly sees and confirms real numbers before applying.
+          const loudNotices = [];
+          const curLevel = ampOf(state.amp.level), nextLevel = round1(plan.amp.level / 25.5);
+          if (nextLevel > curLevel + C.safety.ampLevelStep + EPS) {
+            loudNotices.push('Amp Level rises from ' + curLevel.toFixed(1) + ' to ' + nextLevel.toFixed(1) + '.');
+          }
+          const curVol = round1(state.captureVolumeDb || 0), nextVol = round1(plan.capture.volumeDb);
+          if (nextVol > curVol + C.safety.captureVolumeDbStep + EPS || (nextVol > C.safety.captureVolumeDbMax + EPS && nextVol > curVol + EPS)) {
+            loudNotices.push('Capture volume rises from ' + fmtDb(curVol) + ' to ' + fmtDb(nextVol) + '.');
+          }
+          if (U.cabTone.known('level')) {
+            const curCab = round1(state.cabIR.levelDb), nextCab = round1(plan.cab.tone.levelDb);
+            if (nextCab > curCab + C.safety.cabLevelDbStep + EPS || (nextCab > C.safety.cabLevelDbMax + EPS && nextCab > curCab + EPS)) {
+              loudNotices.push('Cab level rises from ' + fmtDb(curCab) + ' to ' + fmtDb(nextCab) + '.');
+            }
+          }
+          if (loudNotices.length) {
+            nodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'agent-import-loudness' } },
+              el('h4', { text: 'Loudness change' }),
+              el('ul', { class: 'preset-io-list warn' }, ...loudNotices.map((m) => el('li', { text: m })))));
+          }
+
+          const notes = [];
+          if (plan.capture.action === 'missing') {
+            notes.push(plan.capture.message + (missingCapture === 'bypass' ? ' Capture will be switched off.' : ' The current capture will be kept.'));
+          }
+          if (plan.cab.action === 'missing') {
+            notes.push(plan.cab.message + (missingCab === 'bypass' ? ' Cab / IR will be switched off.' : ' The current cab / IR will be kept.'));
+          }
+          if (plan.cab.micChange) {
+            notes.push('Shared cab slot ' + plan.cab.micChange.slot + ' microphone will NOT be changed by import_preset (use set_cab_mic separately if wanted).');
+          }
+          if (plan.expression && plan.expression.action === 'apply') {
+            notes.push(applyExpression
+              ? 'Expression pedal assignments from the preset will be applied as live edits.'
+              : 'Expression pedal assignments in this preset will not be applied (apply_expression is off).');
+          }
+          for (const w of plan.warnings || []) notes.push(w);
+          for (const s of plan.skipped || []) notes.push(s);
+          if (notes.length) {
+            nodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'agent-import-notes' } },
+              el('h4', { text: 'Notes & warnings' }),
+              el('ul', { class: 'preset-io-list warn' }, ...notes.map((m) => el('li', { text: m })))));
+          }
+
+          const choice = await U.modal({
+            title: 'Apply ' + quote(plan.preset.name) + ' to preset ' + sound.n + ' as unsaved edits?',
+            asked: ctx.asked,
+            wide: true,
+            content: el('div', { dataset: { fk: 'agent-import-modal' } }, ...nodes),
+            buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Apply as live edits', primary: true }],
+          });
+          U.render();
+          return choice === 'ok';
+        },
+      });
+
+      if (res && res.canceled) cancelled();
+      if (!res || !res.ok) {
+        refuseWith((res && res.error) || (res && res.message) || 'Could not import preset.');
+      }
+
+      const skippedSlots = SLOTS.filter((s) => {
+        const fx = res.plan && res.plan.effects && res.plan.effects[s];
+        return Boolean(fx && (fx.action === 'skip-newer' || fx.unread));
+      });
+      return {
+        line: 'imported ' + quote(res.presetName) + ' onto preset ' + res.sound.n + ' as unsaved edits',
+        result: {
+          applied: true,
+          number: res.sound.n,
+          name: res.presetName,
+          unsaved: true,
+          skipped_slots: skippedSlots,
+          skipped: res.skipped || [],
+          failed: res.failed || [],
+          diffs: res.diffs || [],
+          missing: {
+            capture: res.plan.capture.action === 'missing' ? (missingCapture === 'bypass' ? 'off' : 'kept') : null,
+            cab: res.plan.cab.action === 'missing' ? (missingCab === 'bypass' ? 'off' : 'kept') : null,
+          },
+          preset: currentPreset(),
+        },
+      };
+    },
+
+    async list_library_presets(a) {
+      const lib = needNanoLibrary();
+      const res = await lib.list({
+        limit: a.limit,
+        offset: a.offset,
+        sort: a.sort,
+      });
+      if (!res || !res.ok) refuseWith((res && res.error) || 'Could not list presets in the local library.');
+      return {
+        line: 'listed local library (' + res.total + ' preset' + (res.total === 1 ? '' : 's') + ')',
+        result: {
+          total: res.total,
+          offset: res.offset,
+          limit: res.limit,
+          library_ready: Boolean(res.library_ready),
+          presets: res.presets,
+        },
+      };
+    },
+
+    async get_library_preset(a) {
+      const lib = needNanoLibrary();
+      const res = await lib.get({
+        library_id: a.library_id,
+        include_raw: a.include_raw !== false,
+      });
+      if (!res || !res.ok) refuseWith((res && res.error) || 'Could not read preset ' + quote(a.library_id) + ' from the local library.');
+      return {
+        line: 'read local library preset ' + quote(res.name) + ' (' + res.id + ')',
+        result: {
+          id: res.id,
+          name: res.name,
+          tags: res.tags,
+          folder: res.folder,
+          favorite: res.favorite,
+          notes: res.notes,
+          added_at: res.added_at,
+          updated_at: res.updated_at,
+          has_local_ir: res.has_local_ir,
+          preset: res.preset,
+          warnings: res.warnings,
+        },
+      };
+    },
+
+    async search_library_presets(a) {
+      const lib = needNanoLibrary();
+      const res = await lib.search(a);
+      if (!res || !res.ok) refuseWith((res && res.error) || 'Could not search the local library.');
+      return {
+        line: 'searched local library (' + res.total + ' match' + (res.total === 1 ? '' : 'es') + ')',
+        result: {
+          total: res.total,
+          offset: res.offset,
+          limit: res.limit,
+          library_ready: Boolean(res.library_ready),
+          presets: res.presets,
+        },
+      };
+    },
+
+    async save_preset_to_library(a) {
+      const fromCurrent = a.from_current === true;
+      const hasPreset = a.preset !== undefined;
+      if (fromCurrent && hasPreset) refuseWith('Give either from_current: true or preset, not both.');
+      if (!fromCurrent && !hasPreset) refuseWith('Give either from_current: true or preset.');
+
+      const lib = needNanoLibrary();
+      let presetDoc = a.preset;
+      const extraWarnings = [];
+      if (fromCurrent) {
+        await presetRead({ cab: true });
+        const exp = await U.exportCurrentPresetData({ includeRaw: true, includeExpression: true });
+        if (!exp || !exp.ok) refuseWith((exp && exp.error) || 'Could not export the current preset.');
+        presetDoc = exp.data;
+        for (const n of exp.notices || []) extraWarnings.push(n);
+      }
+      const saved = await lib.save({
+        preset: presetDoc,
+        name: a.name,
+        tags: a.tags,
+        folder: a.folder,
+        notes: a.notes,
+        favorite: a.favorite,
+      });
+      if (!saved || !saved.ok) refuseWith((saved && saved.error) || 'Could not save preset to the local library.');
+      return {
+        line: 'saved ' + quote(saved.name) + ' to local library (' + saved.id + ')',
+        result: {
+          saved: true,
+          id: saved.id,
+          name: saved.name,
+          tags: saved.tags,
+          folder: saved.folder,
+          warnings: [...extraWarnings, ...(saved.warnings || [])],
+        },
+      };
+    },
   };
+
+  function needNanoLibrary() {
+    if (!window.nanoLibrary) refuseWith('The local preset library is only available in the desktop app.');
+    return window.nanoLibrary;
+  }
 
   async function useSlot(kind, a) {
     const key = kind === 'capture' ? 'capture' : 'cab';
@@ -885,15 +1297,16 @@
     if (!def) return refuse('Unknown tool: ' + tool + '.');
     const bad = validate(def.inputSchema, args, '', tool);
     if (bad) return refuse(bad);
-    if (tool !== 'get_status' && !tool.startsWith('cloud_') && !state.connected) return refuse(C.errors.notConnected);
-    if ((def.kind === 'live' || def.kind === 'confirm') && busyNow()) return refuse(C.errors.busy);
+    const pedalNeeded = needsPedal(tool, args);
+    if (pedalNeeded && !state.connected) return refuse(C.errors.notConnected);
+    if (pedalNeeded && (def.kind === 'live' || def.kind === 'confirm') && busyNow()) return refuse(C.errors.busy);
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
-      if (!WITHOUT_PEDAL.has(tool)) await pedalRead();
+      if (pedalNeeded) await pedalRead();
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
-        await presetRead({ cab: tool === 'set_cab_mic' });   // the mic comes with the cab's level
+        await presetRead({ cab: tool === 'set_cab_mic' || tool === 'import_preset' });   // the mic comes with the cab's level
         if (tool === 'set_cab_tone' || args.cab_tone) await cabRead();
         if (presetMoved()) refusePartly(MOVED, [], []);
         boundTo = NanoLive.presetToken();
