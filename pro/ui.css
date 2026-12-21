@@ -616,12 +616,12 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 
 /* below ~1100px the header runs out of room for the full button row */
 @media (max-width: 1100px) { .head .btn kbd { display: none; } .head .btn { padding: 0 10px; } }
-@media (max-width: 860px) { #metroBtn, #refreshBtn, #saveAsBtn, .wordmark, .head .divider { display: none; } }
+@media (max-width: 860px) { #metroBtn, #refreshBtn, #saveAsBtn, #exportBtn, #importBtn, .wordmark, .head .divider { display: none; } }
 
 /* phone-width: keep the header to one row */
 @media (max-width: 600px) {
   .head { gap: 6px; padding: 0 10px; }
-  #refreshBtn, #renameBtn, #saveAsBtn, #tunerBtn, #muteBtn, #metroBtn, .btn kbd, .dirty-mark, .preset-title .num, #keysBtn, #supportBtn { display: none; }
+  #refreshBtn, #renameBtn, #saveAsBtn, #exportBtn, #importBtn, #tunerBtn, #muteBtn, #metroBtn, .btn kbd, .dirty-mark, .preset-title .num, #keysBtn, #supportBtn { display: none; }
   .btn { padding: 0 10px; }
   .status .grow, #pcText { display: none; }
   .status { justify-content: space-between; }
@@ -639,6 +639,15 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 /* ---- slot chooser inside a dialog, text inputs in dialogs */
 .modal .slots { max-height: 300px; overflow: auto; margin-bottom: 16px; }
 .modal input.search { width: 100%; margin-bottom: 16px; }
+.preset-io-section { margin: 0 0 12px; }
+.preset-io-section h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .04em; }
+.preset-io-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.45; color: var(--text); max-height: 220px; overflow: auto; }
+.preset-io-list li { margin: 3px 0; }
+.preset-io-list.warn li { color: var(--warn); }
+.preset-io-list.err li { color: var(--danger); }
+.preset-io-choice { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--raised); }
+.preset-io-choice p { margin: 0 0 8px; font-size: 13px; color: var(--warn); }
+.preset-io-choice select { width: 100%; }
 
 /* ---- tuner */
 .tuner { position: fixed; inset: 0; z-index: 45; display: flex; align-items: center; justify-content: center; background: #0008; }

@@ -321,8 +321,8 @@ async function run() {
   const menuFor = (devTools, isMac = true) => menuLabels(menuTemplate({ isMac, appName: 'Nano Cortex Editor', devTools, editorFlavor: 'pro', links: LINKS, a: new Proxy({}, { get: () => () => {} }) }));
   for (const mac of [true, false]) {
     const off = menuFor(false, mac), on = menuFor(true, mac);
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File'), off.join(','));
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File'), on.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Export Preset…') && off.includes('Import Preset…'), off.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…'), on.join(','));
   }
   // the log file on disk (src/activity-log.js, written by main for everyone): batched, capped at 2 MB, one old file
   {
@@ -6901,6 +6901,289 @@ async function run() {
     check('… and the helper answers errors.editorNotRunning again', r.isError && /Nano Cortex Editor is not running/.test(r.text), r.text);
     await closeSettings();
     mc.close();
+  }
+
+  // ---------------------------------------------------------------- single-preset JSON export & import (nano-preset)
+  {
+    const { createPresetFiles, loadFormat } = require('../src/preset-files');
+    const F = require('../pro/preset-format');
+    const fmtDir = path.join(__dirname, '..', 'format');
+    const { presetSchema, backupSchema, effects } = loadFormat(fmtDir);
+    const checker = F.createChecker({ presetSchema, backupSchema, effects });
+    const pdir = path.join(OUT, 'preset-io');
+    fs.rmSync(pdir, { recursive: true, force: true });
+    fs.mkdirSync(pdir, { recursive: true });
+
+    let nextSavePath = null, nextOpenPath = null;
+    const saveCalls = [], openCalls = [];
+    const pf = createPresetFiles({
+      formatDir: fmtDir,
+      chooseSave: async (opts) => { saveCalls.push(opts); return nextSavePath; },
+      chooseOpen: async (opts) => { openCalls.push(opts); return nextOpenPath; },
+    });
+    let pumping = true;
+    const pump = (async () => {
+      while (pumping) {
+        let q = [];
+        try { q = await js('typeof __pfb === "undefined" ? [] : __pfb.q.splice(0)'); } catch { /* reloading */ }
+        for (const c of q) {
+          const r = await pf.handle(c.op, c.arg);
+          const out = r && r.bytes ? { ...r, bytes: Buffer.from(r.bytes).toString('base64') } : r;
+          try { await js(`__pfb.done(${c.id}, ${JSON.stringify(out)})`); } catch { /* reloading */ }
+        }
+        await sleep(15);
+      }
+    })();
+    await js(`(() => {
+      window.__pfb = { n: 0, q: [], wait: {}, done(id, r) { if (r && r.bytes) r.bytes = Uint8Array.from(atob(r.bytes), c => c.charCodeAt(0)); this.wait[id](r); delete this.wait[id]; } };
+      __presetIO.setBridge((op, arg) => new Promise((res) => { const id = ++__pfb.n; __pfb.wait[id] = res; __pfb.q.push({ id, op, arg }); }));
+    })()`);
+
+    const discardEdits = async () => {
+      await js('__nanoAgentUI.discardNow()');
+      await waitFor('!state.presetDirty && document.getElementById("discardBtn").hidden');
+      await settle();
+    };
+
+    try {
+      // Load preset 1 (Princeton Clean: post2 Analog Delay is OFF, cab slot 1 is 412 V30)
+      await click('.preset-row[data-n="1"]');
+      await checkSoon('preset-io: loaded preset 1 (Princeton Clean)', async () => (await js('state.selectedPreset')) === 1 && (await js('NanoLive.presetSettled()')));
+      await settle();
+
+      // Customise cab mic+position and switched-off post2 params
+      await js(`(async () => {
+        await __nanoAgentUI.ensureLibrary();
+        await setCabIRMicPosition('Ribbon 160', 4);
+        await setCabIRLevelDb(-1.5);
+        await setCabIRHighPassHz(95);
+        await setCabIRLowPassHz(7800);
+        const b = state.blocks.post2;
+        const mix = b.params.find(p => p.name === 'Mix');
+        const fb = b.params.find(p => p.name === 'Feedback');
+        if (mix) { mix.value = 33; await setFXParam('post2', mix); }
+        if (fb) { fb.value = 45; await setFXParam('post2', fb); }
+        state.amp.gain = 175; await setAmpKnob('gain', 175);
+        render();
+      })()`);
+      await waitFor('!NanoLive.edits.pending() && gattWriteQueue.length === 0 && state.presetDirty && !document.getElementById("discardBtn").hidden');
+      await settle();
+
+      // 1. Export current preset via real click on #exportBtn
+      const exportedFile = path.join(pdir, 'princeton-clean.nano-preset.json');
+      nextSavePath = exportedFile;
+      await js('__demo.fx.bad.length = 0; 0');
+      await click('#exportBtn');
+      await checkSoon('export preset writes sanitized .nano-preset.json via native save dialog', () => fs.existsSync(exportedFile));
+      const exportedText = fs.readFileSync(exportedFile, 'utf8');
+      const exportedCheck = checker.check(exportedText);
+      const exportedObj = JSON.parse(exportedText);
+      check('exported preset passes nano-preset schema with 0 errors and 0 warnings',
+        saveCalls[0] && saveCalls[0].defaultName === 'Princeton Clean.nano-preset.json'
+        && exportedCheck.ok && exportedCheck.errors.length === 0 && exportedCheck.warnings.length === 0,
+        JSON.stringify({ defaultName: saveCalls[0] && saveCalls[0].defaultName, errors: exportedCheck.errors, warnings: exportedCheck.warnings }));
+      check('exported preset keeps cab mic+pos (Ribbon 160 pos 4), switched-off post2 params (Mix=33, Feedback=45), references capture only, and never queries off FX',
+        exportedObj.preset.cab.mic === 'Ribbon 160' && exportedObj.preset.cab.position === 4
+        && exportedObj.preset.effects.post2.on === false && exportedObj.preset.effects.post2.params.Mix.value === 33 && exportedObj.preset.effects.post2.params.Feedback.value === 45
+        && !('wav' in exportedObj.preset.cab) && !('cns' in exportedObj.preset.capture)
+        && (await js('__demo.fx.bad.length')) === 0,
+        JSON.stringify({ cab: exportedObj.preset.cab, post2: exportedObj.preset.effects.post2 }));
+
+      // 2. Switch to preset 3 (discard edits on preset 1 first) and rename preset 3 to "Empty" (not free!)
+      await discardEdits();
+      await click('.preset-row[data-n="3"]');
+      await checkSoon('preset-io: switched to preset 3', async () => (await js('state.selectedPreset')) === 3 && (await js('NanoLive.presetSettled()')));
+      await js('state.presetNames.set(3, "Empty"); __ui.sideSig = ""; render(); 0');
+      await settle();
+
+      // 3. Import: Cancel sends nothing
+      nextOpenPath = exportedFile;
+      let n0 = await mark();
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+      const modalTxt = await js('document.querySelector(\'[data-fk="preset-import-modal"]\').textContent');
+      check('import confirm modal shows preset name, target preset "Empty", unsaved-live-edits notice, and cab mic shared-slot warning',
+        /Princeton Clean/.test(modalTxt) && /Preset 3/.test(modalTxt) && /Empty/.test(modalTxt) && /unsaved live edits/i.test(modalTxt) && /Ribbon 160, position 4/.test(modalTxt),
+        modalTxt.slice(0, 300));
+      await click('.modal-bg .modal .row button:first-child');   // Cancel
+      await waitFor('!document.querySelector(".modal-bg")');
+      check('import Cancel sends zero Bluetooth packets', (await txSince(n0)).length === 0, JSON.stringify(await txSince(n0)));
+
+      // 4. Import: Confirm applies everything as unsaved live edits (no Save, off block applied, never queries off FX, cab mic+pos preserved)
+      n0 = await mark();
+      await js('__demo.fx.bad.length = 0; 0');
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+      await click('.modal-bg .modal .row button.primary');
+      await checkSoon('import finishes and marks preset as unsaved changes', async () => await js('!__ui.presetIOBusy && state.presetDirty && !document.getElementById("dirtyMark").hidden && !document.getElementById("discardBtn").hidden'), 10000);
+      const txImp = await txSince(n0);
+      const afterImp = await js(`({
+        dirty: state.presetDirty,
+        ampGain: state.amp.gain,
+        cabName: state.currentIR.shortName,
+        cabMic: state.cabIR.mic,
+        cabPos: Number(state.cabIR.position),
+        post2Model: state.blocks.post2.model,
+        post2On: state.blocks.post2.on,
+        post2Mix: state.blocks.post2.params.find(p => p.name === 'Mix')?.value,
+        badReads: __demo.fx.bad.slice(),
+      })`);
+      check('round-trip import applies switched-off post2 (Analog Delay Mix=33, off), preserves cab mic+pos (412 V30 / Ribbon 160 pos 4), NEVER sends Save (type 3), and NEVER queries off FX',
+        afterImp.dirty === true
+        && Math.abs(afterImp.ampGain - 175) <= 1
+        && afterImp.cabName === '412 V30' && afterImp.cabMic === 'Ribbon 160' && afterImp.cabPos === 4
+        && afterImp.post2Model === 'Analog Delay' && afterImp.post2On === false && Math.abs(afterImp.post2Mix - 33) <= 1
+        && afterImp.badReads.length === 0
+        && !txImp.some((t) => /^TX save preset/i.test(t))
+        && txImp.some((t) => /Post FX 2 model select Analog Delay/.test(t))
+        && txImp.some((t) => /Cab mic\/position Ribbon 160 pos 4/.test(t)),
+        JSON.stringify({ afterImp, saveTx: txImp.filter((t) => /save/i.test(t)) }));
+
+      await discardEdits();
+
+      // 5. Invalid JSON and wrong formatVersion rejected with clear modal and 0 TX
+      const badJsonFile = path.join(pdir, 'broken.json');
+      fs.writeFileSync(badJsonFile, '{ broken json');
+      nextOpenPath = badJsonFile;
+      n0 = await mark();
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="import-errors"]\')');
+      check('invalid JSON shows clear error modal and sends nothing',
+        /not valid JSON/i.test(await js('document.querySelector(\'[data-fk="import-errors"]\').textContent')) && (await txSince(n0)).length === 0);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+
+      const badVerFile = path.join(pdir, 'wrong-ver.nano-preset.json');
+      fs.writeFileSync(badVerFile, exportedText.replace(F.VERSION, '2.0'));
+      nextOpenPath = badVerFile;
+      n0 = await mark();
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="import-errors"]\')');
+      check('wrong schema version shows clear error modal and sends nothing',
+        /reads version/i.test(await js('document.querySelector(\'[data-fk="import-errors"]\').textContent')) && (await txSince(n0)).length === 0);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+
+      // 6. Missing capture & missing cab warning: does not silently substitute slotHint
+      const missingObj = JSON.parse(exportedText);
+      missingObj.preset.name = 'Missing Refs';
+      missingObj.preset.capture.name = 'Missing Boutique Amp';
+      missingObj.preset.capture.hash = null;
+      missingObj.preset.capture.source = 'pedal';
+      missingObj.preset.capture.slotHint = 2;
+      missingObj.preset.cab.name = 'Missing 212 Cab';
+      missingObj.preset.cab.source = 'pedal';
+      missingObj.preset.cab.mic = null;
+      missingObj.preset.cab.position = null;
+      missingObj.preset.cab.slotHint = 3;
+      const missingFile = path.join(pdir, 'missing.nano-preset.json');
+      fs.writeFileSync(missingFile, JSON.stringify(missingObj, null, 2));
+      const beforeCap = await js('state.currentCapture.name');
+      const beforeCab = await js('state.currentIR.shortName');
+      nextOpenPath = missingFile;
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="import-missing-capture"]\') && !!document.querySelector(\'[data-fk="import-missing-cab"]\')');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="import-report"]\')', 10000);
+      const reportTxt = await js('document.querySelector(\'[data-fk="import-report"]\').textContent');
+      check('missing capture & cab warn clearly, keep current capture/cab (never substitute slotHint), and report skipped items',
+        /Missing Boutique Amp/.test(reportTxt) && /Missing 212 Cab/.test(reportTxt)
+        && (await js('state.currentCapture.name')) === beforeCap
+        && (await js('state.currentIR.shortName')) === beforeCab
+        && (await js('__demo.fx.bad.length')) === 0,
+        reportTxt.slice(0, 300));
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      await discardEdits();
+
+      // 7. Preset switch mid-import stops immediately without landing edits on the new preset
+      nextOpenPath = exportedFile;
+      await js('__demo.hooks.writeDelay = 40; 0');
+      await click('#importBtn');
+      await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('__ui.presetIOBusy');
+      await sleep(80);
+      await js('NanoLive.loadStarts(); state.selectedPreset = 4; 0');
+      await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
+      const abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
+      check('preset switch mid-import stops immediately and shows clear abort notice',
+        /switched to another preset mid-import/i.test(abortTxt) && /Nothing was saved/i.test(abortTxt),
+        abortTxt);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      await js('__demo.hooks.writeDelay = 0; __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      await settle();
+
+      // 8. Single-packet 0xC1 state reply compatibility during post-import read-back (503B [0xF7, 0xC1])
+      {
+        await waitFor('fxReads.owed === 0 && state.stateMode === "idle"');
+        const c1Res = await js(`(async () => {
+          const enc = (s) => Array.from(new TextEncoder().encode(s));
+          const varint = (v) => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+          const len = (f, b) => [...varint((f << 3) | 2), ...varint(b.length), ...b];
+          const num = (f, v) => [...varint(f << 3), ...varint(v)];
+          // Build a 503B single-packet 0xC1 state reply for preset 3 (index 2), dirty=1, matching preset 3's off FX (pre1..post2 off, post3 on), gain=175
+          const body = [
+            ...num(3, 175), ...num(4, 150), ...num(5, 140), ...num(6, 130), ...num(7, 150),
+            ...num(9, 1), ...num(11, 4), ...num(12, 1), ...num(13, 2),
+            ...len(24, enc('2.3.0')), ...len(31, [1, 1, 1, 1, 0]), ...num(41, 1),
+          ];
+          const targetLen = 503;
+          let pad = targetLen - body.length - 4 - 4;
+          if (pad < 128) pad++;
+          const full = [...body, ...len(99, Array(pad).fill(0)), 2, 0, 0, 0];
+          const pkt = [targetLen & 0xFF, 0xC0 | ((targetLen >> 8) & 0x3F), ...full];
+          __demo.fx.bad.length = 0;
+          __demo.hooks.dropStateReads = true;
+          const beforeReads = NanoLive.stateReads;
+          const readP = NanoLive.readCurrentState(3000);
+          await waitUntil(() => state.stateMode === 'current', 1000);
+          window.onC305({ target: { value: { buffer: Uint8Array.from(pkt).buffer } } });
+          const ok = await readP;
+          __demo.hooks.dropStateReads = false;
+          await new Promise(r => setTimeout(r, 80));
+          return {
+            ok,
+            hdr: [pkt[0], pkt[1]],
+            readsGrew: NanoLive.stateReads > beforeReads,
+            preset: state.selectedPreset,
+            dirty: state.presetDirty,
+            gain: state.amp.gain,
+            post2On: state.blocks.post2.on,
+            settled: fxReads.settled === fxReads.change,
+            badReads: __demo.fx.bad.slice(),
+          };
+        })()`);
+        check('single-packet 0xC1 (503B [0xF7,0xC1]) post-import state read-back parses cleanly, keeps preset dirty and post2 off, and never queries off FX',
+          c1Res.ok && c1Res.hdr[0] === 0xF7 && c1Res.hdr[1] === 0xC1 && c1Res.readsGrew
+          && c1Res.preset === 3 && c1Res.dirty === true && c1Res.gain === 175 && c1Res.post2On === false
+          && c1Res.settled && c1Res.badReads.length === 0,
+          JSON.stringify(c1Res));
+        await js('__demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+      }
+
+      // 9. Export refused while syncing or disconnected
+      const syncRefusal = await js(`(async () => {
+        const b = NanoLive.edits.begin('control:0');
+        try { return await __presetIO.exportPreset(); } finally { NanoLive.edits.done('control:0', b); }
+      })()`);
+      check('export refuses clearly while edits are still syncing', syncRefusal && !syncRefusal.ok && /syncing/i.test(syncRefusal.error || ''));
+      await js('__demo.stop()');
+      await waitFor('!state.connected');
+      await frame();
+      const discRefusal = await js('__presetIO.exportPreset()');
+      check('disconnected: Export and Import buttons are disabled and export refuses clearly',
+        (await js('document.getElementById("exportBtn").disabled && document.getElementById("importBtn").disabled'))
+        && discRefusal && !discRefusal.ok && /Connect/i.test(discRefusal.error || ''),
+        JSON.stringify(discRefusal));
+      await js('__demo.start()');
+      await waitFor(BOOTED); await settle();
+    } finally {
+      pumping = false;
+      await pump;
+      fs.rmSync(pdir, { recursive: true, force: true });
+    }
   }
 
   check('no console errors', consoleErrors.length === 0, consoleErrors.join(' | '));

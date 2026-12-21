@@ -45,6 +45,10 @@ contextBridge.exposeInMainWorld('nanoShell', {
   // Custom metronome samples (src/metro-samples.js): op is pick | save | load | reset | discard, role accent | main | sub.
   // The shell shows the file dialog and answers with that role's bytes; the page never passes a path.
   metroSample: (op, role) => ipcRenderer.invoke('metro-sample', String(op), String(role)),
+  // Single-preset JSON export/import (src/preset-files.js): op is format | export | open. The shell owns the native
+  // file dialogs and disk I/O; the page never names a path.
+  presetFile: (op, arg) => ipcRenderer.invoke('preset-file', String(op), arg && typeof arg === 'object' ? arg : {}),
+  onPresetAction: (fn) => ipcRenderer.on('preset-action', (_e, action) => fn(String(action || ''))),
 });
 
 // <nanoAgent> AI assistants (src/mcp-shell.js, mcp/PROTOCOL.md). The UX test loads exactly this block as its preload.

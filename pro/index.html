@@ -37,6 +37,8 @@
       <button class="btn ghost" id="metroBtn" title="Metronome (N)">Metronome</button>
       <button class="btn ghost" id="renameBtn" title="Rename this preset on the pedal">Rename</button>
       <button class="btn ghost" id="saveAsBtn" title="Save the current sound into another preset slot (⇧⌘S)">Save as…</button>
+      <button class="btn ghost" id="exportBtn" data-fk="export-preset" title="Export the current preset to a JSON file (⇧⌘E)">Export…</button>
+      <button class="btn ghost" id="importBtn" data-fk="import-preset" title="Import a preset JSON file as unsaved live edits (⇧⌘O)">Import…</button>
       <button class="btn ghost" id="refreshBtn" title="Re-read everything from the pedal">Refresh</button>
       <button class="btn" id="connectBtn">Connect</button>
       <button class="btn outline" id="discardBtn" title="Throw away the unsaved edits and reload the preset as saved on the pedal" hidden>Discard</button>
@@ -124,6 +126,8 @@
   <script src="live-sync.js"></script>
   <script src="links.js"></script>
   <script src="capture-text.js"></script>
+  <script src="preset-format.js"></script>
+  <script src="preset-io.js"></script>
   <script src="transfer.js"></script>
   <script src="ui.js"></script>
   <script src="agent.js"></script>
