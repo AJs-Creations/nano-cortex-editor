@@ -32,6 +32,7 @@
       <div class="preset-title" id="presetTitle"></div>
       <span class="dirty-mark" id="dirtyMark" hidden>Unsaved changes</span>
       <div class="grow"></div>
+      <button class="btn ghost" id="libraryBtn" data-fk="library-tab-btn" aria-pressed="false" title="Browse local preset library">Library</button>
       <button class="btn ghost" id="tunerBtn" title="Tuner (T)">Tuner</button>
       <button class="btn ghost" id="muteBtn" title="Mute Guitar Input" aria-label="Mute Guitar Input" aria-pressed="false" disabled>Mute</button>
       <button class="btn ghost" id="metroBtn" title="Metronome (N)">Metronome</button>
@@ -65,6 +66,8 @@
       <section class="inspector" id="inspector" aria-label="Selected stage"></section>
       <div class="veil" id="veil" hidden></div>
     </main>
+
+    <section class="lib-view" id="libraryView" data-fk="library-view" aria-label="Local preset library" hidden></section>
 
     <div class="drawer dev-only" id="drawer"><div class="drawer-inner" id="logView"></div></div>
 
@@ -129,9 +132,11 @@
   <script src="capture-text.js"></script>
   <script src="preset-format.js"></script>
   <script src="preset-io.js"></script>
+  <script src="library-core.js"></script>
   <script src="backup-restore.js"></script>
   <script src="transfer.js"></script>
   <script src="ui.js"></script>
   <script src="agent.js"></script>
+  <script src="library-ui.js"></script>
 </body>
 </html>

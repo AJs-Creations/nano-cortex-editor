@@ -42,7 +42,8 @@ function menuTemplate({ isMac, appName, devTools, editorFlavor, links, a }) {
       label: 'View',
       submenu: [
         { label: 'Editor', accelerator: 'CmdOrCtrl+1', click: () => a.show('editor') },
-        { label: 'Cortex Cloud', accelerator: 'CmdOrCtrl+2', click: () => a.show('cloud') },
+        { label: 'Library', accelerator: 'CmdOrCtrl+2', click: () => a.show('library') },
+        { label: 'Cortex Cloud', accelerator: 'CmdOrCtrl+3', click: () => a.show('cloud') },
         ...devItems,
         { type: 'separator' },
         { role: 'togglefullscreen' },

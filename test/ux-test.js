@@ -255,13 +255,41 @@ function setUpAgent() {
     log: (line) => agentT.log.push('[preset-library] ' + line),
   });
   agentT.onLibraryGet = null;
+  agentT.libraryExportsDir = path.join(agentT.home, 'exports');
+  agentT.libraryReveals = 0;
+  agentT.nextExportFilename = null;
   ipcMain.handle('preset-library', async (e, op, arg) => {
     if (!(wc && !wc.isDestroyed() && e.sender === wc)) return { ok: false, error: 'Not allowed.' };
-    const r = await agentT.library.handle(String(op), arg && typeof arg === 'object' ? arg : {});
-    if (op === 'get' && agentT.onLibraryGet) {
+    const cleanOp = String(op);
+    const cleanArg = arg && typeof arg === 'object' ? arg : {};
+    if (cleanOp === 'reveal') {
+      agentT.libraryReveals++;
+      return { ok: true, dir: agentT.libraryDir };
+    }
+    if (cleanOp === 'export-preset') {
+      const subDir = path.join(agentT.libraryExportsDir, 'exp-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6));
+      fs.mkdirSync(subDir, { recursive: true });
+      const fileName = agentT.nextExportFilename || 'exported.nano-preset.json';
+      agentT.nextExportFilename = null;
+      const targetPath = path.join(subDir, fileName);
+      const res = await agentT.library.exportPresetToPath({
+        library_id: cleanArg.library_id,
+        includeIrWav: Boolean(cleanArg.includeIrWav),
+        targetPath,
+      });
+      return res && res.ok ? { ...res, targetPath } : res;
+    }
+    if (cleanOp === 'export-backup') {
+      const subDir = path.join(agentT.libraryExportsDir, 'bk-' + Date.now());
+      fs.mkdirSync(subDir, { recursive: true });
+      const targetPath = path.join(subDir, 'backup-' + cleanArg.backupId + '.nano-backup.json');
+      return agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
+    }
+    const r = await agentT.library.handle(cleanOp, cleanArg);
+    if (cleanOp === 'get' && agentT.onLibraryGet) {
       const fn = agentT.onLibraryGet;
       agentT.onLibraryGet = null;
-      await fn(arg, r);
+      await fn(cleanArg, r);
     }
     return r;
   });
@@ -341,7 +369,7 @@ async function run() {
   const menuFor = (devTools, isMac = true) => menuLabels(menuTemplate({ isMac, appName: 'Nano Cortex Editor', devTools, editorFlavor: 'pro', links: LINKS, a: new Proxy({}, { get: () => () => {} }) }));
   for (const mac of [true, false]) {
     const off = menuFor(false, mac), on = menuFor(true, mac);
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Export Preset…') && off.includes('Import Preset…') && off.includes('Back Up Pedal…'), off.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Library') && off.includes('Export Preset…') && off.includes('Import Preset…') && off.includes('Back Up Pedal…'), off.join(','));
     check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…') && on.includes('Back Up Pedal…'), on.join(','));
   }
   // the log file on disk (src/activity-log.js, written by main for everyone): batched, capped at 2 MB, one old file
@@ -8234,6 +8262,241 @@ async function run() {
           JSON.stringify({ bogusBannerHidden, unkState, txUnk }));
       }
     }
+  }
+
+  // ---------------------------------------------------------------- Phase C: Offline Local Library UI
+  {
+    const cryptoMod = require('crypto');
+    const examplePreset = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'examples', 'blues-club.nano-preset.json'), 'utf8'));
+    const exampleBackup = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'examples', 'whole-pedal.nano-backup.json'), 'utf8'));
+
+    // Prepare a preset with XSS characters in its name and a valid Cortex Cloud UUID, plus a preset with a cached IR WAV!
+    const xssPreset = structuredClone(examplePreset);
+    xssPreset.preset.name = '<img src=x onerror=alert(1)> Club';
+    xssPreset.preset.capture.cloudId = '12345678-abcd-4321-8765-abcdef012345';
+    xssPreset.preset.capture.source = 'cloud';
+    xssPreset.preset.amp.level = { value: 9.5, raw: 242 }; // triggers loudness warning on Send to Pedal!
+
+    const wavHeader = Buffer.alloc(44);
+    wavHeader.write('RIFF', 0, 'ascii');
+    wavHeader.writeUInt32LE(36 + 32, 4);
+    wavHeader.write('WAVE', 8, 'ascii');
+    wavHeader.write('fmt ', 12, 'ascii');
+    wavHeader.writeUInt32LE(16, 16);
+    wavHeader.writeUInt16LE(1, 20);
+    wavHeader.writeUInt16LE(1, 22);
+    wavHeader.writeUInt32LE(48000, 24);
+    wavHeader.writeUInt32LE(96000, 28);
+    wavHeader.writeUInt16LE(2, 32);
+    wavHeader.writeUInt16LE(16, 34);
+    wavHeader.write('data', 36, 'ascii');
+    wavHeader.writeUInt32LE(32, 40);
+    const sampleWav = Buffer.concat([wavHeader, Buffer.alloc(32, 0x22)]);
+    const sampleWavMd5 = cryptoMod.createHash('md5').update(sampleWav).digest('hex');
+
+    const irPreset = structuredClone(examplePreset);
+    irPreset.preset.name = 'Cloud IR Stage';
+    irPreset.preset.tempo.value = 132;
+    irPreset.preset.cab = {
+      ...irPreset.preset.cab,
+      source: 'cloud',
+      cloudId: 'abcdef01-2345-4678-9abc-def012345678',
+      mic: null,
+      position: null,
+      wav: { file: 'irs/stage-cab.wav', md5: sampleWavMd5 },
+    };
+
+    const seedRes = await agentT.library.save({ preset: xssPreset, tags: ['blues'], folder: 'Live Set', notes: 'Initial offline note' });
+    const seedIndexBefore = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'index.json'), 'utf8'));
+    const origPresetPath = path.join(agentT.libraryDir, seedIndexBefore.entries[seedRes.id].file);
+    const origPresetBytes = fs.readFileSync(origPresetPath);
+    const origPresetSha = seedIndexBefore.entries[seedRes.id].sha256;
+
+    // C1. Disconnected-first: stop demo pedal so #veil (ConnectCard) is active, then open Library tab offline!
+    await js('__demo.stop(); 0');
+    await waitFor('!state.connected && !document.getElementById("veil").hidden', 5000);
+    await click('[data-fk="library-tab-btn"]');
+    await waitFor('!document.getElementById("libraryView").hidden && !!document.querySelector(\'[data-fk="lib-row"]\')', 5000);
+    await settle();
+
+    const offlineCheck = await js(`(() => {
+      const lv = document.getElementById('libraryView');
+      const veil = document.getElementById('veil');
+      const lvRect = lv.getBoundingClientRect();
+      const veilDisplay = getComputedStyle(veil.parentElement).display;
+      const injected = document.querySelectorAll('#libraryView img, #libraryView script').length;
+      return {
+        connected: state.connected,
+        lvVisible: !lv.hidden && lvRect.width > 800 && lvRect.height > 400,
+        mainHidden: veilDisplay === 'none',
+        injected,
+      };
+    })()`);
+    check('Phase C offline browsing: Library opens completely offline with ConnectCard hidden and zero XSS DOM injection',
+      offlineCheck.connected === false && offlineCheck.lvVisible === true && offlineCheck.mainHidden === true && offlineCheck.injected === 0,
+      JSON.stringify(offlineCheck));
+
+    // Select the XSS-named preset offline -> inspect blocks, verify Send to Pedal is disabled while disconnected!
+    await click('[data-fk="lib-row"][data-id="' + seedRes.id + '"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-preset-inspector"]\')', 5000);
+    await click('[data-fk="lib-chain-block-cab"]');
+    await settle();
+    const inspOffline = await js(`(() => {
+      const name = document.querySelector('[data-fk="lib-insp-name"]')?.textContent || '';
+      const sendDisabled = document.querySelector('[data-fk="lib-send-btn"]')?.disabled;
+      const blockText = document.querySelector('[data-fk="lib-block-details"]')?.textContent || '';
+      const chainCount = document.querySelectorAll('[data-fk^="lib-chain-block-"]').length;
+      const hasIncomplete = /Incomplete: irPhase/.test(document.querySelector('[data-fk="lib-preset-inspector"]')?.textContent || '');
+      return { name, sendDisabled, blockText, chainCount, hasIncomplete };
+    })()`);
+    check('Phase C offline inspector: shows 8-stage chain, cab HPF/LPF/raw details, incomplete badges, escaped name, and disables Send to Pedal offline',
+      inspOffline.name === '<img src=x onerror=alert(1)> Club'
+      && inspOffline.sendDisabled === true
+      && inspOffline.chainCount === 8
+      && /High Pass/.test(inspOffline.blockText) && /Low Pass/.test(inspOffline.blockText) && /raw/.test(inspOffline.blockText)
+      && inspOffline.hasIncomplete === true,
+      JSON.stringify(inspOffline));
+
+    // Switch List <-> Grid toggle
+    await click('[data-fk="lib-view-grid"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-grid"]\')', 3000);
+    const hasGridCard = await js('!!document.querySelector(\'[data-fk="lib-card"][data-id="' + seedRes.id + '"]\')');
+    await click('[data-fk="lib-view-list"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-list"]\')', 3000);
+    check('Phase C List/Grid toggle switches cleanly', hasGridCard === true);
+
+    // C2. Folder / Tag / Favorite / Note persistence (NEVER mutates original .nano-preset.json!)
+    await click('[data-fk="lib-folder-new"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-folder-name-input"]\')', 4000);
+    await js('(() => { const i = document.querySelector(\'[data-fk="lib-folder-name-input"]\'); i.value = "Tour Rig"; i.dispatchEvent(new Event("input", { bubbles: true })); })()');
+    await click('.modal-bg .modal .row button.primary');
+    await waitFor('!document.querySelector(".modal-bg")', 4000);
+    await waitFor('!!document.querySelector(\'[data-fk="lib-folder-row"][data-folder="Tour Rig"]\')', 4000);
+
+    // Toggle favorite, assign folder "Tour Rig", add tag "live", edit notes -> blur to save!
+    await click('[data-fk="lib-meta-fav"]');
+    await waitFor('document.querySelector(\'[data-fk="lib-meta-fav"]\')?.getAttribute("aria-pressed") === "true"', 4000);
+    await js('(() => { const s = document.querySelector(\'[data-fk="lib-meta-folder"]\'); s.value = "Tour Rig"; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
+    await waitFor('document.querySelector(\'[data-fk="lib-meta-folder"]\')?.value === "Tour Rig"', 4000);
+    await js('(() => { const i = document.querySelector(\'[data-fk="lib-meta-tag-input"]\'); i.value = "live"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()');
+    await waitFor('/live/.test(document.querySelector(\'[data-fk="lib-meta-tags"]\')?.textContent || "")', 4000);
+    await js('(() => { const t = document.querySelector(\'[data-fk="lib-meta-notes"]\'); t.value = "Strat neck pickup <b>test</b>"; t.dispatchEvent(new Event("blur", { bubbles: true })); })()');
+    await settle();
+    await waitFor('__libraryUI.state.presets.find(p => p.id === "' + seedRes.id + '")?.notes === "Strat neck pickup <b>test</b>"', 4000);
+
+    const afterIndexC = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'index.json'), 'utf8'));
+    const savedEntryC = afterIndexC.entries[seedRes.id];
+    const origBytesAfterMeta = fs.readFileSync(origPresetPath);
+    check('Phase C metadata persistence: favorite/folder/tag/notes persist in index.json and NEVER mutate original .nano-preset.json',
+      savedEntryC.favorite === true
+      && savedEntryC.folder === 'Tour Rig'
+      && savedEntryC.tags.includes('blues') && savedEntryC.tags.includes('live')
+      && savedEntryC.notes === 'Strat neck pickup <b>test</b>'
+      && origPresetBytes.equals(origBytesAfterMeta)
+      && savedEntryC.sha256 === origPresetSha,
+      JSON.stringify(savedEntryC));
+
+    // C3. Drag-and-drop safety: reject .cns/.nam/.bin with inline alert and ZERO pedal writes!
+    const dropRejectRes = await js(`(async () => {
+      const lv = document.getElementById('libraryView');
+      const countBefore = __libraryUI.state.presets.length;
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([1, 2, 3])], 'evil-amp.cns'));
+      dt.items.add(new File([new Uint8Array([4, 5, 6])], 'rig.nam'));
+      dt.items.add(new File([new Uint8Array([7, 8, 9])], 'weights.bin'));
+      lv.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      await new Promise((r) => setTimeout(r, 150));
+      const alertEl = document.querySelector('[data-fk="lib-drop-alert"]');
+      return { text: alertEl ? alertEl.textContent : '', countBefore, countAfter: __libraryUI.state.presets.length };
+    })()`);
+    check('Phase C drag-and-drop rejects .cns/.nam/.bin with clear inline message and adds zero files',
+      /Capture files can’t be stored in the preset library/i.test(dropRejectRes.text) && dropRejectRes.countAfter === dropRejectRes.countBefore,
+      JSON.stringify(dropRejectRes));
+
+    // C4. Import folder payload (preset + irs/*.wav) and test Export JSON with IR checkbox OFF by default!
+    const irImportRes = await js(`__libraryUI.handleDroppedPayloads([{
+      name: 'cloud-ir-stage.nano-preset.json',
+      bytes: new TextEncoder().encode(${JSON.stringify(JSON.stringify(irPreset))}),
+      irFiles: [{ relPath: 'irs/stage-cab.wav', bytes: new Uint8Array(${JSON.stringify([...sampleWav])}) }],
+    }])`);
+    const irId = irImportRes && irImportRes.results && irImportRes.results[0] && irImportRes.results[0].id;
+    await waitFor('!!document.querySelector(\'[data-fk="lib-row"][data-id="' + irId + '"]\')', 5000);
+    await click('[data-fk="lib-row"][data-id="' + irId + '"]');
+    await waitFor('document.querySelector(\'[data-fk="lib-insp-name"]\')?.textContent === "Cloud IR Stage"', 5000);
+
+    // Open Export JSON… modal -> check IR WAV checkbox is OFF by default and NO capture export option exists!
+    agentT.nextExportFilename = 'stage-no-ir.nano-preset.json';
+    await click('[data-fk="lib-export-btn"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-export-modal"]\')', 4000);
+    const exportModalState = await js(`(() => {
+      const cb = document.querySelector('[data-fk="lib-export-include-ir"]');
+      const txt = document.querySelector('[data-fk="lib-export-modal"]')?.textContent || '';
+      return { exists: !!cb, checked: cb ? cb.checked : null, disabled: cb ? cb.disabled : null, mentionsCaptureExport: /include capture/i.test(txt) };
+    })()`);
+    await click('.modal-bg .modal .row button.primary');
+    await waitFor('!document.querySelector(".modal-bg")', 5000);
+
+    const exportedDirs = fs.readdirSync(agentT.libraryExportsDir);
+    const expOffDir = path.join(agentT.libraryExportsDir, exportedDirs[0]);
+    const expOffJson = JSON.parse(fs.readFileSync(path.join(expOffDir, 'stage-no-ir.nano-preset.json'), 'utf8'));
+    check('Phase C Export JSON: IR WAV checkbox is OFF by default, no capture export offered, exported JSON omits cab.wav',
+      exportModalState.exists === true && exportModalState.checked === false && exportModalState.disabled === false
+      && exportModalState.mentionsCaptureExport === false
+      && !expOffJson.preset.cab.wav && !fs.existsSync(path.join(expOffDir, 'irs')),
+      JSON.stringify({ exportModalState, hasWav: Boolean(expOffJson.preset.cab.wav) }));
+
+    // Also test dropping a .nano-backup.json -> offers Add to Backups / Extract modal -> Add to Backups!
+    const backupDropPromise = js(`__libraryUI.handleDroppedPayloads([{
+      name: 'whole-pedal.nano-backup.json',
+      bytes: new TextEncoder().encode(${JSON.stringify(JSON.stringify(exampleBackup))}),
+    }])`);
+    await waitFor('!!document.querySelector(\'[data-fk="lib-backup-drop-modal"]\')', 5000);
+    const bkButtons = await js('[...document.querySelectorAll(".modal-bg .modal .row button")].map(b => b.textContent)');
+    await js('[...document.querySelectorAll(".modal-bg .modal .row button")].find(b => /Add to Backups/.test(b.textContent)).click()');
+    await waitFor('!document.querySelector(".modal-bg")', 5000);
+    await backupDropPromise;
+    check('Phase C .nano-backup.json drop offers Add to Backups and Extract Presets to Library',
+      bkButtons.some((b) => /Add to Backups/.test(b)) && bkButtons.some((b) => /Extract \d+ Presets/.test(b)),
+      JSON.stringify(bkButtons));
+
+    // C5. Send to Pedal: reconnect demo pedal -> open Library -> Send to Pedal opens confirmation dialog & applies unsaved live edits ONLY (zero type-3 Save packets!)
+    await js('__demo.start(); 0');
+    await waitFor(BOOTED);
+    await settle();
+    await click('[data-fk="lib-row"][data-id="' + seedRes.id + '"]');
+    await waitFor('document.querySelector(\'[data-fk="lib-send-btn"]\')?.disabled === false', 5000);
+
+    const mSend = await mark();
+    await click('[data-fk="lib-send-btn"]');
+    await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')', 5000);
+    const sendModal = await js(`(() => ({
+      title: document.querySelector('.modal-bg .modal h2')?.textContent || '',
+      hasLoudness: !!document.querySelector('[data-fk="import-loudness"]'),
+      body: document.querySelector('[data-fk="preset-import-modal"]')?.textContent || '',
+    }))()`);
+    await click('.modal-bg .modal .row button.primary');
+    await waitFor('!document.querySelector(".modal-bg")', 10000);
+    await settle();
+    // Dismiss import report modal if present (missing capture/cab notes)
+    if (await js('!!document.querySelector(\'[data-fk="import-report"]\')')) {
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")', 4000);
+    }
+    const txSend = await txSince(mSend);
+    const afterSend = await js('({ viewTab: __nanoAgentUI.getViewTab(), dirty: state.presetDirty, ampLevel: state.amp.level })');
+    const sentSaveFrame = txSend.some((t) => /Save preset|TX Save\b/i.test(t));
+    check('Phase C Send to Pedal opens shared confirmation dialog (with loudness warning) and applies unsaved live edits ONLY (zero Save packets)',
+      /Nothing is saved on the pedal until you click Save/i.test(sendModal.body)
+      && sendModal.hasLoudness === true
+      && afterSend.viewTab === 'editor'
+      && afterSend.dirty === true
+      && afterSend.ampLevel === 242
+      && sentSaveFrame === false,
+      JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness }, afterSend, sentSaveFrame }));
+
+    // Discard unsaved live edits cleanly before exit
+    await js('__nanoAgentUI.discardNow()');
+    await settle();
   }
 
   check('no console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
