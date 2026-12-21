@@ -2,6 +2,44 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.3.1 — December 2026
+
+This release is about trust: the editor says that something is done only once the pedal has confirmed it, and a change
+stays with the preset you made it for. There are no new features, and updating changes nothing on your pedal.
+
+### Fixed
+
+- **A possible crash of the pedal:** the editor no longer asks for the values of an effect that is switched off. Such a
+  question has crashed a pedal. It could happen right after a preset change or after switching an effect off.
+- **Changes stay with their preset:** when you press a footswitch on the pedal while a knob, switch, effect, capture, cab
+  or tempo change is still on its way, the change is dropped instead of landing on the new preset. Until the new preset
+  has been read, the controls wait. Opening a value field and leaving it without typing sends nothing.
+- **Save** first waits until everything on screen has reached the pedal. **Save and switch**, **Save and assign** and
+  **Save and reorder** go on only after the pedal has confirmed the save. Otherwise your sound stays, and the editor
+  says why.
+- **Save as, Rename, Delete, moving presets and footswitch assignments** are reported as done only when the pedal confirms
+  them. When it refuses, doesn't answer or the connection is lost, the editor says so and doesn't send it again by itself.
+  Before, a refused rename could be shown as done.
+- **After moving a preset**, a quick Save or Save as could overwrite the wrong preset. The editor now reads the list from
+  the pedal again after every move, rename, delete and Save as, and waits for it before it uses a preset's number.
+- **Empty presets:** only presets that the pedal itself lists as empty are offered as free. A preset of yours that is
+  called "Empty", or whose name can't be read, could be overwritten by **Save as** without a warning.
+- **Preset names** no longer disappear when an answer from the pedal gets mixed up or breaks off.
+- **Connecting again:** nothing is changed on the pedal until its presets and its current sound have been read, so changes
+  you made on the pedal meanwhile are safe. When an answer from the pedal is missing, the editor tells you and offers
+  **Connect again**.
+- **Tempo:** a tempo is no longer lost or set back around a preset change, a save, a delete or a footswitch assignment,
+  and the metronome's slider no longer changes the tempo of the next preset.
+- **Turned on the pedal right after the editor:** a knob or switch you move on the pedal just after the same change in the
+  editor is no longer overlooked when you save.
+- **Gate:** an amount outside the range the editor knows is shown as the pedal's own value, for example "raw 82". Before,
+  the knob kept the last preset's percentage.
+- **Cab level and filters** show "?" when the pedal doesn't report them, instead of the last cab's values. Click the "?"
+  to type a value.
+- **Slot usage:** a slot is called free only after a complete scan.
+- **AI assistants** wait until a preset has been read, are told when a change did not arrive or could not be confirmed,
+  and get no made-up numbers for values the pedal doesn't report.
+
 ## 1.3.0 — 2026-11-24
 
 ### Added

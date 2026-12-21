@@ -1,0 +1,215 @@
+One state answer that never came left everything unknown until the next link: after a preset was moved, Save stayed off
+however often Refresh was answered, because the answers were counted together.
+- Answers with the lists can be told from those without, so each kind is counted for itself (`fxReads.kinds`). An answer that
+  can only be the one to its request settles which preset is loaded (`settled`), also while one of the other kind is missing.
+- When a state answer is missing for 3 s, the next request for the state is the one for the lists: its answer has the state
+  too, and can't be the missing one. Nothing that is missing is ever forgiven.
+- No 137 goes out while any answer is missing, as before. An answer nobody asked for no longer counts for a missing one of
+  the other kind.
+- Such an answer counts as the state's also when it comes while the library is waited for.
+- What is read is the bytes that were counted: the start of an answer drops what came of one that broke off, and a request
+  made while an answer comes in no longer cuts its head off. An answer nobody asked for is not taken over.
+- A single-packet answer (flags 0xC0, e.g. 0xC1 for 256-510 bytes) reads its own bytes instead of the previous multi-packet
+  `fxReads.answer`, keeping `fxReads.heard` untouched so interleaved short messages never clobber a multi-packet buffer.
+  When it arrives mid-reply during a multi-packet answer in `current` mode, preserve the outer `state.stateBytes`,
+  `state.stateMode`, and `state.stateTimer` so the resumed multi-packet end (e.g. `20 80`) is still routed and parsed.
+- A state answer that may be from before the last change of preset is not taken over; it is asked for once more.
+Applies on top of 0005.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3508,7 +3508,18 @@
+       // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
+       // for once more, and only that answer, or a new link, allows reads.
+       owed: 0, again: false, tail: [], turning: null,
+-      connected() { Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null }); fxReads.change++; },
++      // Answers with the lists can be told from those without, so what one kind still owes doesn't touch the other. An answer
++      // that can only be the one to its request is certain, whatever else is missing (`settled`: the `change` of the last such
++      // one). It tells which preset is loaded; no 137 goes out for it while any answer is missing. `asked`: each kind's
++      // `change` at its requests that may still be answered.
++      kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
++      settled: -1, certain: -1, usable: true, bytes: [], answer: [], withLists: false, askTimer: null,
++      connected() {
++        clearTimeout(fxReads.askTimer);
++        Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
++          kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } } });
++        fxReads.change++;
++      },
+       switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
+       readable(key) {
+         const block = state.blocks[key];
+@@ -3518,20 +3529,55 @@
+       heard(data) {
+         const first = (data[1] & 0x40) !== 0, last = (data[1] & 0x80) !== 0;
+         const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
+-        if (!(first && last)) fxReads.tail = last ? [] : tail;   // (a short message between the packets of a long one)
+-        if (last && tail.join() === '2,0,0,0') fxReads.answered();
++        if (!(first && last)) {   // (a short message between the packets of a long one)
++          fxReads.tail = last ? [] : tail;
++          // A new answer: what came of one before it, which broke off, is no part of it.
++          if (first) { fxReads.bytes = []; fxReads.certain = -1; fxReads.usable = true; state.stateBytes = []; state.feBytes = []; }
++          for (const b of data.slice(2)) fxReads.bytes.push(b);
++        }
++        if (last && tail.join() === '2,0,0,0') {
++          const fields = parseProtoFields(first ? Array.from(data.slice(2)) : fxReads.bytes);
++          fxReads.answered(fields[17] || fields[18] || fields[19] ? 'lists' : 'state', isWholeState(fields));
++        }
++        if (last && !first) { fxReads.answer = fxReads.bytes; fxReads.bytes = []; }
+       },
+-      answered() {
++      answered(kind = 'state', whole = true) {
++        const k = fxReads.kinds[kind];
++        // Which of several requests it is for can't be told. It is worth nothing then, unless all were asked since the last change.
++        fxReads.usable = k.asked.every(change => change === fxReads.change);
++        fxReads.certain = k.asked.length === 1 && k.clean && whole ? k.asked[0] : -1;
++        if (!k.asked.length) { fxReads.usable = false; return; }   // nobody asked for it
++        k.asked.shift();
+         if (fxReads.owed && --fxReads.owed === 0 && fxReads.again) setTimeout(fxReads.askAgain, 50);
+       },
++      // An answer is missing: none came for longer than any takes.
++      overdue(kind, ms = 3000) { const k = fxReads.kinds[kind]; return k.asked.length > 0 && Date.now() - k.at > ms; },
++      // The next request for the state should be one for the lists as well: only their answer can be told from a missing one.
++      needsLists() { return fxReads.overdue('state') && !fxReads.kinds.lists.asked.length; },
++      // Nothing asked for on this link can be told from what is missing any more.
++      stuck() { return fxReads.overdue('state') && fxReads.overdue('lists'); },
++      // The answer just heard was of no use. Asked again as soon as an answer can be told.
++      askUseful(tries = 20) {
++        clearTimeout(fxReads.askTimer);
++        fxReads.askTimer = setTimeout(() => {
++          if (!state.connected || fxReads.settled === fxReads.change || state.presetLoadTimer || !tries) return;   // (a preset load asks itself)
++          if (state.stateMode !== 'idle' || (fxReads.kinds.state.asked.length && !fxReads.needsLists())) { fxReads.askUseful(tries - 1); return; }
++          requestCurrentPresetState();
++        }, 300);
++      },
+       // A state answer was taken over.
+       taken() {
++        if (fxReads.certain >= 0) fxReads.settled = fxReads.certain;
++        fxReads.certain = -1;
+         if (fxReads.owed) fxReads.again = true;   // (not whole, or not the only one)
+         fxReads.known = fxReads.again ? -1 : fxReads.asked;
+         if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
+       },
+       askAgain() {
+-        if (!state.connected || !fxReads.again || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
++        if (!state.connected || !fxReads.again || state.presetLoadTimer) return;   // (a preset load asks itself)
++        const { asked } = fxReads.kinds.state;
++        if (asked.length && !fxReads.needsLists()) return;   // (its answer, or Refresh, goes on from there)
++        if (!asked.length && fxReads.kinds.lists.asked.length && !fxReads.overdue('lists')) return;
+         if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
+         state.feBytes = [];   // (an answer nobody waited for ended up here)
+         requestCurrentPresetState();
+@@ -3548,6 +3594,10 @@
+       mayGo(payload) {
+         const type = frameType(payload);
+         if (type === 1) {   // the state, or the lists (the state is in there too)
++          const kind = fxReads.kinds[payload.length === 8 ? 'lists' : 'state'];
++          kind.clean = !kind.asked.length;
++          if (kind.clean) kind.at = Date.now();   // (of the oldest one still to be answered)
++          kind.asked.push(fxReads.change);
+           fxReads.again = fxReads.owed++ > 0;
+           fxReads.asked = fxReads.change;
+           fxReads.askedAt = ++fxReads.tick;
+@@ -3573,6 +3623,7 @@
+         if (frameType(payload) !== 1 || !fxReads.owed) return;
+         fxReads.owed--;
+         fxReads.asked = -1;
++        fxReads.kinds[payload.length === 8 ? 'lists' : 'state'].asked.pop();
+         if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
+       },
+       // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
+@@ -3863,9 +3914,45 @@
+       state.stateTimer = null;
+       state.stateMode = 'current';
+       state.stateBytes = [];
+-      await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
++      fxReads.withLists = fxReads.needsLists();
++      if (fxReads.withLists) await writeC304('Current preset state request, with the lists (an answer is missing)', bytesFromHex('06 C0 08 03 01 00 00 00'));
++      else await writeC304('Current preset state request', bytesFromHex('0C C0 08 03 18 01 20 01 28 01 01 00 00 00'));
++    }
++
++    // Whether these are the fields of a state answer that came whole. Zeros are left out, so the number of the loaded preset
++    // can be missing; the firmware (24) and the switches of the five effects (31) are in every one, after the lists.
++    function isWholeState(fields) {
++      const bytes = n => fields[n] && fields[n][0] && fields[n][0].wire === 2 ? fields[n][0].raw.length : 0;
++      return bytes(24) > 0 && bytes(31) >= 5;
+     }
+ 
++    // The answer with the lists without them (17 to 19): the state.
++    function stateWithoutLists(bytes) {
++      const out = [];
++      for (let i = 0; i < bytes.length - 4;) {
++        const start = i, tag = readVarint(bytes, i);
++        if (!tag) break;
++        i = tag.next;
++        const wire = tag.value & 7, value = wire === 0 || wire === 2 ? readVarint(bytes, i) : null;
++        if (wire === 0 || wire === 2) { if (!value) break; i = value.next + (wire === 2 ? value.value : 0); }
++        else if (wire === 1) i += 8;
++        else if (wire === 5) i += 4;
++        else break;
++        if (![17, 18, 19].includes(tag.value >> 3)) for (const b of bytes.slice(start, i)) out.push(b);
++      }
++      return [...out, ...bytes.slice(-4)];
++    }
++
++    // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
++    // asked for once more, or the one still to come is the right one.
++    function takeStateAnswer() {
++      if (fxReads.usable) { parseBufferedCurrentState(); return; }
++      log('Ignored a state answer that may be from before the last change.');
++      state.stateBytes = [];
++      if (!fxReads.kinds[fxReads.withLists ? 'lists' : 'state'].asked.length) state.stateMode = 'idle';
++      fxReads.askUseful();
++    }
++
+     // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
+     // footswitches and the current preset come with the first lists and state.
+     function forgetPedal() {
+@@ -3967,15 +4054,21 @@
+         if (state.stateMode === 'current') {
+-          appendCurrentStatePayload(data);
++          const first = (data[1] & 0x40) !== 0, outer = first && last && state.stateBytes.length > 0 ? { bytes: state.stateBytes, mode: state.stateMode } : null;
++          if (!outer) appendCurrentStatePayload(data);
+           if (last) {
+-            if (state.stateTimer) clearTimeout(state.stateTimer);
++            state.stateBytes = first ? Array.from(data.slice(2)) : fxReads.answer;   // all of it, also when a new request was made while it came, or it fit in one packet
++            if (!outer && state.stateTimer) clearTimeout(state.stateTimer);
+             if (parseProtoFields(state.stateBytes)[18]) {   // the lists, asked for before: not this request's answer
+-              state.feBytes = state.stateBytes;
++              const bytes = state.stateBytes, asked = fxReads.withLists;   // … or it is, see fxReads.needsLists
++              state.feBytes = bytes;
+               state.stateBytes = [];
+               parseBufferedFE();
+               state.stateMode = 'current';
++              if (asked) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }
++              if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
+               return;
+             }
+-            parseBufferedCurrentState();
++            takeStateAnswer();
++            if (outer) { state.stateBytes = outer.bytes; state.stateMode = outer.mode; }
+           } else {
+             scheduleCurrentStateParse();
+           }
+@@ -3983,6 +4076,7 @@
+           appendFEStreamPayload(data);
+           state.feLastPacketAt = Date.now();
+           if (last) {
++            state.feBytes = (data[1] & 0x40) !== 0 ? Array.from(data.slice(2)) : fxReads.answer;
+             if (state.feTimer) clearTimeout(state.feTimer);
+             parseBufferedFE();
+           } else {
+@@ -6160,8 +6254,12 @@
+         state.libraryBytes = [];
+         state.libraryRx = 'waiting';
+         state.libraryTimer = setTimeout(() => finishLibrary(false), 5000);
+-        if (parseProtoFields(bytes)[18]) { state.feBytes = bytes; parseBufferedFE(); state.stateMode = mode; }
+-        else { state.stateBytes = bytes; parseBufferedCurrentState(); }
++        if (parseProtoFields(bytes)[18]) {
++          state.feBytes = bytes;
++          parseBufferedFE();
++          state.stateMode = mode;
++          if (mode === 'current' && fxReads.withLists) { state.stateBytes = stateWithoutLists(bytes); takeStateAnswer(); }   // the state was asked for with them
++        } else { state.stateBytes = bytes; takeStateAnswer(); }
+         return true;
+       }
+       if (last) finishLibrary(true);

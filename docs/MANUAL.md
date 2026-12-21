@@ -176,7 +176,10 @@ presets with unsaved edits, the editor asks first:
 
 **Save as…** (⇧⌘S) writes the current sound, including unsaved edits, into another slot with a new name. The original
 preset keeps what it had. Pick an empty slot (or one to overwrite), edit the name and click **Save to the chosen
-slot**. The editor then switches to the new preset.
+slot**. The editor then switches to the new preset, unless something was changed meanwhile. When the
+pedal doesn't confirm the save, the editor says so, stays on the current preset and reads the list again. If you then save
+into the same preset under the same name, it can't always tell which of the two the pedal confirmed, and says so: use
+another name or another preset.
 
 ![The Save as dialog: a name field and a grid of the 64 preset slots](images/save-as.png)
 
@@ -227,7 +230,9 @@ straight away; **Save** keeps it.
 - **Double-click** to reset it to its default.
 - **Click the value** below it to type an exact number, then press Enter.
 
-**Gate.** The adaptive noise gate at the input. One knob, **Reduction**, plus the On switch.
+**Gate.** The adaptive noise gate at the input. One knob, **Reduction**, plus the On switch. A preset set up in the
+official app can hold a gate amount outside the range this editor knows. The knob then shows the pedal's own value, such
+as "raw 82", with a note, and the preset keeps its amount until you set a new one here.
 
 ![The gate inspector with the Reduction knob](images/inspector-gate.png)
 
@@ -283,6 +288,9 @@ When a preset plays a capture straight from the library rather than from a slot,
 **Cab / IR.** **Level**, **High pass** and **Low pass**, then the **Microphone** (mic and position, for factory cabs),
 then the **Cabs and IRs on the pedal**: five slots. The microphone and position are stored in the cab slot, so
 changing them affects every preset that uses that slot.
+
+A tone knob shows **?** when the pedal hasn't reported its value: the cab is off, or the preset plays it straight from the
+library. There is nothing to turn from then; click the **?** and type a value.
 
 **From the library** lists the pedal's factory cabs and your IRs, with a search box. Click an item to choose a slot
 for it. Its **▶** button auditions it: the pedal plays that IR without loading it into a slot (the row lights up and
@@ -589,6 +597,11 @@ which desktop sessions normally have; on some distros that means being in the `b
 **Linux: the AppImage doesn't start.** Install FUSE 2 (see [section 1](#1-install-and-first-launch)). On distros that
 restrict unprivileged user namespaces (Ubuntu 24.04 and later), start it from a terminal with `--no-sandbox`, or
 use the deb instead.
+
+**"An answer from the pedal is missing."** The pedal didn't answer one request. Everything else works, but effect values
+can't be read until you click **Connect again**. The connection is kept when an edit did not reach the pedal: the editor
+names it, so you can set it again. If the editor can't tell which preset the pedal is on either, it doesn't
+save until then.
 
 **Something on screen doesn't match the pedal.** Click **Refresh** in the header to re-read everything. If the problem
 stays, choose **Help → Show Log File** and attach `nano-cortex-editor.log` to a bug report.

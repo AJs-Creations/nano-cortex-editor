@@ -1,0 +1,53 @@
+Only a whole state answer is taken over. Zeros are left out of it, so one without the number of the loaded preset, or cut
+short, passed for preset 1 with all four footswitches on preset 1.
+- The firmware and the switches of the effects are in every state; without them an answer is ignored and asked for again, at
+  most twice.
+- An answer whose last packet got lost was read after 2 s as far as it had come. It is dropped now.
+Applies on top of 0006.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3514,6 +3514,7 @@
+       // `change` at its requests that may still be answered.
+       kinds: { state: { asked: [], clean: true, at: 0 }, lists: { asked: [], clean: true, at: 0 } },
+       settled: -1, certain: -1, usable: true, bytes: [], answer: [], withLists: false, askTimer: null,
++      cut: { change: 0, times: 0 },     // answers that were not whole, since the last change
+       connected() {
+         clearTimeout(fxReads.askTimer);
+         Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null, settled: -1, certain: -1, usable: true, bytes: [], withLists: false,
+@@ -3946,13 +3947,23 @@
+     // A whole state answer is in. One that may be from before the last change of preset says nothing and is left out; it is
+     // asked for once more, or the one still to come is the right one.
+     function takeStateAnswer() {
+-      if (fxReads.usable) { parseBufferedCurrentState(); return; }
+-      log('Ignored a state answer that may be from before the last change.');
++      const fields = parseProtoFields(state.stateBytes), whole = isWholeState(fields) || Boolean(fields[23]);   // (23: capture mode)
++      if (whole && fxReads.usable) { parseBufferedCurrentState(); return; }
++      log(whole ? 'Ignored a state answer that may be from before the last change.' : 'Ignored a state answer that is not whole: it does not tell which preset is loaded.');
+       state.stateBytes = [];
+       if (!fxReads.kinds[fxReads.withLists ? 'lists' : 'state'].asked.length) state.stateMode = 'idle';
+-      fxReads.askUseful();
++      if (fxReads.cut.change !== fxReads.change) fxReads.cut = { change: fxReads.change, times: 0 };
++      if (whole || ++fxReads.cut.times < 3) fxReads.askUseful();   // (one that is never whole isn't asked for without end)
+     }
+ 
++    // Its last packet got lost: what came is not a state. Where a zero is left out, what is missing would pass for one, and so
++    // the loaded preset for preset 1.
++    function dropStateAnswer() {
++      log('Ignored a state answer whose end did not come.');
++      state.stateBytes = [];
++      state.stateMode = 'idle';
++    }
++
+     // Nothing of one link is known on the next: it may be another Nano, or the presets may have changed. Names, free presets,
+     // footswitches and the current preset come with the first lists and state.
+     function forgetPedal() {
+@@ -4096,7 +4107,7 @@
+ 
+     function scheduleCurrentStateParse() {
+       if (state.stateTimer) clearTimeout(state.stateTimer);
+-      state.stateTimer = setTimeout(parseBufferedCurrentState, 2000);   // only if the last packet got lost
++      state.stateTimer = setTimeout(dropStateAnswer, 2000);   // only if the last packet got lost
+     }
+ 
+     function parseBufferedCurrentState() {

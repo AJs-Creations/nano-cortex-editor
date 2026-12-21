@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld('nanoAgent', {
   setEnabled: (on) => ipcRenderer.invoke('agent-set', !!on),
   onStatus: (fn) => ipcRenderer.on('agent-status', (_e, status) => fn(status)),
   onConnected: (fn) => ipcRenderer.on('agent-connected', (_e, label) => fn(String(label || ''))),
+  onArrived: (fn) => ipcRenderer.on('agent-arrived', (_e, n) => fn(Number(n))),
   onCall: (fn) => ipcRenderer.on('agent-call', (_e, call) => fn(call)),
   reply: (id, answer) => ipcRenderer.send('agent-reply', Number(id), answer),
   onCancel: (fn) => ipcRenderer.on('agent-cancel', (_e, id) => fn(Number(id))),

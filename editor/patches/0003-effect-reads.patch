@@ -1,0 +1,269 @@
+Reads of an effect's values (type 137), checked where every packet leaves (pumpGattWriteQueue). A read waiting behind
+other writes was sent whatever happened meanwhile: after a preset change on the pedal, after its effect was switched off,
+after a cancel or a time-out. Reading an effect that is off has crashed a Nano. Reproduced on the demo pedal, 2026-12-18.
+- fxReads: a read goes out only when it is still wanted, the state of the loaded preset has been read and the effect is
+  on - as last switched, reported or read, not as shown.
+- The time-out counts from the moment the read was sent, not queued.
+- Late replies (they don't say which effect they are for): the next read waits 1.2 s after a time-out instead of 0.3 s; a
+  reply before the read under way was sent is not its reply; a model change cancels the read under way properly.
+- Late state answers (they don't say which request they are for either): the answers still to come are counted, and
+  nothing is read while one is. Once two were to come, none of them counts: when all are in, the state is asked for once
+  more, and only that answer, or a new link, allows reads. A request the link refused is not counted.
+- Assigning a footswitch makes the Nano go back to the stored preset: it counts as a preset change here, and the state is
+  asked for also when the Nano doesn't answer.
+Applies on top of 0001 and 0002, and on its own to 1.3.0.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3494,6 +3494,92 @@
+     // never build up a backlog: the device always gets the latest value next.
+     const gattWriteQueue = [];
+     let gattWritePumpRunning = false;
++
++    // Reads of an effect's values (type 137). Reading an effect that is off has crashed a Nano, so every read is checked
++    // at the moment it would leave (pumpGattWriteQueue, where all packets pass): it is still wanted, the state of the
++    // preset the Nano is on has been read, and the effect is on - on the Nano, which the screen can be ahead of.
++    const fxReads = {
++      current: null,                    // { key, payload, sent }: the read under way; none after a cancel
++      change: 0, asked: 0, known: -1,   // counts preset changes: up to now, when a state was asked for, the one last read
++      off: {}, at: {},                  // the effects that are off, and when that was last switched or reported
++      tick: 0, askedAt: 0,              // the order of things: `at`, and when a state was last asked for
++      // State answers (type 2) the Nano still owes. They don't say which request they are for, so a late one and a newer
++      // one can be mixed up. Once two were to come, none of them counts (`again`): when all are in, the state is asked
++      // for once more, and only that answer, or a new link, allows reads.
++      owed: 0, again: false, tail: [], turning: null,
++      connected() { Object.assign(fxReads, { known: -1, owed: 0, again: false, tail: [], turning: null }); fxReads.change++; },
++      switched(key, on) { fxReads.off[key] = !on; fxReads.at[key] = ++fxReads.tick; },
++      readable(key) {
++        const block = state.blocks[key];
++        return !fxReads.owed && fxReads.known === fxReads.change && !fxReads.off[key] && Boolean(block && block.on && block.model !== 'None');
++      },
++      // Every packet that comes in: the last one of a state answer (it ends with its type) settles one request.
++      heard(data) {
++        const first = (data[1] & 0x40) !== 0, last = (data[1] & 0x80) !== 0;
++        const tail = [...(first ? [] : fxReads.tail), ...data.slice(2)].slice(-4);
++        if (!(first && last)) fxReads.tail = last ? [] : tail;   // (a short message between the packets of a long one)
++        if (last && tail.join() === '2,0,0,0') fxReads.answered();
++      },
++      answered() {
++        if (fxReads.owed && --fxReads.owed === 0 && fxReads.again) setTimeout(fxReads.askAgain, 50);
++      },
++      // A state answer was taken over.
++      taken() {
++        if (fxReads.owed) fxReads.again = true;   // (not whole, or not the only one)
++        fxReads.known = fxReads.again ? -1 : fxReads.asked;
++        if (fxReads.again) log('Effect values wait for a state answer of their own (' + fxReads.owed + ' to come).');
++      },
++      askAgain() {
++        if (!state.connected || !fxReads.again || fxReads.owed || state.presetLoadTimer) return;   // (a preset load asks itself)
++        if (state.stateMode !== 'idle') { setTimeout(fxReads.askAgain, 200); return; }
++        state.feBytes = [];   // (an answer nobody waited for ended up here)
++        requestCurrentPresetState();
++      },
++      // What must not have changed while a switch-on is being written, for it to count.
++      since(key) { return [fxReads.change, state.selectedPreset, fxReads.at[key]].join(); },
++      // A switch frame's { key, on }, else null.
++      switchOf(payload) {
++        if (frameType(payload) !== MSG.BypassControl) return null;
++        const fields = framePayloadFields(payload), value = n => fields[n] && fields[n][0] ? fields[n][0].value : 0;
++        return FX_BLOCK_KEYS[value(3) - 4] ? { key: FX_BLOCK_KEYS[value(3) - 4], on: value(4) === 0 } : null;
++      },
++      // Right before a packet is written: false = it must not go.
++      mayGo(payload) {
++        const type = frameType(payload);
++        if (type === 1) {   // the state, or the lists (the state is in there too)
++          fxReads.again = fxReads.owed++ > 0;
++          fxReads.asked = fxReads.change;
++          fxReads.askedAt = ++fxReads.tick;
++        }
++        if (type === MSG.SetPresetSlotsRequest) {
++          fxReads.change++;
++          const preset = framePayloadFields(payload)[4];
++          if (preset && preset[0] && preset[0].value > 63) {   // (-1) only a footswitch is assigned
++            fxReads.again = true;   // the Nano goes back to the stored preset all the same, and it may not answer
++            setTimeout(fxReads.askAgain, 500);
++          }
++        }
++        const turned = fxReads.switchOf(payload);
++        if (turned && !turned.on) fxReads.switched(turned.key, false);
++        fxReads.turning = turned && turned.on ? fxReads.since(turned.key) : null;
++        if (type !== 137) return true;
++        const read = fxReads.current;
++        if (!read || read.payload !== payload || state.pendingParamBlock !== read.key || !fxReads.readable(read.key)) return false;
++        return read.sent = true;
++      },
++      // The link refused it: it never went out, so no answer will come.
++      refused(payload) {
++        if (frameType(payload) !== 1 || !fxReads.owed) return;
++        fxReads.owed--;
++        fxReads.asked = -1;
++        if (state.stateMode === 'current' && !state.stateBytes.length && !fxReads.owed) state.stateMode = 'idle';
++      },
++      // The Nano has taken it. (Switched off or another preset meanwhile: that is newer.)
++      went(payload) {
++        const turned = fxReads.switchOf(payload);
++        if (turned && turned.on && fxReads.turning === fxReads.since(turned.key)) fxReads.switched(turned.key, true);
++      }
++    };
+ 
+     // Resolves true once the BLE write went through, false if it failed or there was no connection.
+     function writeC304(label, payload, coalesceKey = null) {
+@@ -3524,6 +3610,11 @@
+       while (gattWriteQueue.length > 0) {
+         const job = gattWriteQueue.shift();
+         let ok = false;
++        if (!fxReads.mayGo(job.payload)) {
++          log('Not sent, no longer wanted: ' + job.label);
++          job.waiters.forEach(resolve => resolve(false));
++          continue;
++        }
+         try {
+           if (!state.c304) {
+             log('ERROR: not connected - C304 characteristic not available');
+@@ -3532,10 +3623,12 @@
+             if (state.c304.writeValueWithResponse) await state.c304.writeValueWithResponse(job.payload);
+             else await state.c304.writeValue(job.payload);   // older Web Bluetooth implementations (Bluefy)
+             ok = true;
++            fxReads.went(job.payload);
+           }
+         } catch (err) {
+           log('ERROR: BLE write failed for "' + job.label + '": ' + err);
+         }
++        if (!ok) fxReads.refused(job.payload);
+         job.waiters.forEach(resolve => resolve(ok));
+       }
+ 
+@@ -3681,6 +3774,7 @@
+         autoLink.boardAlone = false;
+         state.c305.addEventListener('characteristicvaluechanged', onC305);
+ 
++        fxReads.connected();
+         state.connected = true;
+         try { localStorage.setItem('nanoLastDevice', device.id); } catch (err) { /* no storage */ }
+         // "Nano Cortex Controller": the hardware controller passes everything on to the Nano.
+@@ -3750,6 +3844,7 @@
+       resetMidiPickup();
+       state.protocol.presetLoad = true;
+       state.protocol.skipFXModelApply = false;
++      fxReads.change++;
+       cancelFXParamRefresh();
+ 
+       if (state.presetLoadTimer) clearTimeout(state.presetLoadTimer);
+@@ -3829,6 +3924,7 @@
+       const data = new Uint8Array(event.target.value.buffer.slice(0));
+       if (frameType(data) === MSG.TunerMetering) { handleTunerMetering(data); return; }
+       if (frameType(data) === 64 && capMeter(data)) return;   // capture meters (many per second, not logged)
++      fxReads.heard(data);
+       if (frameType(data) === MSG.ControllerSwitch) { controllerSwitch(data); return; }
+       if (ctlPacket(data)) return;
+       log('RX C305: ' + hex(data.slice(0, 24)) + (data.length > 24 ? ' ...' : ''));
+@@ -4067,6 +4163,7 @@
+       state.stateMode = 'idle';
+ 
+       state.protocol.presetLoad = false;
++      fxReads.taken();
+ 
+       requestCabIRParamRefresh();
+       queueFXParamRefreshes();
+@@ -4194,6 +4291,7 @@
+       const entry = fields[31] && fields[31][0] ? fields[31][0] : null;
+       if (!entry || !entry.raw || entry.raw.length < 5) {
+         log('FX bypass states not found.');
++        if (fxSwitch.preset !== state.selectedPreset || fxReads.known !== fxReads.change) FX_BLOCK_KEYS.forEach(key => { fxReads.off[key] = true; });   // not known: not read
+         return;
+       }
+ 
+@@ -4203,6 +4301,7 @@
+ 
+       keys.forEach((key, index) => {
+         const reported = entry.raw[index] === 0, switched = fxSwitch.switched[key];
++        if (!(fxReads.askedAt < fxReads.at[key])) fxReads.off[key] = !reported;   // (else it was switched since)
+         if (otherPreset || reported !== fxSwitch.reported[key] || reported === switched) {
+           delete fxSwitch.switched[key];   // the report moved or agrees: it counts
+           state.blocks[key].on = reported;
+@@ -4790,11 +4889,13 @@
+     function cancelFXParamRefresh() {
+       state.paramRefreshQueue = [];
+       const cancelledBlock = state.pendingParamBlock;
++      const unsent = fxReads.current && fxReads.current.key === cancelledBlock && !fxReads.current.sent;
++      fxReads.current = null;
+       state.pendingParamBlock = null;
+       if (state.pendingParamTimer) clearTimeout(state.pendingParamTimer);
+       state.pendingParamTimer = null;
+ 
+-      if (cancelledBlock) holdFXRefreshQueueForLateReply(1200);
++      if (cancelledBlock && !unsent) holdFXRefreshQueueForLateReply(1200);   // (one that was never sent has no reply)
+     }
+ 
+     // Only active blocks are read: querying bypassed blocks crashed the Nano.
+@@ -4824,7 +4925,7 @@
+       const cfg = blockSlotConfig[blockKey];
+       const block = state.blocks[blockKey];
+ 
+-      if (!cfg || !block) {
++      if (!cfg || !block || !fxReads.readable(blockKey)) {   // (switched off since it was queued)
+         requestNextFXParamRefresh();
+         return;
+       }
+@@ -4832,18 +4933,26 @@
+       state.pendingParamBlock = blockKey;
+ 
+       if (state.pendingParamTimer) clearTimeout(state.pendingParamTimer);
++      state.pendingParamTimer = null;
++      const read = fxReads.current = { key: blockKey, sent: false,
++        payload: new Uint8Array([0x08, 0xC0, 0x08, 0x03, 0x18, cfg.refreshSlot, 0x89, 0x00, 0x00, 0x00]) };
++      const sent = await writeC304(block.title + ' param refresh', read.payload);
++      if (fxReads.current !== read || state.pendingParamBlock !== blockKey) return;   // cancelled, or answered already
++      if (!sent) {
++        fxReads.current = null;
++        state.pendingParamBlock = null;
++        requestNextFXParamRefresh();
++        return;
++      }
++      // Counted from here: the Nano has it now. A reply doesn't say which effect it is for, so the next read waits well
++      // past this one's time.
+       state.pendingParamTimer = setTimeout(() => {
+         log('FX parameter refresh timed out for ' + block.title);
+         state.pendingParamBlock = null;
+         state.pendingParamTimer = null;
+-        holdFXRefreshQueueForLateReply(300);
++        holdFXRefreshQueueForLateReply(1200);
+         requestNextFXParamRefresh();
+       }, 900);
+-
+-      await writeC304(
+-        block.title + ' param refresh',
+-        new Uint8Array([0x08, 0xC0, 0x08, 0x03, 0x18, cfg.refreshSlot, 0x89, 0x00, 0x00, 0x00])
+-      );
+     }
+ 
+     function isFXParamRefreshResponse(data) {
+@@ -4870,6 +4979,10 @@
+         log('FX parameter response received with no pending block.');
+         return;
+       }
++      if (fxReads.current && fxReads.current.key === blockKey && !fxReads.current.sent) {
++        log('Discarded a late FX parameter response: the read for ' + blockKey + ' has not been sent yet.');
++        return;
++      }
+ 
+       const block = state.blocks[blockKey];
+       const floatByteLength = data[5];
+@@ -5809,6 +5922,7 @@
+         if (value(1) !== 1 || !key) return false;
+         const block = state.blocks[key], on = value(4) === 0;
+         fxSwitch.switched[key] = on;
++        fxReads.switched(key, on);
+         log('Controller: ' + block.title + ' ' + (on ? 'on' : 'off'));
+         if (block.on !== on) {
+           block.on = on;
+@@ -8062,8 +8176,8 @@
+ 
+       if (!readBack || !block.on) return;
+       setTimeout(() => {
++        cancelFXParamRefresh();   // (a reply still under way is not this effect's)
+         state.paramRefreshQueue = [blockKey];
+-        state.pendingParamBlock = null;
+         requestNextFXParamRefresh();
+       }, 120);
+     }

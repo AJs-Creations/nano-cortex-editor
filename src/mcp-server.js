@@ -8,7 +8,8 @@
 //   server.start(); server.status(); server.stop();
 //
 // onCall(tool, args, client) → Promise<{ ok: true, result } | { ok: false, error }>; client is the assistant's display
-// name (clientLabel) or null. Calls run one at a time across every connection, in arrival order. onStatus(status) on
+// name (clientLabel) or null. Calls run one at a time across every connection, in arrival order.
+// onArrived() is called as each call comes in; what it returns is passed on as call.arrival. onStatus(status) on
 // every change; onConnect(label) when a helper completed its hello.
 
 const fs = require('fs');
@@ -31,7 +32,7 @@ function clientLabel(name) {
   return CLIENT_NAMES[n.toLowerCase()] || n;
 }
 
-function createMcpServer({ env = process.env, editor = {}, onCall, onStatus = () => {}, onConnect = () => {}, retryMs = RETRY_MS, log = () => {} } = {}) {
+function createMcpServer({ env = process.env, editor = {}, onCall, onArrived = () => undefined, onStatus = () => {}, onConnect = () => {}, retryMs = RETRY_MS, log = () => {} } = {}) {
   const hello = { name: 'Nano Cortex Editor', edition: 'electron', version: '0.0.0', ...editor, contract: CONTRACT.contractVersion };
   let phase = 'off';      // off | starting | listening | blocked | error
   let reason = '';        // why it cannot listen (blocked / error)
@@ -137,11 +138,12 @@ function createMcpServer({ env = process.env, editor = {}, onCall, onStatus = ()
     if (!msg || msg.type !== 'call' || !Number.isInteger(msg.id) || typeof msg.tool !== 'string') return;
     const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
     // One call at a time, across every connection, in arrival order (a confirmation dialog holds the queue).
+    const arrival = onArrived();   // before it waits: the page notes which preset the pedal is on now
     chain = chain.then(async () => {
       if (c.socket.destroyed || phase !== 'listening') return;
       // The call can be given up (the helper went away, or AI assistants were turned off): onCall hears it through
       // call.onAbort and stops waiting, so the queue does not stay blocked behind an open dialog.
-      const call = { aborted: false, listeners: [], onAbort(fn) { if (this.aborted) fn(); else this.listeners.push(fn); },
+      const call = { arrival, aborted: false, listeners: [], onAbort(fn) { if (this.aborted) fn(); else this.listeners.push(fn); },
         abort() { if (this.aborted) return; this.aborted = true; for (const fn of this.listeners) { try { fn(); } catch { /* next */ } } } };
       c.call = call;
       let r;

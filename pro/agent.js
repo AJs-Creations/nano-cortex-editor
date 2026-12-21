@@ -66,6 +66,7 @@
   const EPS = 1e-9;
   const round1 = (v) => Math.round(Number(v) * 10) / 10;
   const ampOf = (raw) => round1(Number(raw) / 25.5);
+  const gateReduction = () => (NanoLive.gate.percent === null ? null : Math.round(NanoLive.gate.percent));   // null: outside the range the editor knows
   const rawOfAmp = (v) => clamp(Math.round(Number(v) * 25.5), 0, 255);
   const fmtDb = (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB';
   const fmtNum = (v) => String(Math.round(Number(v) * 100) / 100);
@@ -75,7 +76,7 @@
   const blockTitle = (key) => (state.blocks[key] ? state.blocks[key].title : key);
   const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : ''));
   const msg = (key, vars = {}) => fill(C.messages[key], vars);
-  const pname = (n) => (/^empty$/i.test(U.presetName(n)) ? null : U.presetName(n));   // an empty preset's name is null
+  const pname = (n) => (U.presetEmpty(n) ? null : U.presetName(n));   // an empty preset's name is null
   const stepRefusal = (what, step) => fill(C.safety.stepRefusal, { what, step });
   const maxRefusal = (what, max) => fill(C.safety.maxRefusal, { what, max });
   class Refusal extends Error {}
@@ -203,10 +204,10 @@
       cab: {
         on: U.stageEnabled('cab'), slot: state.cabIR.fromLibrary ? null : (cabSlot || null), name: state.currentIR.shortName || '',
         factory, mic: factory ? state.cabIR.mic : null, position: factory ? Number(state.cabIR.position) : null, mics: cabMics(),
-        level_db: round1(state.cabIR.levelDb), high_pass_hz: Math.round(state.cabIR.highPassHz), low_pass_hz: Math.round(state.cabIR.lowPassHz),
+        ...cabTone(),
         fromLibrary: Boolean(state.cabIR.fromLibrary),
       },
-      gate: { on: U.stageEnabled('gate'), reduction: Math.round(Number(state.gate.params[0].value)) },
+      gate: { on: U.stageEnabled('gate'), reduction: gateReduction() },
       effects: SLOTS.map(effectOut),
       tempo: { bpm: Number(state.presetTempo) > 0 ? Number(state.presetTempo) : null },
     };
@@ -214,7 +215,9 @@
   const fsPreset = (key) => { const v = state.presetSlots && state.presetSlots[key]; return Number.isInteger(v) && v >= 0 && v < 64 ? v + 1 : null; };
 
   // ------------------------------------------------------------------ planning edits (validate first, then apply)
-  // Each planner checks one part against the state before the call and returns { lines, ops }; ops run in order.
+  // Each planner checks one part against the state before the call and returns { lines, ops }; ops run in order, each a
+  // step with its own words, so a change that stops halfway can be told apart.
+  const step = (what, run) => ({ what, run });
   function planAmp(a) {
     const lines = [], ops = [];
     const before = { level: ampOf(state.amp.level), volume_db: round1(state.captureVolumeDb || 0) };
@@ -228,50 +231,62 @@
       if (a[k] === undefined) continue;
       const raw = rawOfAmp(a[k]);
       parts.push(label + ' ' + round1(a[k]).toFixed(1));
-      ops.push(() => { state.amp[k] = raw; U.noteExpressionLocalOverride(k, 'range', raw); return setAmpKnob(k, raw); });
+      ops.push(step('amp ' + parts.at(-1), () => { state.amp[k] = raw; U.noteExpressionLocalOverride(k, 'range', raw); return setAmpKnob(k, raw); }));
     }
     if (a.volume_db !== undefined) {
       const v = round1(a.volume_db);
       parts.push('volume ' + fmtDb(v));
-      ops.push(() => { state.captureVolumeDb = v; U.noteExpressionLocalOverride('level', 'range', v); return setCaptureVolumeDb(v); });
+      ops.push(step('amp ' + parts.at(-1), () => { state.captureVolumeDb = v; U.noteExpressionLocalOverride('level', 'range', v); return setCaptureVolumeDb(v); }));
     }
     if (parts.length) lines.push('amp ' + parts.join(', '));
     return { lines, ops };
   }
   function planGate(g) {
     const parts = [], ops = [];
-    if (g.on !== undefined) { parts.push(g.on ? 'on' : 'off'); ops.push(() => U.setStageOn('gate', g.on)); }
+    if (g.on !== undefined) { parts.push(g.on ? 'on' : 'off'); ops.push(step('gate ' + parts.at(-1), () => U.setStageOn('gate', g.on))); }
     if (g.reduction !== undefined) {
       const r = Math.round(g.reduction);
       parts.push('reduction ' + r + ' %');
-      ops.push(() => { const p = state.gate.params[0]; p.value = r; U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); });
+      ops.push(step('gate ' + parts.at(-1), () => { NanoLive.gate.setPercent(r); U.noteExpressionLocalOverride('gate', 'range', r); return setGateReduction(r); }));
     }
     return { lines: parts.length ? ['gate ' + parts.join(', ')] : [], ops };
   }
-  function planCabTone(t) {
+  // The cab's level and filters: null when the pedal has not reported them for this preset and nobody set them.
+  const cabTone = () => ({
+    level_db: U.cabTone.known('level') ? round1(state.cabIR.levelDb) : null,
+    high_pass_hz: U.cabTone.known('highPass') ? Math.round(state.cabIR.highPassHz) : null,
+    low_pass_hz: U.cabTone.known('lowPass') ? Math.round(state.cabIR.lowPassHz) : null,
+  });
+  // `cabSlot`: the cab slot the same call picks first (apply_tone). Its level is not known until the pedal plays it.
+  function planCabTone(t, cabSlot) {
     const parts = [], ops = [];
-    if (t.level_db !== undefined && !cabLevelKnown()) refuseWith('The cab level of this preset has not been read from the pedal yet, so a level change can\'t be checked. Try again in a moment.');
+    if (t.level_db !== undefined) {
+      if (cabSlot !== undefined && !(U.stageEnabled('cab') && cabSlot === U.activeIRSlot())) refuseWith('The cab level can\'t be checked together with a change of the cab slot. Nothing was sent. Change the slot first, then set cab level_db in a second call.');
+      if (!U.cabTone.known('level')) refuseWith('The pedal has not reported the cab level of this preset, so a level change can\'t be checked. Nothing was sent. The user can set the level in the editor; the filters can still be set.');
+    }
     const before = round1(state.cabIR.levelDb);
     if (t.level_db !== undefined) {
       if (t.level_db > before + C.safety.cabLevelDbStep + EPS) refuseWith(stepRefusal('cab level_db', fmtNum(C.safety.cabLevelDbStep) + ' dB'));
       if (t.level_db > C.safety.cabLevelDbMax + EPS && t.level_db > before + EPS) refuseWith(maxRefusal('cab level_db', '+' + fmtNum(C.safety.cabLevelDbMax) + ' dB'));
       const v = round1(t.level_db);
       parts.push('level ' + fmtDb(v));
-      ops.push(() => setCabIRLevelDb(v));
+      ops.push(step('cab ' + parts.at(-1), () => setCabIRLevelDb(v)));
     }
-    if (t.high_pass_hz !== undefined) { const v = Math.round(t.high_pass_hz); parts.push('high pass ' + v + ' Hz'); ops.push(() => setCabIRHighPassHz(v)); }
-    if (t.low_pass_hz !== undefined) { const v = Math.round(t.low_pass_hz); parts.push('low pass ' + v + ' Hz'); ops.push(() => setCabIRLowPassHz(v)); }
+    if (t.high_pass_hz !== undefined) { const v = Math.round(t.high_pass_hz); parts.push('high pass ' + v + ' Hz'); ops.push(step('cab ' + parts.at(-1), () => setCabIRHighPassHz(v))); }
+    if (t.low_pass_hz !== undefined) { const v = Math.round(t.low_pass_hz); parts.push('low pass ' + v + ' Hz'); ops.push(step('cab ' + parts.at(-1), () => setCabIRLowPassHz(v))); }
     return { lines: parts.length ? ['cab ' + parts.join(', ')] : [], ops };
   }
   function planCaptureSlot(slot, field = 'capture_slot') {
     const count = U.captureSlotCount();
     if (slot > count) refuseWith(msg('captureSlotRange', { field, count }));
-    return { lines: ['capture slot ' + slot + ' ' + quote(state.captureNames.get(slot) || 'Capture ' + slot)], ops: [() => U.pickCaptureSlot(slot)] };
+    const line = 'capture slot ' + slot + ' ' + quote(state.captureNames.get(slot) || 'Capture ' + slot);
+    return { lines: [line], ops: [step(line, () => U.pickCaptureSlot(slot))] };
   }
   function planCabSlot(slot, field = 'cab_slot') {
     const count = U.irSlotCount();
     if (slot > count) refuseWith(msg('cabSlotRange', { field, count }));
-    return { lines: ['cab slot ' + slot + ' ' + quote(state.irNames.get(slot) || 'IR ' + slot)], ops: [() => U.pickCabSlot(slot)] };
+    const line = 'cab slot ' + slot + ' ' + quote(state.irNames.get(slot) || 'IR ' + slot);
+    return { lines: [line], ops: [step(line, () => U.pickCabSlot(slot))] };
   }
   // A value for one effect parameter, checked against its range or options and the loudness step.
   function paramValue(title, p, value) {
@@ -315,7 +330,7 @@
     const params = changing ? startParams(key, b, model) : (starting ? structuredClone(b.params) : b.params);
     if (starting) for (const q of params) if (levelDb(q) && Number(q.value) > startDb) q.value = startDb;
     const after = params.map((q) => ({ ...q }));   // with this call's values, for the Sync checks
-    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(() => U.chooseModel(key, model.name)); }
+    if (changing) { lines.push(title + ' → ' + (model.name === 'None' ? 'empty' : model.name)); ops.push(step(lines.at(-1), () => { U.chooseModel(key, model.name); return model.name === 'None' || undefined; })); }
     const entries = Object.entries(e.params || {});
     if (entries.length) {
       if (unknown) refuseWith(title + ' holds an effect the editor does not know, so its parameters cannot be set.');
@@ -327,13 +342,13 @@
         const mine = after.find((q) => q.name === p.name);
         if (mine) mine.value = v;
         lines.push(title + ' ' + p.name + ' → ' + paramDisplayValue({ ...p, value: v }));
-        ops.push(() => {
+        ops.push(step(lines.at(-1), () => {
           const q = state.blocks[key].params.find((x) => x.name === p.name);
           if (!q) return;
           q.value = coerceParamValue(q, v);
           U.noteExpressionLocalOverride(key, 'param', q);
           return setFXParam(key, q);
-        });
+        }));
       }
     }
     for (const [name] of entries) {
@@ -344,22 +359,86 @@
       if (!levelDb(q) || entries.some(([n]) => ci(n, q.name))) continue;
       const v = roundToStep(Math.min(Number(q.value), startDb), q.meta.step || 0.1);   // always written: the pedal may hold a value the editor has not read
       lines.push(title + ' ' + q.name + ' → ' + paramDisplayValue({ ...q, value: v }));
-      ops.push(() => {
+      ops.push(step(lines.at(-1), () => {
         const x = state.blocks[key].params.find((y) => y.name === q.name);
         if (!x) return;
         x.value = coerceParamValue(x, v);
         return setFXParam(key, x);
-      });
+      }));
     }
     if (e.on !== undefined) {
       if (e.on && target === 'None' && !unknown) refuseWith(title + ' is empty: choose a model before switching it on.');
       lines.push(title + ' ' + (e.on ? 'on' : 'off'));
-      ops.push(() => U.setStageOn(key, e.on));
+      ops.push(step(lines.at(-1), () => U.setStageOn(key, e.on)));
     }
     return { lines, ops };
   }
-  // In order, each one finished (its write sent, a switch's queued write included) before the next.
-  async function runOps(ops) { for (const op of ops) await op(); U.render(); }
+  // While a preset loads, the state still holds the last one's amounts: wait for the read, else the editor is busy.
+  // Edits are checked against those amounts (loudness steps), so they wait as well.
+  const PRESET_READ_MS = 5000;
+  const EDITS = new Set(['apply_tone', 'set_amp', 'set_effect', 'set_effect_param', 'set_gate', 'set_cab_tone', 'use_capture_slot', 'use_cab_slot', 'set_tempo', 'set_cab_mic']);
+  const OWN_MOVES = new Set(['select_preset', 'discard_edits', 'save_as']);   // the pedal loads a preset because the assistant asked
+  // Every other tool needs the pedal, and nothing is known about it before its lists and state were read on this connection.
+  const WITHOUT_PEDAL = new Set(['get_status', 'cloud_search', 'cloud_open']);
+  async function pedalRead() {
+    const coming = () => state.stateMode !== 'idle' || state.presetLoadTimer || state.protocol.presetLoad || NanoLive.readingList || U.ui.presetReorderBusy;
+    if (U.pedalUnread()) await waitUntil(() => !state.connected || !U.pedalUnread() || !coming(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.pedalUnread()) refuseWith(coming() ? C.errors.busy : U.pedalUnread());
+  }
+  async function footswitchesRead() {
+    await waitUntil(() => !state.connected || !U.footswitchesUnread(), PRESET_READ_MS);
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (U.footswitchesUnread()) refuseWith(U.footswitchesUnread());
+  }
+  async function presetRead({ cab }) {
+    // After a failed edit the screen shows what the pedal doesn't have: not read either, until it was read again.
+    const failed = () => NanoLive.edits.failed().length > 0;
+    const read = () => NanoLive.presetSettled() && !failed() && (!cab || U.cabTone.settled());
+    if (failed()) U.recoverEdits();
+    if (!(await waitUntil(() => !state.connected || read() || presetMoved(), PRESET_READ_MS))) {
+      // The cab's level comes after the state; ask once more when only that is missing.
+      if (cab && NanoLive.presetSettled()) { requestCabIRParamRefresh(); await waitUntil(() => !state.connected || read(), 1500); }
+    }
+    if (!state.connected) refuseWith(C.errors.notConnected);
+    if (presetMoved()) return;   // the caller says so
+    if (!read()) refuseWith(C.errors.busy);
+  }
+  // The cab's level and filters come after the state (and again after a cab is switched on or picked): wait for them, and
+  // ask once more when they don't come.
+  async function cabRead(ms = PRESET_READ_MS) {
+    const done = () => !state.connected || presetMoved() || U.cabTone.settled();
+    if (await waitUntil(done, ms)) return;
+    requestCabIRParamRefresh();
+    await waitUntil(done, 1500);
+  }
+  // The call being run belongs to the preset the pedal was on when it was made (a token of NanoLive; null: not known yet).
+  let boundTo = null;
+  const presetMoved = () => boundTo !== null && NanoLive.presetToken() !== boundTo;
+  function refusePartly(why, done, left) {
+    refuseWith(why + ' ' + (done.length ? 'Sent before that: ' + done.join('; ') + '. ' : 'Nothing was sent. ')
+      + (done.length && left.length ? 'Not sent: ' + left.join('; ') + '. ' : '')
+      + (presetMoved() ? 'Unsaved edits are lost when the pedal changes presets, so read' : 'Read') + ' the current preset before you try again.');
+  }
+  const MOVED = 'The pedal went to another preset after this was asked.';
+  // In order, each one finished (its write taken by the pedal, a switch's queued write included) before the next. They
+  // were checked against one preset, so they stop when the pedal goes to another, and the answer says how far it got.
+  // `after`: what else belongs to the change (apply_tone's read-back).
+  async function runOps(ops, after) {
+    const done = [];
+    const left = () => ops.slice(done.length).map((op) => op.what);
+    for (const op of ops) {
+      if (presetMoved()) refusePartly(MOVED, done, left());
+      const written = U.trackEditWrites();
+      let result, writes;
+      try { result = await op.run(); } finally { writes = await written(); }
+      if (result !== false && writes.every(Boolean) && (writes.length || result === true)) { done.push(op.what); continue; }
+      refusePartly(presetMoved() ? MOVED : 'The pedal did not take ' + op.what + '.', done, left());
+    }
+    if (after && !presetMoved()) await after();
+    if (presetMoved()) refusePartly(MOVED, done, left());
+    U.render();
+  }
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   // After a batch of edits: the writes have left, the slot changes' own confirmatory reads are done, then the pedal
   // reports its state back (≤ ~3 s). That read must check the effect models: a slot change marks the next read as a
@@ -390,9 +469,6 @@
     } catch { /* the defaults */ }
     return params;
   }
-  // The cab's level is known when the editor has read it for this preset (or the cab is off / from the library, when
-  // the pedal does not report it; the demo knows its own).
-  const cabLevelKnown = () => U.ui.demo || !state.cabIR.on || state.cabIR.fromLibrary || Boolean(state.cabIR.paramsLoaded);
   const merge = (...plans) => ({ lines: plans.flatMap((p) => p.lines), ops: plans.flatMap((p) => p.ops) });
   const live = (lines, extra) => ({ summary: lines.join('; '), ...extra });
 
@@ -436,10 +512,11 @@
   const cancelled = () => { throw CANCELLED; };
   const libItem = (list, name) => (list || []).find((it) => ci(it.name, name));
   async function needLibrary() { if (!(await U.ensureLibrary())) refuseWith('The pedal did not send its library. Try again in a moment.'); }
-  const usersOf = (kind, slot) => (U.ui.usage ? ((kind === 'capture' ? U.ui.usage.captures : U.ui.usage.cabs)[slot] || []) : null);
+  const usersOf = (kind, slot) => { const u = U.usageKnown(); return u ? (kind === 'capture' ? u.captures : u.cabs)[slot] || [] : null; };   // null: not known
 
   const TOOLS = {
     async get_status() {
+      if (state.connected && state.protocol.metadataLoaded && !NanoLive.positionsKnown()) await waitUntil(() => !state.connected || NanoLive.positionsKnown() || !NanoLive.readingList, PRESET_READ_MS);
       const connected = Boolean(state.connected);
       let signedIn = null;
       if (U.ui.demo) signedIn = true;
@@ -452,18 +529,19 @@
           editor: { edition: 'electron', version: (window.NANO_LINKS && window.NANO_LINKS.version) || '' },
           connected,
           pedal: connected ? { name: (state.device && state.device.name) || 'Nano Cortex', firmware: state.firmware || null } : null,
-          preset: connected ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
+          preset: connected && !U.pedalUnread() ? { number: state.selectedPreset, name: pname(state.selectedPreset), unsaved: Boolean(U.isDirtyNow()) } : null,
           audition, cloud: { signedIn }, assistants: { clients: [...(lastStatus.clients || [])] },
         },
       };
     },
-    async get_current_preset() { return { line: 'read the current preset', result: currentPreset() }; },
+    async get_current_preset() { await presetRead({ cab: true }); return { line: 'read the current preset', result: currentPreset() }; },
     async list_presets() {
+      await footswitchesRead();
       return {
         line: 'listed the presets',
         result: {
           current: state.selectedPreset,
-          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: pname(i + 1) === null })),
+          presets: Array.from({ length: 64 }, (_, i) => ({ number: i + 1, name: pname(i + 1), empty: U.presetEmpty(i + 1) })),
           footswitches: Object.fromEntries(U.FOOTSWITCHES.map((f) => [f.label, fsPreset(f.key)])),
         },
       };
@@ -500,7 +578,8 @@
         if (busyNow()) refuseWith(C.errors.busy);
         if (!(await U.scanUsage())) refuseWith('The slot usage scan did not start (the pedal did not confirm stopping a preview). Try again.');
       }
-      const u = U.ui.usage;
+      const u = U.usageKnown(), part = U.ui.usage;
+      if (a.scan && !u) refuseWith('The slot usage scan stopped ' + (part ? 'after ' + part.scanned + ' of ' + part.total + ' presets' : 'early') + ', so it is not known which slots are in use.');
       // Key "0": the presets that play a capture / cab straight from the library.
       const withLibrary = (slots, lib) => ({ ...slots, ...(lib && lib.length ? { 0: [...lib] } : {}) });
       return {
@@ -515,7 +594,7 @@
       if (a.cab_slot !== undefined) plans.push(planCabSlot(a.cab_slot));
       if (a.amp) plans.push(planAmp(a.amp));
       if (a.gate) plans.push(planGate(a.gate));
-      if (a.cab_tone) plans.push(planCabTone(a.cab_tone));
+      if (a.cab_tone) plans.push(planCabTone(a.cab_tone, a.cab_slot));
       const seen = new Set();
       for (const e of a.effects || []) {
         if (seen.has(e.slot)) refuseWith('effects lists ' + e.slot + ' twice.');
@@ -524,8 +603,7 @@
       }
       const plan = merge(...plans);
       if (!plan.ops.length) refuseWith('apply_tone got nothing to change.');
-      await runOps(plan.ops);
-      await readBack();
+      await runOps(plan.ops, async () => { await readBack(); if (a.cab_slot !== undefined) await cabRead(3000); });
       return { line: 'applied a tone: ' + plan.lines.join('; '), result: { changes: plan.lines, preset: currentPreset() } };
     },
     async set_amp(a) {
@@ -557,13 +635,13 @@
       const plan = planGate(a);
       if (!plan.ops.length) refuseWith('Give on, reduction, or both.');
       await runOps(plan.ops);
-      return { line: plan.lines.join('; '), result: live(plan.lines, { gate: { on: U.stageEnabled('gate'), reduction: Math.round(Number(state.gate.params[0].value)) } }) };
+      return { line: plan.lines.join('; '), result: live(plan.lines, { gate: { on: U.stageEnabled('gate'), reduction: gateReduction() } }) };
     },
     async set_cab_tone(a) {
       const plan = planCabTone(a);
       if (!plan.ops.length) refuseWith('Give at least one of level_db, high_pass_hz or low_pass_hz.');
       await runOps(plan.ops);
-      return { line: plan.lines.join('; '), result: live(plan.lines, { cab: { level_db: round1(state.cabIR.levelDb), high_pass_hz: Math.round(state.cabIR.highPassHz), low_pass_hz: Math.round(state.cabIR.lowPassHz) } }) };
+      return { line: plan.lines.join('; '), result: live(plan.lines, { cab: cabTone() }) };
     },
     async use_capture_slot(a) { return useSlot('capture', a); },
     async use_cab_slot(a) { return useSlot('cab', a); },
@@ -572,9 +650,9 @@
       if (a.bpm < range.min || a.bpm > range.max) refuseWith(msg('tempoRange', { min: range.min, max: range.max }));
       if (U.tempoLocked()) refuseWith('An external MIDI clock sets the tempo on the pedal now, so it can\'t be changed here.');
       const bpm = U.clampTempo(a.bpm);   // NanOS 2.3+ keeps one decimal; older firmware takes whole BPM
-      U.setTempo(bpm);
       const shown = Number.isInteger(bpm) ? String(bpm) : bpm.toFixed(1);
       const lines = ['tempo ' + shown + ' BPM'];
+      await runOps([step(lines[0], () => U.setTempo(bpm))]);
       return { line: lines[0], result: live(lines, { bpm }) };
     },
     async select_preset(a) {
@@ -591,7 +669,7 @@
     },
     async discard_edits() {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!(await U.discardNow())) refuseWith('The pedal did not confirm stopping the preview, so the edits were kept.');
       // Answer once the editor no longer counts the edits (the pedal's report comes back after the reload): a
       // select_preset right after this would be refused otherwise (hardware session 2026-11-24).
@@ -626,16 +704,14 @@
 
     async save(_a, ctx) {
       const n = state.selectedPreset;
-      if (U.ui.presetUnknown) refuseWith(U.PRESET_UNKNOWN);
+      if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
       if (!U.isDirtyNow()) refuseWith(msg('nothingToSave', { number: n }));
-      const name = U.presetName(n);
+      const name = U.presetName(n), sound = U.currentSound();
       if (!(await confirmDialog(ctx, { title: 'Save changes to preset ' + n + ' ' + quote(name) + '?', body: 'The preset on the pedal is overwritten with the current sound.', ok: 'Save' }))) cancelled();
       // The pedal may have switched presets (a footswitch) while the dialog was open: never save over another one.
-      if (state.selectedPreset !== n || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
-      const t0 = Date.now();
-      await U.doSave();
-      const r = U.ui.lastSave;
-      if (!r || r.at < t0 || r.kind !== 'ok') refuseWith(r && r.at >= t0 && r.kind === 'error' ? r.text : 'The pedal did not confirm the save.');
+      if (!U.stillOn(sound) || U.ui.presetUnknown) refuseWith('The pedal switched to another preset while the dialog was open, so nothing was saved.');
+      const r = await U.doSave(sound);
+      if (!r.ok) refuseWith(r.text);
       return { line: 'saved preset ' + n + ' ' + quote(U.presetName(n)), result: { saved: true, number: n, name: U.presetName(n) } };
     },
     async save_as(a, ctx) {
@@ -645,7 +721,7 @@
       const r = await U.doSaveAs(a.number, { name: a.name, asked: ctx.asked });
       if (r && r.cancelled) cancelled();
       if (!r || r.error) refuseWith((r && r.error) || 'The preset was not saved.');
-      return { line: 'saved as preset ' + r.number + ' ' + quote(r.name), result: { saved: true, number: r.number, name: r.name } };
+      return { line: 'saved as preset ' + r.number + ' ' + quote(r.name), result: { sent: true, number: r.number, name: r.name } };
     },
     async rename(a, ctx) {
       await opensDialog();
@@ -671,24 +747,24 @@
       }
       const position = a.position !== undefined ? a.position : Number(state.cabIR.position);
       const oldMic = state.cabIR.mic, oldPos = Number(state.cabIR.position);
-      if (ci(mic, oldMic) && position === oldPos) return { line: 'the cab mic is already ' + mic + ', position ' + position, result: { mic: oldMic, position: oldPos } };
+      if (ci(mic, oldMic) && position === oldPos && !NanoLive.edits.open('mic')) return { line: 'the cab mic is already ' + mic + ', position ' + position, result: { mic: oldMic, position: oldPos } };
       const slot = U.activeIRSlot();
-      const preset = state.selectedPreset, cabName = state.currentIR.shortName;
+      const cabName = state.currentIR.shortName;
       const ok = await confirmDialog(ctx, {
         title: slot ? 'Change the mic of cab slot ' + slot + '?' : 'Change the mic of the cab?',
         body: oldMic + ', position ' + oldPos + ' → ' + mic + ', position ' + position + '. The mic is stored in the cab slot, so it changes for every preset that uses ' + (slot ? 'slot ' + slot : 'this cab') + '.',
         ok: 'Change',
       });
       if (!ok) cancelled();
-      if (state.selectedPreset !== preset || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
-      if (!(await setCabIRMicPosition(mic, position))) refuseWith('The pedal did not take the mic change (see the Activity log); nothing was changed.');
-      U.render();
+      if (presetMoved() || U.activeIRSlot() !== slot || !ci(state.currentIR.shortName, cabName) || !U.selectedIRIsFactory() || U.irAuditioning()) refuseWith('The preset or its cab changed while the dialog was open, so the mic was not changed.');
+      await runOps([step('cab mic ' + mic + ', position ' + position, () => setCabIRMicPosition(mic, position))]);
       return { line: 'cab mic ' + state.cabIR.mic + ', position ' + state.cabIR.position, result: { mic: state.cabIR.mic, position: Number(state.cabIR.position) } };
     },
     async assign_footswitch(a, ctx) {
       const f = U.FOOTSWITCHES.find((x) => x.label === a.footswitch);
       const n = a.preset;
-      const now = fsPreset(f.key);
+      await footswitchesRead();
+      const link = U.ui.links, now = fsPreset(f.key);
       if (now === n) return { line: 'footswitch ' + f.label + ' already loads preset ' + n, result: { assigned: true, footswitch: f.label, preset: n } };
       const ok = await confirmDialog(ctx, {
         title: 'Assign preset ' + n + ' ' + quote(U.presetName(n)) + ' to footswitch ' + f.label + '?',
@@ -696,10 +772,10 @@
         ok: 'Assign',
       });
       if (!ok) cancelled();
-      let saidNo = false;
-      const done = await U.assignFootswitch(f.key, n - 1, { onCancel: () => { saidNo = true; } });
+      let saidNo = false, problem = '';
+      const done = await U.assignFootswitch(f.key, n - 1, { link, onCancel: () => { saidNo = true; }, onProblem: (why) => { problem = why; } });
       if (saidNo) cancelled();
-      if (!done) refuseWith('The pedal did not confirm the footswitch assignment.');
+      if (!done) refuseWith(problem || 'The footswitch was not assigned.');
       return { line: 'assigned preset ' + n + ' to footswitch ' + f.label, result: { assigned: true, footswitch: f.label, preset: n } };
     },
 
@@ -756,7 +832,7 @@
     if (a.slot === undefined && a.on === undefined) refuseWith('Give slot, on, or both.');
     if (a.slot !== undefined && a.on === false) refuseWith(msg('slotOrOff'));
     const plan = a.slot !== undefined ? (kind === 'capture' ? planCaptureSlot(a.slot, 'slot') : planCabSlot(a.slot, 'slot'))
-      : { lines: [(kind === 'capture' ? 'capture ' : 'cab ') + (a.on ? 'on' : 'off')], ops: [() => U.setStageOn(key, a.on)] };
+      : { lines: [key + (a.on ? ' on' : ' off')], ops: [step(key + (a.on ? ' on' : ' off'), () => U.setStageOn(key, a.on))] };
     await runOps(plan.ops);
     const slot = kind === 'capture' ? U.activeCaptureSlot() : U.activeIRSlot();
     const name = kind === 'capture' ? (state.currentCapture.name || '') : (state.currentIR.shortName || '');
@@ -777,7 +853,7 @@
     const ok = await confirmDialog(ctx, {
       title: 'Load ' + quote(it.name) + ' into ' + word + a.slot + '?',
       body: (holds ? 'Slot ' + a.slot + ' holds ' + quote(holds) + ' now. ' : '')
-        + (users === null ? '' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
+        + (users === null ? 'Which presets use it is not known. ' : users.length ? 'At the last slot usage scan it was used by preset' + (users.length === 1 ? ' ' : 's ') + users.join(', ') + '. ' : 'No preset used it at the last slot usage scan. ')
         + 'Every preset that uses this slot plays the new ' + (isCap ? 'capture' : 'cab') + '.',
       ok: 'Load',
     });
@@ -790,12 +866,18 @@
   // ------------------------------------------------------------------ running a call
   // One at a time (the shell already sends them one by one; this keeps it so if a reply is late).
   let chain = Promise.resolve();
+  // An edit is for the preset the pedal was on when the call was made, which may be a while before its turn. The shell
+  // queues calls too: it announces each one (onArrived) as it comes in. A preset change of the assistant's own, in a call
+  // before this one, is what it meant: `ownMove` is the token after the last of those.
+  let ownMove = 0;
+  const arrivals = new Map();   // the shell's number of a call → the token when it came in
   function run(tool, args, client) {
-    const job = chain.then(() => runOne(tool, args, client));
+    const at = NanoLive.presetToken();
+    const job = chain.then(() => runOne(tool, args, client, at));
     chain = job.catch(() => {});
     return job;
   }
-  async function runOne(tool, argsIn, client) {
+  async function runOne(tool, argsIn, client, at) {
     await contractReady();
     const args = argsIn && typeof argsIn === 'object' && !Array.isArray(argsIn) ? argsIn : {};
     const refuse = (msg) => { say('refused ' + tool + ': ' + msg); return { ok: false, error: msg }; };
@@ -808,19 +890,31 @@
     const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
+      if (!WITHOUT_PEDAL.has(tool)) await pedalRead();
+      if (EDITS.has(tool)) {
+        boundTo = at === null ? null : Math.max(at, ownMove);
+        await presetRead({ cab: tool === 'set_cab_mic' });   // the mic comes with the cab's level
+        if (tool === 'set_cab_tone' || args.cab_tone) await cabRead();
+        if (presetMoved()) refusePartly(MOVED, [], []);
+        boundTo = NanoLive.presetToken();
+      }
       const r = await TOOLS[tool](args, ctx);
+      if (OWN_MOVES.has(tool) && (r.result.preset || r.result).number === state.selectedPreset) ownMove = NanoLive.presetToken() || 0;
       say(r.line);
       return { ok: true, result: r.result };
     } catch (err) {
       if (err === CANCELLED) { say(tool + ' cancelled in the editor'); return { ok: false, error: C.errors.cancelled }; }
       if (err instanceof Refusal) return refuse(err.message);
       return refuse('The editor hit an error: ' + ((err && err.message) || err));
-    } finally { disarm(); }
+    } finally { disarm(); boundTo = null; }
   }
   let current = null;   // the call being run: { id }
+  if (bridge && bridge.onArrived) bridge.onArrived((n) => arrivals.set(n, NanoLive.presetToken()));
   if (bridge) bridge.onCall((call) => {
     const c = call && typeof call === 'object' ? call : {};
-    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null); });
+    const at = arrivals.has(c.arrival) ? arrivals.get(c.arrival) : NanoLive.presetToken();
+    for (const n of arrivals.keys()) if (n <= c.arrival) arrivals.delete(n);   // calls come in order
+    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null, at); });
     chain = job.catch(() => {}).then(() => { current = null; });
     job.then((answer) => bridge.reply(c.id, answer));
   });
