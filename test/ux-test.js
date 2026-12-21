@@ -341,8 +341,8 @@ async function run() {
   const menuFor = (devTools, isMac = true) => menuLabels(menuTemplate({ isMac, appName: 'Nano Cortex Editor', devTools, editorFlavor: 'pro', links: LINKS, a: new Proxy({}, { get: () => () => {} }) }));
   for (const mac of [true, false]) {
     const off = menuFor(false, mac), on = menuFor(true, mac);
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Export Preset…') && off.includes('Import Preset…'), off.join(','));
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…'), on.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Export Preset…') && off.includes('Import Preset…') && off.includes('Back Up Pedal…'), off.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…') && on.includes('Back Up Pedal…'), on.join(','));
   }
   // the log file on disk (src/activity-log.js, written by main for everyone): batched, capped at 2 MB, one old file
   {
@@ -7793,6 +7793,446 @@ async function run() {
       pumping = false;
       await pump;
       fs.rmSync(pdir, { recursive: true, force: true });
+    }
+  }
+
+  // ---------------------------------------------------------------- Phase B: muted 64-preset backup
+  {
+    const NanoPresetFormat = require('../pro/preset-format');
+    const { loadFormat } = require('../src/preset-files');
+    const backupChecker = NanoPresetFormat.createChecker(loadFormat(path.join(__dirname, '..', 'format')));
+
+    // Wait for device settings (Mute Guitar Output) to be read after demo boot
+    await waitFor('Boolean(__dev && __dev.settings && typeof __dev.settings.muteOutput === "boolean")', 5000);
+    await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __backup.setTiming({ muteTimeoutMs: 400, presetTimeoutMs: 3000, demoStepDelayMs: 5, checkpointEvery: 6 }); 0');
+    await settle();
+
+    // B1. Pre-flight blocks on dirty edits (zero switches, zero Mute writes)
+    {
+      const m0 = await mark();
+      await js('state.presetDirty = true; render(); 0');
+      const pDirty = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-blocked-modal"]\')', 5000);
+      const dirtyMsg = await js('document.querySelector(\'[data-fk="backup-blocked-modal"]\').textContent');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const dirtyRes = await pDirty;
+      const txDirty = await txSince(m0);
+      await js('state.presetDirty = false; render(); 0');
+      check('backup pre-flight blocks when preset has unsaved edits (nothing switched or muted)',
+        dirtyRes && dirtyRes.blocked && dirtyRes.code === 'dirty'
+        && /save or discard/i.test(dirtyMsg)
+        && !txDirty.some((t) => /Preset change|Mute Outputs/.test(t)),
+        JSON.stringify({ dirtyRes, dirtyMsg, txDirty }));
+    }
+
+    // B2. Pre-flight blocks when Mute Guitar Output is unreadable (nothing switched)
+    {
+      const m0 = await mark();
+      await js('__dev.settings = null; 0');
+      const pMuteNull = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-blocked-modal"]\')', 5000);
+      const muteNullMsg = await js('document.querySelector(\'[data-fk="backup-blocked-modal"]\').textContent');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const muteNullRes = await pMuteNull;
+      const txNull = await txSince(m0);
+      await js('__devDemo.emitSettings(); 0');
+      await waitFor('Boolean(__dev && __dev.settings)', 4000);
+      check('backup pre-flight blocks when Mute Guitar Output is unreadable (nothing switched)',
+        muteNullRes && muteNullRes.blocked && muteNullRes.code === 'mute_unreadable'
+        && /Mute Guitar Output/i.test(muteNullMsg)
+        && !txNull.some((t) => /Preset change/.test(t)),
+        JSON.stringify({ muteNullRes, muteNullMsg, txNull }));
+    }
+
+    // B3. Unconfirmed Mute ON aborts with ZERO switches (after verifying mandatory pre-flight cab-relink warning!)
+    {
+      const m0 = await mark();
+      await js('__demo.hooks.ignoreMuteOutput = true; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      const pUnconf = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      const relinkText = await js('document.querySelector(\'[data-fk="backup-cab-relink-warning"]\')?.textContent || ""');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      const resText = await js('document.querySelector(\'[data-fk="backup-result-modal"]\').textContent');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const unconfRes = await pUnconf;
+      const txUnconf = await txSince(m0);
+      await js('__demo.hooks.ignoreMuteOutput = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      check('backup pre-flight modal shows explicit cab-relink warning, and unconfirmed Mute ON aborts with ZERO preset switches',
+        /relink that preset's cab slot/i.test(relinkText) && /unlinked -1/i.test(relinkText)
+        && unconfRes && !unconfRes.ok && unconfRes.code === 'mute_unconfirmed' && unconfRes.switchedAny === false
+        && !txUnconf.some((t) => /Preset change/.test(t))
+        && /Could not confirm Mute Guitar Output/i.test(resText),
+        JSON.stringify({ unconfRes, txUnconf, relinkText: relinkText.slice(0, 120) }));
+    }
+
+    // B3b. Astra P0/P1 UI-layer regressions:
+    //      - non-1 nonzero field 16 byte (2) is rejected (reportedMuteOutput === null)
+    //      - mid-write stale type-66 report (before writeValueWithResponse resolves) does NOT confirm Mute ON
+    //      - dropped post-write readback keeps recovery marker & banner (never cleared by stale pre-write OFF!)
+    {
+      const wireMuteCheck = await js(`(async () => {
+        // 1. Feed real type-66 frame with field 16 = 2 (0x80 0x02): must NOT be treated as ON!
+        const nonOneFrame = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x02], 66);
+        window.handleTypedMessage(nonOneFrame);
+        const nonOne = { raw: __dev.reportedMuteOutputRaw, bool: __dev.reportedMuteOutput };
+
+        // 2. Restore clean OFF, then delay Mute ON write and inject a mid-write type-66 ON report before write resolves
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.dropDeviceSettings = true;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            // Emit a stale/mid-write type-66 report with field 16 = 1 BEFORE the write completes!
+            const midWriteFrame = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x01], 66);
+            window.handleTypedMessage(midWriteFrame);
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return origWrite(bytes);
+        };
+        let midRes;
+        try {
+          midRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 0 });
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.dropDeviceSettings = false;
+          __devDemo.store.muteOutput = false;
+          __devDemo.emitSettings();
+        }
+        return { nonOne, midRes };
+      })()`);
+      await settle();
+
+      // 3. Dropped post-write readback during backup aborts with ZERO switches and KEEPS recovery banner/marker!
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await js('__demo.hooks.dropDeviceSettings = true; 0');
+      const mDrop = await mark();
+      const pDrop = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const dropRes = await pDrop;
+      const txDrop = await txSince(mDrop);
+      const dropBannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+      const dropMarkerExists = fs.existsSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'));
+      // Clean up recovery banner & restore demo state
+      await js('__demo.hooks.dropDeviceSettings = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await click('[data-fk="backup-recovery-dismiss"]');
+      await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+
+      check('Astra P0/P1 UI regressions: non-1 field 16 rejected, mid-write stale reply ignored, dropped post-write readback keeps recovery banner',
+        wireMuteCheck.nonOne.raw === 2 && wireMuteCheck.nonOne.bool === null
+        && wireMuteCheck.midRes && wireMuteCheck.midRes.confirmed === false && wireMuteCheck.midRes.fresh === false
+        && wireMuteCheck.midRes.reportedMuteOutput === null
+        && dropRes && !dropRes.ok && dropRes.code === 'mute_unconfirmed' && dropRes.switchedAny === false
+        && !txDrop.some((t) => /Preset change/.test(t))
+        && dropBannerHidden === false && dropMarkerExists === true,
+        JSON.stringify({ wireMuteCheck, dropRes, dropBannerHidden, dropMarkerExists }));
+
+      // B3c. Astra Round-2 timing regressions (P0 delayed pre-write type-66 ON before post-write type-65;
+      //      P1 retry ON applies with dropped replies after attempt-1 OFF MUST NOT clear recovery marker!)
+      const round2Timing = await js(`(async () => {
+        // 1. P0: delayed pre-write type-66 ON arrives AFTER write completion, BEFORE post-write type-65 finishes sending.
+        //    Post-write type-65 replies are dropped: setAndConfirmMuteOutput MUST ignore the delayed pre-write ON!
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.dropDeviceSettings = true;
+        const origWrite = state.c304.writeValueWithResponse;
+        let injectedBeforeReq = false;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (!injectedBeforeReq && /Read device settings/.test(last)) {
+            injectedBeforeReq = true;
+            // Delayed pre-write type-66 ON arriving between write completion and post-write type-65 being sent!
+            const delayedPreWriteOn = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x01], 66);
+            window.handleTypedMessage(delayedPreWriteOn);
+          }
+          return origWrite(bytes);
+        };
+        let delayedOnRes;
+        try {
+          delayedOnRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 0 });
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.dropDeviceSettings = false;
+        }
+
+        // 2. P1: Attempt 1 gets fresh OFF readback; Attempt 2 (retry) APPLIES Mute ON, but all Attempt-2 replies drop!
+        //    setAndConfirmMuteOutput MUST invalidate Attempt-1's OFF and return fresh:false, reportedMuteOutput:null!
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.ignoreMuteOutput = true;   // Attempt 1 write ignored -> post-write type-66 reports OFF!
+        let writeCount = 0;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            writeCount++;
+            if (writeCount === 2) {
+              // Attempt 2 actually turns Mute ON on the pedal, but its type-66 replies drop!
+              __demo.hooks.ignoreMuteOutput = false;
+              __demo.hooks.dropDeviceSettings = true;
+            }
+          }
+          return origWrite(bytes);
+        };
+        let retryDropRes, retryPedalMute;
+        try {
+          retryDropRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 1 });
+          retryPedalMute = __devDemo.store.muteOutput;
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.ignoreMuteOutput = false;
+          __demo.hooks.dropDeviceSettings = false;
+          __devDemo.store.muteOutput = false;
+          __devDemo.emitSettings();
+        }
+        return { injectedBeforeReq, delayedOnRes, writeCount, retryDropRes, retryPedalMute };
+      })()`);
+      await settle();
+
+      // Verify full doBackupPedal with Attempt-1 OFF -> Attempt-2 ON + dropped replies KEEPS recovery banner/marker!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        __demo.hooks.ignoreMuteOutput = true;
+        window.__r2OrigWrite = state.c304.writeValueWithResponse;
+        window.__r2Writes = 0;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            window.__r2Writes++;
+            if (window.__r2Writes === 2) {
+              __demo.hooks.ignoreMuteOutput = false;
+              __demo.hooks.dropDeviceSettings = true;
+            }
+          }
+          return window.__r2OrigWrite(bytes);
+        };
+      })()`);
+      await settle();
+      const pRetryDrop = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const r2BackupRes = await pRetryDrop;
+      const r2BannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+      const r2MarkerExists = fs.existsSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'));
+      const r2PedalMuted = await js('__devDemo.store.muteOutput');
+      await js('if (window.__r2OrigWrite) { state.c304.writeValueWithResponse = window.__r2OrigWrite; delete window.__r2OrigWrite; } delete window.__r2Writes; __demo.hooks.ignoreMuteOutput = false; __demo.hooks.dropDeviceSettings = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await click('[data-fk="backup-recovery-dismiss"]');
+      await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+
+      check('Astra Round-2 timing regressions: delayed pre-write type-66 ON before type-65 ignored; retry ON with dropped replies keeps recovery banner',
+        round2Timing.injectedBeforeReq === true
+        && round2Timing.delayedOnRes.confirmed === false && round2Timing.delayedOnRes.fresh === false
+        && round2Timing.writeCount === 2 && round2Timing.retryPedalMute === true
+        && round2Timing.retryDropRes.confirmed === false && round2Timing.retryDropRes.fresh === false
+        && round2Timing.retryDropRes.reportedMuteOutput === null
+        && r2BackupRes && !r2BackupRes.ok && r2BackupRes.code === 'mute_unconfirmed' && r2BackupRes.switchedAny === false
+        && r2PedalMuted === true && r2BannerHidden === false && r2MarkerExists === true,
+        JSON.stringify({ round2Timing, r2BackupRes, r2PedalMuted, r2BannerHidden, r2MarkerExists }));
+    }
+
+    // B4. Full happy-path muted 64-preset backup:
+    //     - preset #3 literally named "Empty" via real FE wire bytes (non-empty entry!) IS backed up
+    //     - empty slot #26 has hidden leftovers planted (__demo.store(26)) yet is NEVER loaded and recorded empty
+    //     - switched-off FX marked unread:true with ZERO type-137 reads (__demo.fx.bad empty) AND still status:"ok"
+    //     - returns to origin preset, restores Mute OFF, passes schema check, zero serials/captures, complete:true!
+    {
+      await js('__demo.hooks.presetEntries = { 3: [0x0A, 0x05, 0x45, 0x6D, 0x70, 0x74, 0x79] }; __demo.store(26); selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); state.presetDirty = false; __demo.fx.reads.length = 0; __demo.fx.bad.length = 0; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); render(); 0');
+      await settle();
+
+      const m0 = await mark();
+      const pFull = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 25000);
+      const resStateAttr = await js('document.querySelector(\'[data-fk="backup-result-modal"]\')?.dataset.state');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const fullRes = await pFull;
+      const txFull = await txSince(m0);
+      const fxBad = await js('__demo.fx.bad.slice()');
+      const afterState = await js('({ preset: state.selectedPreset, muteStore: __devDemo.store.muteOutput, muteUi: __dev.settings && __dev.settings.muteOutput, bannerHidden: document.getElementById("backupRecoveryNotice").hidden })');
+
+      const backupDir = path.join(agentT.libraryDir, 'backups', fullRes.backupId || '');
+      const backupRaw = fs.readFileSync(path.join(backupDir, 'backup.nano-backup.json'), 'utf8');
+      const manifestRaw = JSON.parse(fs.readFileSync(path.join(backupDir, 'manifest.json'), 'utf8'));
+      const schemaChecked = backupChecker.check(backupRaw);
+      const doc = schemaChecked.data;
+      const p1 = doc && doc.presets.find((p) => p.number === 1);
+      const p3 = doc && doc.presets.find((p) => p.number === 3);
+      const p26 = doc && doc.presets.find((p) => p.number === 26);
+
+      const idxList = txFull.findIndex((t) => /FE metadata request/.test(t));
+      const idxMuteOn = txFull.findIndex((t) => /Mute Outputs 1L\/2R ON/.test(t));
+      const idxFirstSwitch = txFull.findIndex((t) => /Preset change /.test(t));
+      const idxMuteOff = txFull.findIndex((t) => /Mute Outputs 1L\/2R OFF/.test(t));
+      const switchedEmpty = txFull.some((t) => /Preset change (2[5-9]|[3-5]\d|6[0-4])\b/.test(t));
+
+      check('full muted backup: exact order (list -> Mute ON -> non-empty switches -> origin -> Mute OFF), zero empty slots switched, zero off-FX type-137 reads',
+        fullRes && fullRes.ok && fullRes.state === 'DONE' && resStateAttr === 'DONE'
+        && idxList >= 0 && idxMuteOn > idxList && idxFirstSwitch > idxMuteOn && idxMuteOff > idxFirstSwitch
+        && !switchedEmpty
+        && fxBad.length === 0
+        && afterState.preset === 2 && afterState.muteStore === false && afterState.muteUi === false && afterState.bannerHidden === true,
+        JSON.stringify({ idxList, idxMuteOn, idxFirstSwitch, idxMuteOff, switchedEmpty, fxBad, afterState, state: fullRes && fullRes.state }));
+
+      check('full muted backup: schema-valid, complete:true, "Empty"-named #3 backed up, empty #26 skipped, switched-off FX unread marked ok, zero serials/captures',
+        schemaChecked.ok && schemaChecked.errors.length === 0
+        && doc.complete === true && doc.presets.length === 64
+        && p3 && p3.status === 'ok' && p3.preset.name === 'Empty'
+        && p3.preset.effects.pre1.on === false && p3.preset.effects.pre1.unread === true && p3.preset.effects.pre1.params === undefined
+        && p1 && p1.status === 'ok' && p1.preset.effects.post2.on === false && p1.preset.effects.post2.unread === true
+        && p26 && p26.status === 'empty' && p26.preset === null
+        && !/NP00XXXXXX|serialNumber|pedalName|\.cns/i.test(backupRaw)
+        && manifestRaw.relinkedWarningShown === true && manifestRaw.muteConfirmed === true && manifestRaw.muteRestored === true && manifestRaw.interrupted === false
+        && manifestRaw.counts.ok === 24 && manifestRaw.counts.empty === 40 && manifestRaw.counts.partial === 0 && manifestRaw.counts.failed === 0,
+        JSON.stringify({ errors: schemaChecked.errors, complete: doc && doc.complete, p3: p3 && { status: p3.status, name: p3.preset && p3.preset.name, pre1: p3.preset && p3.preset.effects.pre1 }, p26, counts: manifestRaw.counts }));
+    }
+
+    // B5. Cancel mid-backup returns to origin preset, restores Mute OFF, marks partial backup cancelled/incomplete
+    {
+      await js('__backup.setTiming({ muteTimeoutMs: 400, presetTimeoutMs: 3000, demoStepDelayMs: 60, checkpointEvery: 10 }); 0');
+      const pCancel = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-cancel-btn"]\')', 5000);
+      await waitFor('(() => { const el = document.querySelector(\'[data-fk="backup-progress-count"]\'); return el && /^([2-9]|1\\d) \\//.test(el.textContent || ""); })()', 5000);
+      await click('[data-fk="backup-cancel-btn"]');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 10000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const cancelRes = await pCancel;
+      const cancelDir = path.join(agentT.libraryDir, 'backups', cancelRes.backupId || '');
+      const cancelDoc = JSON.parse(fs.readFileSync(path.join(cancelDir, 'backup.nano-backup.json'), 'utf8'));
+      const cancelManifest = JSON.parse(fs.readFileSync(path.join(cancelDir, 'manifest.json'), 'utf8'));
+      const cancelCheck = backupChecker.check(JSON.stringify(cancelDoc));
+      const cancelAfter = await js('({ preset: state.selectedPreset, muteStore: __devDemo.store.muteOutput, bannerHidden: document.getElementById("backupRecoveryNotice").hidden })');
+      check('cancel mid-backup returns to origin preset, restores Mute OFF, keeps schema-valid incomplete/cancelled backup, no recovery banner',
+        cancelRes && cancelRes.state === 'CANCELLED' && cancelRes.complete === false
+        && cancelCheck.ok && cancelDoc.complete === false
+        && cancelManifest.state === 'cancelled' && cancelManifest.interrupted === true && cancelManifest.incomplete === true && cancelManifest.muteRestored === true
+        && cancelAfter.preset === 2 && cancelAfter.muteStore === false && cancelAfter.bannerHidden === true,
+        JSON.stringify({ state: cancelRes && cancelRes.state, cancelManifest, cancelAfter, checkErrs: cancelCheck.errors }));
+    }
+
+    // B6. Disconnect mid-backup triggers recovery banner, remembers originalMuteOutput, does NOT silently unmute on reconnect, and Restore button unmutes cleanly!
+    {
+      await js('__backup.setTiming({ muteTimeoutMs: 400, presetTimeoutMs: 3000, demoStepDelayMs: 60, checkpointEvery: 10 }); __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      const pDisc = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('(() => { const el = document.querySelector(\'[data-fk="backup-progress-count"]\'); return el && /^([2-9]|1\\d) \\//.test(el.textContent || ""); })()', 5000);
+      // Simulate mid-backup BLE disconnect while Mute Output is ON!
+      await js('__demo.stop(); 0');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const discRes = await pDisc;
+
+      const bannerDisc = await js('({ hidden: document.getElementById("backupRecoveryNotice").hidden, text: document.querySelector(\'[data-fk="backup-recovery-text"]\').textContent, restoreDisabled: document.getElementById("backupRecoveryRestore").disabled })');
+      const markerOnDisk = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'), 'utf8'));
+
+      // Reconnect while pedal STILL has Mute Guitar Output ON — editor must NOT silently unmute!
+      await js('__devDemo.store.muteOutput = true; __demo.start(); 0');
+      await waitFor(BOOTED);
+      await waitFor('Boolean(__dev && __dev.settings && __dev.settings.muteOutput === true)', 5000);
+      await settle();
+      const bannerReconnect = await js('({ hidden: document.getElementById("backupRecoveryNotice").hidden, muteStillOn: __devDemo.store.muteOutput, restoreDisabled: document.getElementById("backupRecoveryRestore").disabled })');
+
+      // Click Restore Mute Output button on recovery banner -> confirms Mute OFF and clears banner & marker!
+      await click('[data-fk="backup-recovery-restore"]');
+      await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 5000);
+      const afterRestore = await js('({ muteStore: __devDemo.store.muteOutput, muteUi: __dev.settings && __dev.settings.muteOutput, bannerHidden: document.getElementById("backupRecoveryNotice").hidden })');
+      const markerGone = !fs.existsSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'));
+
+      check('disconnect mid-backup persists interrupted marker & shows recovery banner; reconnect does NOT silently unmute; Restore Mute button restores OFF and clears banner',
+        discRes && discRes.state === 'INTERRUPTED' && discRes.muteWasForcedOn === true && discRes.muteRestored === false
+        && bannerDisc.hidden === false && /A backup was interrupted.*Mute Guitar Output may still be ON/i.test(bannerDisc.text) && bannerDisc.restoreDisabled === true
+        && markerOnDisk.originalMuteOutput === false && markerOnDisk.muteWasForcedOn === true && markerOnDisk.originPreset === 2
+        && bannerReconnect.hidden === false && bannerReconnect.muteStillOn === true && bannerReconnect.restoreDisabled === false
+        && afterRestore.muteStore === false && afterRestore.muteUi === false && afterRestore.bannerHidden === true && markerGone === true,
+        JSON.stringify({ discState: discRes && discRes.state, bannerDisc, markerOnDisk, bannerReconnect, afterRestore, markerGone }));
+
+      // Restore preset #3 wire hook & timing defaults for clean exit
+      await js('__demo.hooks.presetEntries = null; __backup.setTiming({}); __demo.forget(26); 0');
+
+      // B7. Astra Round-3 P1 UI regression: invalid {} manifest produces NO recovery banner, and a recovery marker
+      //     with unknown originalMuteOutput (null) disables Restore and sends ZERO Mute writes even if clicked!
+      {
+        const bogusDir = path.join(agentT.libraryDir, 'backups', '2099-12-31-235959');
+        fs.mkdirSync(bogusDir, { recursive: true });
+        fs.writeFileSync(path.join(bogusDir, 'manifest.json'), '{}\n', 'utf8');
+        await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); 0');
+        await settle();
+        await js('__backup.refreshRecoveryBanner()');
+        const bogusBannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+        fs.rmSync(bogusDir, { recursive: true, force: true });
+
+        // Now write a marker with unknown originalMuteOutput: null while pedal is intentionally muted ON!
+        const unknownMarkerPath = path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json');
+        fs.writeFileSync(unknownMarkerPath, JSON.stringify({
+          schemaVersion: 1,
+          backupId: '2099-12-31-235958',
+          state: 'interrupted',
+          startedAt: '2099-12-31T23:59:58Z',
+          updatedAt: '2099-12-31T23:59:58Z',
+          originPreset: 2,
+          originalMuteOutput: null,
+          muteConfirmed: false,
+          muteWasForcedOn: true,
+          muteRestored: false,
+          lastCompletedPreset: null,
+          reason: 'Unknown original mute state',
+        }) + '\n', 'utf8');
+        const mUnk = await mark();
+        await js('__backup.refreshRecoveryBanner()');
+        const unkState = await js(`(() => {
+          const btn = document.getElementById('backupRecoveryRestore');
+          const beforeDisabled = btn.disabled;
+          // Attempt forced dispatch even if disabled to prove handler guard fails closed!
+          btn.disabled = false;
+          btn.click();
+          return {
+            bannerHidden: document.getElementById('backupRecoveryNotice').hidden,
+            beforeDisabled,
+            pedalMute: __devDemo.store.muteOutput,
+          };
+        })()`);
+        await settle();
+        const txUnk = await txSince(mUnk);
+        await click('[data-fk="backup-recovery-dismiss"]');
+        await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+        await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+        await settle();
+
+        check('Astra Round-3 P1: {} manifest triggers no recovery banner; unknown originalMuteOutput disables Restore and sends ZERO Mute writes',
+          bogusBannerHidden === true
+          && unkState.bannerHidden === false
+          && unkState.beforeDisabled === true
+          && unkState.pedalMute === true
+          && !txUnk.some((t) => /Mute Outputs/.test(t)),
+          JSON.stringify({ bogusBannerHidden, unkState, txUnk }));
+      }
     }
   }
 

@@ -967,3 +967,11 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 .ai-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--raised); border-radius: var(--r-sm); }
 .ai-confirm .set-note { flex: none; }
 .ai-confirm-row { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---------------------------------------------------------------- Phase B: muted 64-preset backup */
+.fw-notice.backup-recovery { background: #302418; border-bottom-color: #6b4c24; color: #f7dfc0; }
+.backup-preflight .backup-steps { margin: 0 0 14px; padding-left: 18px; color: var(--dim); font-size: 13px; line-height: 1.5; }
+.backup-preflight .backup-steps li { margin: 4px 0; }
+.backup-relink-warn { margin: 0 0 16px; padding: 10px 12px; border-radius: var(--r-sm); border: 1px solid #6b4c24; background: #292014; color: #f3d6ad; font-size: 12.5px; line-height: 1.45; }
+.backup-mute-pill { display: inline-block; margin: 0 0 10px !important; padding: 3px 9px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); color: var(--text) !important; font-size: 12px; }
+.backup-prog-text { margin: 0 0 12px !important; color: var(--dim); font-size: 13px; }

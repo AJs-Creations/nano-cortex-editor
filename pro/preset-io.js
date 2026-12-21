@@ -183,12 +183,14 @@
     includeRaw = true,
     includeExpression = true,
     allowPartial = false,
+    backupMode = false,
     meta = null,
     effects,
     checker,
     captureCloudIdFn = null,
   }) {
     const notices = [];
+    const allowPartialEff = Boolean(allowPartial || backupMode);
     const { byName } = indexEffects(effects);
     const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0-draft.1';
 
@@ -283,16 +285,26 @@
     if (!toneKnown('level') || !Number.isFinite(Number(state.cabIR && state.cabIR.levelDb))) missingCab.push('level');
     if (!toneKnown('highPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.highPassHz))) missingCab.push('high pass');
     if (!toneKnown('lowPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.lowPassHz))) missingCab.push('low pass');
+    let cabLevelDbVal = Number(state.cabIR && state.cabIR.levelDb);
+    let cabHighPassVal = Number(state.cabIR && state.cabIR.highPassHz);
+    let cabLowPassVal = Number(state.cabIR && state.cabIR.lowPassHz);
     if (missingCab.length) {
-      return {
-        ok: false,
-        error: 'Cannot export: cab ' + missingCab.join(', ') + (missingCab.length === 1 ? ' is' : ' are')
-          + ' not known from the pedal yet (the pedal does not report them while a cab is bypassed or loaded straight from the library). Refresh or set those values before exporting.',
-      };
+      if (backupMode && (!cabOn || cabFromLib)) {
+        if (!Number.isFinite(cabLevelDbVal)) cabLevelDbVal = 0;
+        if (!Number.isFinite(cabHighPassVal)) cabHighPassVal = 80;
+        if (!Number.isFinite(cabLowPassVal)) cabLowPassVal = 9000;
+        notices.push('Cab level/filters are not reported by the pedal when the cab is ' + (!cabOn ? 'bypassed' : 'played straight from the library') + '; default values were recorded.');
+      } else {
+        return {
+          ok: false,
+          error: 'Cannot export: cab ' + missingCab.join(', ') + (missingCab.length === 1 ? ' is' : ' are')
+            + ' not known from the pedal yet (the pedal does not report them while a cab is bypassed or loaded straight from the library). Refresh or set those values before exporting.',
+        };
+      }
     }
-    const lvlRaw = raw01(cabLevelDbToRaw(Number(state.cabIR.levelDb)));
-    const hpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.highPassHz), 20, 800));
-    const lpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.lowPassHz), 1000, 20000));
+    const lvlRaw = raw01(cabLevelDbToRaw(cabLevelDbVal));
+    const hpRaw = raw01(cabFilterHzToRaw(cabHighPassVal, 20, 800));
+    const lpRaw = raw01(cabFilterHzToRaw(cabLowPassVal, 1000, 20000));
     const cab = {
       on: cabOn,
       source: cabSource,
@@ -334,13 +346,13 @@
         return { ok: false, error: 'Effect “' + b.model + '” in ' + slot + ' is not in the format table.' };
       }
       const paramsKnown = Boolean(
-        isDemo
+        (isDemo && (backupMode ? Boolean(b.on) : true))
         || (b.paramsLoaded && !b.paramsFromCache)
         || (b.importedModel === b.model && b.importedPreset === presetNumber)
       );
       if (!paramsKnown) {
         if (b.on) {
-          if (!allowPartial) {
+          if (!allowPartialEff) {
             return {
               ok: false,
               error: 'Cannot export: active effect “' + def.name + '” (' + slot + ') is switched on, but its parameter values have not been read from the pedal yet. Refresh the pedal state and try again.',
@@ -433,6 +445,7 @@
     if (!includeRaw) data = stripRawFromPreset(data);
 
     const unreadSlots = SLOTS.filter((slot) => Boolean(effectsOut[slot] && effectsOut[slot].unread));
+    const bypassedUnreadSlots = SLOTS.filter((slot) => Boolean(effectsOut[slot] && effectsOut[slot].unread && !effectsOut[slot].on));
     const json = JSON.stringify(data, null, 2) + '\n';
     let warnings = [];
     if (checker) {
@@ -447,7 +460,7 @@
       warnings = checked.warnings || [];
     }
     const backupStatus = hasPartialUnread || expression === null || (cabOn && isFactoryCab && !(micName && micPos)) ? 'partial' : 'ok';
-    return { ok: true, data, json, suggestedName: rawName, notices, unreadSlots, warnings, backupStatus };
+    return { ok: true, data, json, suggestedName: rawName, notices, unreadSlots, bypassedUnreadSlots, warnings, backupStatus };
   }
 
   // ------------------------------------------------------------------ 2. validate imported file
