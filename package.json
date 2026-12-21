@@ -25,7 +25,7 @@
     "test:ux": "npm run build:core && node scripts/run-electron.js test/ux-test.js",
     "test:mcp": "node mcp/conformance.js",
     "test:format": "node scripts/build-effects.js --check && node test/format-test.js",
-    "test:preset": "node test/preset-io-test.js",
+    "test:preset": "node test/preset-io-test.js && node test/backup-test.js",
     "build:icon": "node scripts/run-electron.js scripts/build-icon.js",
     "docs:screenshots": "npm run build:core && node scripts/run-electron.js scripts/docs-screenshots.js && python3 scripts/docs-images.py"
   },

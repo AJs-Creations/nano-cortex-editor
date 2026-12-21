@@ -936,6 +936,7 @@ function buildMenu() {
       openSettings,
       exportPreset: () => sendPresetAction('export'),
       importPreset: () => sendPresetAction('import'),
+      backupPedal: () => sendPresetAction('backup'),
       openLink: (url) => shell.openExternal(url),
       showLogFile,
       checkForUpdates,

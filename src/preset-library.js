@@ -40,7 +40,14 @@ const { loadFormat, hasDotSegment, checkSafePath, PRESET_EXT, MAX_PRESET_BYTES }
 
 const LIBRARY_FOLDER_NAME = 'Nano Cortex Library';
 const INDEX_SCHEMA_VERSION = 1;
+const MANIFEST_SCHEMA_VERSION = 1;
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
+const MAX_BACKUP_BYTES = NanoPresetFormat.MAX_BYTES.backup;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const BACKUP_FILENAME = 'backup.nano-backup.json';
+const MANIFEST_FILENAME = 'manifest.json';
+const INTERRUPTED_FILENAME = 'interrupted-backup.json';
+const BACKUP_ID_RE = /^\d{4}-\d{2}-\d{2}-\d{6}(?:-\d{2})?$/;
 const READ_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const SLOTS = Object.freeze(['pre1', 'pre2', 'post1', 'post2', 'post3']);
@@ -139,6 +146,102 @@ function buildLockCommandSpec(platform, lockPath, timeoutMs) {
 
 function isValidLibraryId(value) {
   return typeof value === 'string' && value.length === 10 && ID_RE.test(value);
+}
+
+function isValidBackupId(value) {
+  return typeof value === 'string' && BACKUP_ID_RE.test(value);
+}
+
+function formatBackupId(date = new Date()) {
+  const d = date instanceof Date && Number.isFinite(date.getTime()) ? date : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+    + '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+}
+
+function sanitizeIso(v, fallback = null) {
+  if (typeof v === 'string' && v.trim()) return v.trim().slice(0, 40);
+  return fallback;
+}
+
+function sanitizePresetSlotNum(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= 64 ? n : null;
+}
+
+function sanitizeManifest(raw, backupId) {
+  const m = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const validStates = new Set(['in_progress', 'complete', 'partial', 'cancelled', 'interrupted', 'failed']);
+  const state = validStates.has(m.state) ? m.state : 'in_progress';
+  const c = m.counts && typeof m.counts === 'object' ? m.counts : {};
+  const nonNegInt = (x) => (Number.isInteger(x) && x >= 0 ? x : 0);
+  const bypassedUnreadSlots = Array.isArray(m.bypassedUnreadSlots)
+    ? m.bypassedUnreadSlots.slice(0, 64).map((item) => ({
+      preset: sanitizePresetSlotNum(item && item.preset),
+      slots: Array.isArray(item && item.slots)
+        ? item.slots.filter((s) => SLOTS.includes(s)).slice(0, 5)
+        : [],
+    })).filter((x) => x.preset !== null && x.slots.length > 0)
+    : [];
+  const errors = Array.isArray(m.errors)
+    ? m.errors.slice(0, 128).map((item) => ({
+      preset: sanitizePresetSlotNum(item && item.preset),
+      message: String((item && item.message) || '').slice(0, 500),
+    })).filter((x) => x.message)
+    : [];
+  const sha = typeof m.backupSha256 === 'string' && SHA256_RE.test(m.backupSha256) ? m.backupSha256 : null;
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return {
+    schemaVersion: MANIFEST_SCHEMA_VERSION,
+    backupId,
+    state,
+    inProgress: Boolean(m.inProgress),
+    interrupted: Boolean(m.interrupted),
+    incomplete: Boolean(m.incomplete),
+    startedAt: sanitizeIso(m.startedAt, nowIso),
+    finishedAt: sanitizeIso(m.finishedAt, null),
+    originPreset: sanitizePresetSlotNum(m.originPreset),
+    originalMuteOutput: typeof m.originalMuteOutput === 'boolean' ? m.originalMuteOutput : null,
+    muteConfirmed: Boolean(m.muteConfirmed),
+    muteWasForcedOn: Boolean(m.muteWasForcedOn),
+    muteRestored: Boolean(m.muteRestored),
+    relinkedWarningShown: Boolean(m.relinkedWarningShown),
+    recoveryDismissed: Boolean(m.recoveryDismissed),
+    lastCompletedPreset: sanitizePresetSlotNum(m.lastCompletedPreset),
+    counts: {
+      ok: nonNegInt(c.ok),
+      empty: nonNegInt(c.empty),
+      partial: nonNegInt(c.partial),
+      failed: nonNegInt(c.failed),
+    },
+    bypassedUnreadSlots,
+    errors,
+    backupSha256: sha,
+    appVersion: typeof m.appVersion === 'string' && m.appVersion.trim() ? m.appVersion.trim().slice(0, 40) : null,
+    firmware: typeof m.firmware === 'string' && m.firmware.trim() ? m.firmware.trim().slice(0, 64) : null,
+  };
+}
+
+function sanitizeInterruptedMarker(raw, fallbackBackupId = null) {
+  const m = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const backupId = isValidBackupId(m.backupId) ? m.backupId : (isValidBackupId(fallbackBackupId) ? fallbackBackupId : null);
+  if (!backupId) return null;
+  const validStates = new Set(['in_progress', 'interrupted', 'mute_unrestored']);
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return {
+    schemaVersion: MANIFEST_SCHEMA_VERSION,
+    backupId,
+    state: validStates.has(m.state) ? m.state : 'interrupted',
+    startedAt: sanitizeIso(m.startedAt, nowIso),
+    updatedAt: sanitizeIso(m.updatedAt, nowIso),
+    originPreset: sanitizePresetSlotNum(m.originPreset),
+    originalMuteOutput: typeof m.originalMuteOutput === 'boolean' ? m.originalMuteOutput : null,
+    muteConfirmed: Boolean(m.muteConfirmed),
+    muteWasForcedOn: Boolean(m.muteWasForcedOn),
+    muteRestored: Boolean(m.muteRestored),
+    lastCompletedPreset: sanitizePresetSlotNum(m.lastCompletedPreset),
+    reason: typeof m.reason === 'string' ? m.reason.trim().slice(0, 300) : '',
+  };
 }
 
 function resolveXdgDocumentsDir(env, home) {
@@ -700,6 +803,349 @@ function createPresetLibrary({
     return { ok: true, checked };
   }
 
+  function validateBackupSafety(bytes) {
+    if (bytes.length > MAX_BACKUP_BYTES) {
+      return { ok: false, error: 'The backup JSON exceeds the 4 MB limit.' };
+    }
+    const checked = getChecker().check(bytes);
+    if (!checked.ok || checked.kind !== 'backup' || !checked.data) {
+      const errs = checked.errors.length
+        ? checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' ')
+        : 'This is not a valid nano-backup JSON document.';
+      return { ok: false, error: 'Backup validation failed: ' + errs, errors: checked.errors };
+    }
+    const guardErr = checkNoCaptureOrPrivacyViolation(checked.data);
+    if (guardErr) return { ok: false, error: guardErr };
+    const unknownFields = checked.warnings.filter((w) => w.code === 'field.unknown');
+    if (unknownFields.length) {
+      return {
+        ok: false,
+        error: 'Refused: backup JSON contains unknown extra field(s) (' + unknownFields.map((w) => w.path).join(', ') + ').',
+      };
+    }
+    return { ok: true, checked };
+  }
+
+  async function allocateBackupDir(rootDir, startedAt) {
+    const backupsRoot = path.join(rootDir, 'backups');
+    const base = formatBackupId(startedAt ? new Date(startedAt) : new Date());
+    for (let i = 0; i <= 99; i++) {
+      const backupId = i === 0 ? base : base + '-' + String(i).padStart(2, '0');
+      if (!isValidBackupId(backupId)) continue;
+      const dirPath = path.join(backupsRoot, backupId);
+      const safeErr = await checkSafeDir(dirPath, { allowMissing: true });
+      if (safeErr) return { ok: false, error: safeErr };
+      try {
+        await fs.promises.mkdir(dirPath);   // non-recursive: atomic EEXIST on collision
+        return { ok: true, backupId, dirPath };
+      } catch (err) {
+        if (err && err.code === 'EEXIST') continue;
+        return { ok: false, error: 'Could not create backup folder: ' + err.message };
+      }
+    }
+    return { ok: false, error: 'Could not allocate a unique backup folder name.' };
+  }
+
+  async function writeInterruptedMarkerFile(rootDir, markerObj) {
+    const markerPath = path.join(rootDir, 'backups', INTERRUPTED_FILENAME);
+    if (markerObj === null) {
+      const safeErr = await checkSafePath(markerPath, { allowMissingTarget: true });
+      if (safeErr) return { ok: false, error: safeErr };
+      try { await fs.promises.unlink(markerPath); } catch (err) {
+        if (!err || err.code !== 'ENOENT') return { ok: false, error: 'Could not clear interrupted backup marker: ' + err.message };
+      }
+      return { ok: true };
+    }
+    const clean = sanitizeInterruptedMarker(markerObj);
+    if (!clean) return { ok: false, error: 'Invalid interrupted backup marker.' };
+    const buf = Buffer.from(JSON.stringify(clean, null, 2) + '\n', 'utf8');
+    if (buf.length > MAX_MANIFEST_BYTES) return { ok: false, error: 'Interrupted backup marker exceeds size limit.' };
+    return writeAtomicFile(markerPath, buf, { noOverwrite: false });
+  }
+
+  async function backupCreate(arg = {}) {
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const alloc = await allocateBackupDir(rootDir, arg.startedAt);
+      if (!alloc.ok) return alloc;
+
+      const manifest = sanitizeManifest(arg.manifest || { startedAt: arg.startedAt }, alloc.backupId);
+      const manifestBuf = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      if (manifestBuf.length > MAX_MANIFEST_BYTES) {
+        return { ok: false, error: 'Backup manifest exceeds size limit.' };
+      }
+      const mWr = await writeAtomicFile(path.join(alloc.dirPath, MANIFEST_FILENAME), manifestBuf, { noOverwrite: false });
+      if (!mWr.ok) return mWr;
+
+      if (arg.interruptedMarker && typeof arg.interruptedMarker === 'object') {
+        const iWr = await writeInterruptedMarkerFile(rootDir, { ...arg.interruptedMarker, backupId: alloc.backupId });
+        if (!iWr.ok) return iWr;
+      }
+
+      log('Created backup folder backups/' + alloc.backupId);
+      return { ok: true, backupId: alloc.backupId, relDir: 'backups/' + alloc.backupId, manifest };
+    });
+  }
+
+  async function backupSave(arg = {}) {
+    const backupId = arg && arg.backupId;
+    if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
+
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const backupDir = path.join(rootDir, 'backups', backupId);
+      const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+      if (dirErr) return { ok: false, error: dirErr };
+
+      let sha256 = null;
+      let bytesWritten = 0;
+      let warnings = [];
+
+      if (arg.backup !== undefined && arg.backup !== null) {
+        let doc;
+        if (typeof arg.backup === 'string') {
+          if (Buffer.byteLength(arg.backup, 'utf8') > MAX_BACKUP_BYTES) {
+            return { ok: false, error: 'The backup JSON exceeds the 4 MB limit.' };
+          }
+          try { doc = JSON.parse(arg.backup); } catch (err) {
+            return { ok: false, error: 'backup is not valid JSON: ' + err.message };
+          }
+        } else if (typeof arg.backup === 'object' && !Array.isArray(arg.backup)) {
+          try { doc = structuredClone(arg.backup); } catch {
+            return { ok: false, error: 'backup could not be cloned as plain JSON.' };
+          }
+        } else {
+          return { ok: false, error: 'backup must be a nano-backup JSON object.' };
+        }
+
+        const json = JSON.stringify(doc, null, 2) + '\n';
+        const buf = Buffer.from(json, 'utf8');
+        const safe = validateBackupSafety(buf);
+        if (!safe.ok) return safe;
+
+        const wr = await writeAtomicFile(path.join(backupDir, BACKUP_FILENAME), buf, { noOverwrite: false });
+        if (!wr.ok) return wr;
+        sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        bytesWritten = buf.length;
+        warnings = safe.checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message }));
+      }
+
+      let savedManifest = null;
+      if (arg.manifest && typeof arg.manifest === 'object') {
+        const merged = { ...arg.manifest };
+        if (sha256) merged.backupSha256 = sha256;
+        savedManifest = sanitizeManifest(merged, backupId);
+        const mBuf = Buffer.from(JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
+        if (mBuf.length > MAX_MANIFEST_BYTES) {
+          return { ok: false, error: 'Backup manifest exceeds size limit.' };
+        }
+        const mWr = await writeAtomicFile(path.join(backupDir, MANIFEST_FILENAME), mBuf, { noOverwrite: false });
+        if (!mWr.ok) return mWr;
+      }
+
+      if (arg.interruptedMarker === null) {
+        const clr = await writeInterruptedMarkerFile(rootDir, null);
+        if (!clr.ok) return clr;
+      } else if (arg.interruptedMarker && typeof arg.interruptedMarker === 'object') {
+        const iWr = await writeInterruptedMarkerFile(rootDir, { ...arg.interruptedMarker, backupId });
+        if (!iWr.ok) return iWr;
+      }
+
+      return { ok: true, backupId, bytes: bytesWritten, sha256, manifest: savedManifest, warnings };
+    });
+  }
+
+  async function backupList() {
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const backupsRoot = path.join(rootDir, 'backups');
+      let entries;
+      try { entries = await fs.promises.readdir(backupsRoot); } catch (err) {
+        return { ok: false, error: 'Could not read backups folder: ' + err.message };
+      }
+
+      const out = [];
+      for (const name of entries.sort().reverse()) {
+        if (!isValidBackupId(name)) continue;
+        const dirPath = path.join(backupsRoot, name);
+        let st;
+        try { st = await fs.promises.lstat(dirPath); } catch { continue; }
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+
+        let manifest = null;
+        const mRd = await readBoundedRegularFile(path.join(dirPath, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
+        if (mRd.ok) {
+          try { manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), name); } catch { /* corrupt manifest */ }
+        }
+        let hasBackupFile = false;
+        let backupBytes = 0;
+        try {
+          const bst = await fs.promises.lstat(path.join(dirPath, BACKUP_FILENAME));
+          if (!bst.isSymbolicLink() && bst.isFile()) {
+            hasBackupFile = true;
+            backupBytes = bst.size;
+          }
+        } catch { /* no backup file yet */ }
+        out.push({ backupId: name, relDir: 'backups/' + name, hasBackupFile, backupBytes, manifest });
+      }
+      return { ok: true, backups: out };
+    });
+  }
+
+  async function backupGet(arg = {}) {
+    const backupId = arg && arg.backupId;
+    if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
+
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const backupDir = path.join(rootDir, 'backups', backupId);
+      const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+      if (dirErr) return { ok: false, error: dirErr };
+
+      let manifest = null;
+      const mRd = await readBoundedRegularFile(path.join(backupDir, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
+      if (mRd.ok) {
+        try { manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId); } catch { /* ignore */ }
+      }
+
+      const bRd = await readBoundedRegularFile(path.join(backupDir, BACKUP_FILENAME), MAX_BACKUP_BYTES);
+      if (!bRd.ok) return bRd;
+
+      if (manifest && manifest.backupSha256) {
+        const actualSha256 = crypto.createHash('sha256').update(bRd.bytes).digest('hex');
+        if (actualSha256 !== manifest.backupSha256) {
+          return { ok: false, error: 'The stored backup file failed integrity verification (sha256 mismatch).' };
+        }
+      }
+      const safe = validateBackupSafety(bRd.bytes);
+      if (!safe.ok) return safe;
+
+      return {
+        ok: true,
+        backupId,
+        backup: safe.checked.data,
+        manifest,
+        warnings: safe.checked.warnings.map((w) => ({ code: w.code, path: w.path, message: w.message })),
+      };
+    });
+  }
+
+  async function backupInterrupted() {
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const markerPath = path.join(rootDir, 'backups', INTERRUPTED_FILENAME);
+      let markerExists = false;
+      try {
+        const mst = await fs.promises.lstat(markerPath);
+        if (mst.isSymbolicLink() || !mst.isFile()) {
+          return { ok: false, error: 'Interrupted backup marker must be a regular file (not a symbolic link).' };
+        }
+        markerExists = true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          return { ok: false, error: 'Could not inspect interrupted backup marker: ' + err.message };
+        }
+      }
+      if (markerExists) {
+        const rd = await readBoundedRegularFile(markerPath, MAX_MANIFEST_BYTES);
+        if (rd.ok) {
+          try {
+            const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes));
+            const clean = sanitizeInterruptedMarker(parsed);
+            if (clean) return { ok: true, interrupted: clean };
+          } catch { /* fall through to manifest scan */ }
+        } else if (!rd.notFound) {
+          return { ok: false, error: 'Could not read interrupted backup marker: ' + rd.error };
+        }
+      }
+
+      // Crash-recovery fallback: check newest manifests for leftover in_progress or unrestored forced mute.
+      const backupsRoot = path.join(rootDir, 'backups');
+      let entries = [];
+      try { entries = await fs.promises.readdir(backupsRoot); } catch { /* empty */ }
+      for (const name of entries.sort().reverse()) {
+        if (!isValidBackupId(name)) continue;
+        const dirPath = path.join(backupsRoot, name);
+        let st;
+        try { st = await fs.promises.lstat(dirPath); } catch { continue; }
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        const mRd = await readBoundedRegularFile(path.join(dirPath, MANIFEST_FILENAME), MAX_MANIFEST_BYTES);
+        if (!mRd.ok) continue;
+        try {
+          const manifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), name);
+          if (!manifest.recoveryDismissed && (manifest.inProgress || (manifest.interrupted && manifest.muteWasForcedOn && !manifest.muteRestored))) {
+            return {
+              ok: true,
+              interrupted: sanitizeInterruptedMarker({
+                backupId: name,
+                state: manifest.inProgress ? 'in_progress' : 'interrupted',
+                startedAt: manifest.startedAt,
+                updatedAt: manifest.finishedAt || manifest.startedAt,
+                originPreset: manifest.originPreset,
+                originalMuteOutput: manifest.originalMuteOutput,
+                muteConfirmed: manifest.muteConfirmed,
+                muteWasForcedOn: manifest.muteWasForcedOn,
+                muteRestored: manifest.muteRestored,
+                lastCompletedPreset: manifest.lastCompletedPreset,
+                reason: manifest.inProgress ? 'The previous backup did not finish cleanly.' : 'The previous backup was interrupted.',
+              }, name),
+            };
+          }
+        } catch { /* ignore */ }
+      }
+      return { ok: true, interrupted: null };
+    });
+  }
+
+  async function backupClearInterrupted(arg = {}) {
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+
+      const clr = await writeInterruptedMarkerFile(rootDir, null);
+      if (!clr.ok) return clr;
+
+      const backupId = arg && isValidBackupId(arg.backupId) ? arg.backupId : null;
+      if (backupId) {
+        const backupDir = path.join(rootDir, 'backups', backupId);
+        const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+        if (!dirErr) {
+          const mPath = path.join(backupDir, MANIFEST_FILENAME);
+          const mRd = await readBoundedRegularFile(mPath, MAX_MANIFEST_BYTES);
+          if (mRd.ok) {
+            try {
+              const prev = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId);
+              const next = sanitizeManifest({
+                ...prev,
+                inProgress: false,
+                muteRestored: arg.muteRestored ? true : prev.muteRestored,
+                recoveryDismissed: arg.dismissed ? true : prev.recoveryDismissed,
+              }, backupId);
+              await writeAtomicFile(mPath, Buffer.from(JSON.stringify(next, null, 2) + '\n', 'utf8'), { noOverwrite: false });
+            } catch { /* ignore corrupt manifest */ }
+          }
+        }
+      }
+      return { ok: true };
+    });
+  }
+
   async function writeIndexCapped(indexPath, index) {
     const buf = Buffer.from(JSON.stringify(index, null, 2) + '\n', 'utf8');
     if (buf.length > maxIndexBytes) {
@@ -1182,6 +1628,12 @@ function createPresetLibrary({
     if (op === 'search') return search(arg);
     if (op === 'save') return save(arg);
     if (op === 'info') return info();
+    if (op === 'backup-create') return backupCreate(arg);
+    if (op === 'backup-save') return backupSave(arg);
+    if (op === 'backup-list') return backupList();
+    if (op === 'backup-get') return backupGet(arg);
+    if (op === 'backup-interrupted') return backupInterrupted();
+    if (op === 'backup-clear-interrupted') return backupClearInterrupted(arg);
     return { ok: false, error: 'Unknown preset library operation.' };
   }
 
@@ -1192,6 +1644,12 @@ function createPresetLibrary({
     search,
     save,
     info,
+    backupCreate,
+    backupSave,
+    backupList,
+    backupGet,
+    backupInterrupted,
+    backupClearInterrupted,
     getFormat,
     currentDir,
   };
@@ -1202,6 +1660,8 @@ module.exports = {
   defaultLibraryDir,
   slugifyName,
   isValidLibraryId,
+  isValidBackupId,
+  formatBackupId,
   isAllowedLibraryFilename,
   isValidRiffWave,
   checkNoCaptureOrPrivacyViolation,
@@ -1213,7 +1673,14 @@ module.exports = {
   spawnFlockHolder,
   LIBRARY_FOLDER_NAME,
   INDEX_SCHEMA_VERSION,
+  MANIFEST_SCHEMA_VERSION,
   ID_RE,
+  BACKUP_ID_RE,
+  BACKUP_FILENAME,
+  MANIFEST_FILENAME,
+  INTERRUPTED_FILENAME,
   MAX_PRESET_BYTES,
+  MAX_BACKUP_BYTES,
+  MAX_MANIFEST_BYTES,
   MAX_INDEX_BYTES,
 };

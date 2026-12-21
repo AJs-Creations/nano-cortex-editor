@@ -79,5 +79,11 @@ contextBridge.exposeInMainWorld('nanoLibrary', {
   search: (args) => ipcRenderer.invoke('preset-library', 'search', args && typeof args === 'object' ? args : {}),
   save: (args) => ipcRenderer.invoke('preset-library', 'save', args && typeof args === 'object' ? args : {}),
   info: () => ipcRenderer.invoke('preset-library', 'info', {}),
+  backupCreate: (args) => ipcRenderer.invoke('preset-library', 'backup-create', args && typeof args === 'object' ? args : {}),
+  backupSave: (args) => ipcRenderer.invoke('preset-library', 'backup-save', args && typeof args === 'object' ? args : {}),
+  backupList: () => ipcRenderer.invoke('preset-library', 'backup-list', {}),
+  backupGet: (args) => ipcRenderer.invoke('preset-library', 'backup-get', args && typeof args === 'object' ? args : {}),
+  backupInterrupted: () => ipcRenderer.invoke('preset-library', 'backup-interrupted', {}),
+  backupClearInterrupted: (args) => ipcRenderer.invoke('preset-library', 'backup-clear-interrupted', args && typeof args === 'object' ? args : {}),
 });
 // </nanoLibrary>
