@@ -586,6 +586,51 @@ async function run() {
     }
   }
 
+  // ------------------------------------------------------------------ 6. live-sync FX param trailer bounds check
+  {
+    const vm = require('vm');
+    const liveSrc = fs.readFileSync(path.join(__dirname, '..', 'pro', 'live-sync.js'), 'utf8');
+    const state = {
+      selectedPreset: 3, pendingParamBlock: 'pre1', pendingParamTimer: null,
+      blocks: { pre1: { model: 'Green 808', paramsLoaded: false, paramsFromCache: false, params: [{ index: 0 }, { index: 1 }, { index: 2 }] } },
+      protocol: {}, exp: {}, gate: {}, amp: {}, capture: {}, cabIR: {},
+    };
+    const ctx = {
+      window: {}, state, blockSlotConfig: { pre1: { modelSlot: 0 } },
+      fxReads: { current: null, answered() {}, switchOf() {} },
+      FX_BLOCK_KEYS: ['pre1', 'pre2', 'post1', 'post2', 'post3'],
+      parseProtoFields: () => ({}), clamp: (x, a, b) => Math.max(a, Math.min(b, x)),
+      captureDbToRaw: (x) => x, captureRawToDb: (x) => x, normalizedToParamValue: (_p, v) => v, paramValueToNormalized: () => 0,
+      render: () => {}, log: () => {}, setTimeout, clearTimeout, Date, Map, Set, Math, Number, Boolean, Array, Object, Uint8Array, DataView,
+      requestNextFXParamRefresh: () => {},
+    };
+    ctx.window = ctx;
+    ctx.handleFXParamRefreshResponse = function (data) {
+      const b = state.blocks[state.pendingParamBlock];
+      if (!b || 6 + data[5] > data.length) return;
+      b.paramsLoaded = true; b.paramsFromCache = false;
+      state.pendingParamBlock = null;
+    };
+    vm.runInNewContext(liveSrc, ctx);
+
+    // Truncated: declares 12B (3 floats) but only has 8B (2 floats) + 4B trailer 8A 00 00 00
+    const twoF = new Uint8Array(new Float32Array([0.5, 0.4]).buffer);
+    ctx.handleFXParamRefreshResponse(Uint8Array.from([16, 0xC0, 0x08, 0x06, 0x22, 0x0C, ...twoF, 0x8A, 0x00, 0x00, 0x00]));
+    check('live-sync rejects truncated FX param reply whose declared length overlaps the 4-byte trailer (0 indices fresh)',
+      state.blocks.pre1.paramsLoaded === false && !state.blocks.pre1.paramsFreshByIndex,
+      { loaded: state.blocks.pre1.paramsLoaded, fresh: state.blocks.pre1.paramsFreshByIndex });
+
+    // Valid 1-float partial (4B before 4B trailer)
+    state.pendingParamBlock = 'pre1';
+    const oneF = new Uint8Array(new Float32Array([0.5]).buffer);
+    ctx.handleFXParamRefreshResponse(Uint8Array.from([12, 0xC0, 0x08, 0x06, 0x22, 0x04, ...oneF, 0x8A, 0x00, 0x00, 0x00]));
+    check('live-sync valid 1-float FX reply (08 06 22 prefix) stamps ONLY wireIndex 0 fresh before trailer',
+      state.blocks.pre1.paramsLoaded === true
+      && state.blocks.pre1.paramsFreshByIndex instanceof Map
+      && JSON.stringify(Array.from(state.blocks.pre1.paramsFreshByIndex.keys())) === '[0]',
+      { loaded: state.blocks.pre1.paramsLoaded, keys: state.blocks.pre1.paramsFreshByIndex && Array.from(state.blocks.pre1.paramsFreshByIndex.keys()) });
+  }
+
   console.log(`\n${passed}/${passed + failed} passed`);
   process.exitCode = failed ? 1 : 0;
 }

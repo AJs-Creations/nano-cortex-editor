@@ -7387,24 +7387,41 @@ async function run() {
         await settle();
       }
 
-      // 8c. Real-parser test: single-float partial FX reply through real handleFXParamRefreshResponse!
+      // 8c. Real-parser test routed through window.onC305 (accepted 08 06 22 prefix):
+      //     (A) truncated 2-float + 4-byte trailer declaring 3 floats (12B) is REJECTED (never stamps 3 fresh);
+      //     (B) valid 1-float partial reply stamps ONLY wireIndex 0 fresh and compareReadBack flags incomplete + missing Tone/Level!
       {
         const partialFxRes = await js(`(() => {
           const b = state.blocks.pre1;
           const m = b.models.find((x) => x.name === 'Green 808');
-          b.model = m.name;
-          b.params = structuredClone(m.params);
-          b.on = true;
-          b.paramsLoaded = false;
-          b.paramsFromCache = false;
-          b.paramsFreshAt = 0;
-          b.paramsFreshByIndex = null;
+          const resetBlock = () => {
+            b.model = m.name;
+            b.params = structuredClone(m.params);
+            b.on = true;
+            b.paramsLoaded = false;
+            b.paramsFromCache = false;
+            b.paramsFreshAt = 0;
+            b.paramsFreshByIndex = null;
+          };
+          // Case A: truncated reply declaring 12B (3 floats) but carrying only 8B (2 floats) + 4-byte trailer 8A 00 00 00
+          resetBlock();
+          state.pendingParamBlock = 'pre1';
+          const twoFloats = new Uint8Array(new Float32Array([0.5, 0.4]).buffer);
+          const truncFrame = Uint8Array.from([16, 0xC0, 0x08, 0x06, 0x22, 0x0C, ...twoFloats, 0x8A, 0x00, 0x00, 0x00]);
+          window.onC305({ target: { value: { buffer: truncFrame.buffer } } });
+          const truncOut = {
+            paramsLoaded: b.paramsLoaded,
+            paramsFreshAt: b.paramsFreshAt,
+            freshIndices: b.paramsFreshByIndex ? Array.from(b.paramsFreshByIndex.keys()) : null,
+          };
+
+          // Case B: valid 1-float (4B before trailer) partial reply routed through window.onC305
+          resetBlock();
           const readStartedAt = Date.now();
           state.pendingParamBlock = 'pre1';
-          // Real type-138 reply carrying ONLY 1 float (4 bytes = wireIndex 0) for a 3-param model!
-          const f32 = new Uint8Array(new Float32Array([0.5]).buffer);
-          const frame = Uint8Array.from([10, 0xC0, 0x08, 0x01, 0x1A, 0x04, ...f32, 0x8A, 0x00, 0x00, 0x00]);
-          window.handleFXParamRefreshResponse(frame);
+          const oneFloat = new Uint8Array(new Float32Array([0.5]).buffer);
+          const partialFrame = Uint8Array.from([12, 0xC0, 0x08, 0x06, 0x22, 0x04, ...oneFloat, 0x8A, 0x00, 0x00, 0x00]);
+          window.onC305({ target: { value: { buffer: partialFrame.buffer } } });
           const actual = __presetIO.snapshotActualForReadBack({ readStartedAt });
           const planStub = {
             gate: { on: actual.gate.on, raw: actual.gate.raw },
@@ -7420,14 +7437,18 @@ async function run() {
           };
           const diffs = NanoPresetIO.compareReadBack({ plan: planStub, actual, appliedCapture: false, appliedCab: false });
           return {
+            truncOut,
             freshIndices: b.paramsFreshByIndex ? Array.from(b.paramsFreshByIndex.keys()) : [],
             snapParamCount: actual.effects.pre1.params.length,
             totalParams: b.params.length,
             diffs,
           };
         })()`);
-        check('single-float partial FX wire reply stamps ONLY wireIndex 0 fresh (not whole array) and compareReadBack flags incomplete + missing Tone/Level',
-          JSON.stringify(partialFxRes.freshIndices) === '[0]'
+        check('onC305 FX param replies: truncated 2-float+trailer (declaring 3 floats) is rejected, and valid 1-float partial stamps ONLY wireIndex 0 fresh',
+          partialFxRes.truncOut.paramsLoaded === false
+          && partialFxRes.truncOut.paramsFreshAt === 0
+          && partialFxRes.truncOut.freshIndices === null
+          && JSON.stringify(partialFxRes.freshIndices) === '[0]'
           && partialFxRes.snapParamCount === 1 && partialFxRes.totalParams === 3
           && partialFxRes.diffs.some((d) => /pre1.*incomplete \(1 of 3\)/i.test(d))
           && partialFxRes.diffs.some((d) => /Tone was missing/i.test(d))
@@ -7491,6 +7512,46 @@ async function run() {
           && /pre1: skipped .* parameter/i.test(failFxReport),
           JSON.stringify({ pre1Tx: txFailFx.filter((t) => /Pre 1/.test(t)), report: failFxReport.slice(0, 260) }));
         await discardEdits();
+      }
+
+      // 8f. Real UI test: preset switch during a failed FX model write NEVER rolls back preset 3 state over preset 4!
+      {
+        nextOpenPath = exportedFile;
+        await js(`(() => {
+          const orig = state.c304.writeValueWithResponse;
+          window.__origWriteC304 = orig;
+          let fired = false;
+          state.c304.writeValueWithResponse = async (bytes) => {
+            const last = (__ui.logs.at(-1) || { text: '' }).text;
+            if (!fired && last.startsWith('TX Pre 1 model select')) {
+              fired = true;
+              // Let prior preset-3 demo notify timers (30ms) finish while still on preset 3 before switching to preset 4.
+              await new Promise((r) => setTimeout(r, 45));
+              // Simulate preset switch to preset 4 while the Pre 1 model write is failing/dropped!
+              NanoLive.loadStarts();
+              state.selectedPreset = 4;
+              __demo.load(4);
+              NanoLive.presetKnown();
+              throw new Error('dropped on preset switch');
+            }
+            return orig(bytes);
+          };
+        })()`);
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
+        const p4AfterFailedModelSwitch = await js('({ preset: state.selectedPreset, pre1Model: state.blocks.pre1.model, pre1Params: state.blocks.pre1.params.map(p => p.name), dirty: state.presetDirty })');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        await js('if (window.__origWriteC304) { state.c304.writeValueWithResponse = window.__origWriteC304; delete window.__origWriteC304; } __demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+        await settle();
+        check('preset switch during a failed FX model write does NOT roll back preset 3 model/params over preset 4',
+          p4AfterFailedModelSwitch.preset === 4
+          && p4AfterFailedModelSwitch.pre1Model === 'OD250'
+          && JSON.stringify(p4AfterFailedModelSwitch.pre1Params) === '["Gain","Volume"]'
+          && p4AfterFailedModelSwitch.dirty === false,
+          JSON.stringify(p4AfterFailedModelSwitch));
       }
 
       // 9. Lossy unknown export refused (unknown gate raw & unknown cab tone)

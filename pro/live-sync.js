@@ -569,11 +569,22 @@
     const key = state.pendingParamBlock, cfg = key && blockSlotConfig[key];
     const block = key && state.blocks[key];
     const staleEarly = Boolean(fxReads.current && fxReads.current.key === key && !fxReads.current.sent);
-    const floatByteLength = data && data.length > 5 ? data[5] : -1;
-    const validReply = Boolean(cfg && block && !staleEarly && floatByteLength >= 0 && 6 + floatByteLength <= data.length);
+    const hasHeader = Boolean(data && data.length >= 10 && data[1] === 0xC0 && data[2] === 0x08 && data[3] === 0x06 && data[4] === 0x22);
+    const floatByteLength = hasHeader ? data[5] : -1;
+    // Exclude the 4-byte message-type trailer (e.g. 8A 00 00 00) from float-array bounds so a truncated
+    // reply declaring 3 floats with only 2 floats + trailer never decodes trailer bytes or stamps 3 fresh.
+    const payloadEnd = data ? data.length - 4 : 0;
+    const validReply = Boolean(cfg && block && !staleEarly && hasHeader && floatByteLength >= 0 && 6 + floatByteLength <= payloadEnd);
     const floatCount = validReply ? Math.floor(floatByteLength / 4) : 0;
     const modelBefore = block ? block.model : '';
     const presetBefore = state.selectedPreset;
+    if (!validReply && cfg && block && !staleEarly && hasHeader && 6 + floatByteLength > payloadEnd) {
+      log('Truncated FX parameter response for ' + key + ' (declared ' + floatByteLength + 'B, only ' + Math.max(0, payloadEnd - 6) + 'B before trailer).');
+      if (state.pendingParamTimer) { clearTimeout(state.pendingParamTimer); state.pendingParamTimer = null; }
+      state.pendingParamBlock = null;
+      requestNextFXParamRefresh();
+      return;
+    }
     const result = coreParamReply.apply(this, arguments);
     if (validReply && block.paramsLoaded && !block.paramsFromCache && block.model === modelBefore && state.selectedPreset === presetBefore) {
       const now = Date.now();
@@ -583,7 +594,7 @@
         block.paramsFreshByIndexModel = modelBefore;
         block.paramsFreshByIndexPreset = presetBefore;
       }
-      // Stamp ONLY the wire indices actually received in this reply (0 .. floatCount - 1).
+      // Stamp ONLY the wire indices actually received before the 4-byte trailer (0 .. floatCount - 1).
       for (let i = 0; i < floatCount; i++) block.paramsFreshByIndex.set(i, now);
       edits.seen((k) => k.startsWith('param:' + cfg.modelSlot + ':'), askedAt[PARAM_READ]);
     }

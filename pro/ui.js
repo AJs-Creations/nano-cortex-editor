@@ -7303,6 +7303,7 @@
         },
         setFileBusy(on) { state.fileBusy = Boolean(on); },
         async setGate(on, raw) {
+          if (env.isLocked()) return false;
           const okOn = await runTrackedWrite(() => setStageOn('gate', on), { allowNoop: true });
           if (!okOn || env.isLocked()) return false;
           if (raw >= 108 && raw <= 208) {
@@ -7318,15 +7319,18 @@
           return runTrackedWrite(() => writeC304('Gate reduction raw ' + raw, payload, 'gate-reduction'));
         },
         setAmp(k, raw) {
+          if (env.isLocked()) return Promise.resolve(false);
           state.amp[k] = raw;
           noteExpressionLocalOverride(k, 'range', raw);
           return runTrackedWrite(() => setAmpKnob(k, raw));
         },
         async setCaptureSlot(slot) {
+          if (env.isLocked()) return false;
           if (slot === 0) return runTrackedWrite(() => setStageOn('capture', false), { allowNoop: true });
           if (state.capture.on && !state.capture.fromLibrary && activeCaptureSlot() === slot) return true;
           const prevSlot = activeCaptureSlot(), prevOn = state.capture.on, prevCap = { ...state.currentCapture };
           const ok = await runTrackedWrite(() => setCapture(slot));
+          if (env.isLocked()) return false;
           if (!ok) {
             state.capture.on = prevOn; state.capture.selectedSlot = prevSlot; state.currentCapture = prevCap; render();
             return false;
@@ -7336,15 +7340,18 @@
           return true;
         },
         setCaptureVolume(db) {
+          if (env.isLocked()) return Promise.resolve(false);
           state.captureVolumeDb = db;
           noteExpressionLocalOverride('level', 'range', db);
           return runTrackedWrite(() => setCaptureVolumeDb(db));
         },
         async setCabSlot(slot) {
+          if (env.isLocked()) return false;
           if (slot === 0) return runTrackedWrite(() => setStageOn('cab', false), { allowNoop: true });
           if (state.cabIR.on && !state.cabIR.fromLibrary && activeIRSlot() === slot) return true;
           const prevSlot = activeIRSlot(), prevOn = state.cabIR.on, prevIR = { ...state.currentIR }, prevMic = state.cabIR.mic, prevPos = state.cabIR.position;
           const ok = await runTrackedWrite(() => selectCabIRSlot(slot));
+          if (env.isLocked()) return false;
           if (!ok) {
             state.cabIR.on = prevOn; state.cabIR.selectedSlot = prevSlot; state.currentIR = prevIR; state.cabIR.mic = prevMic; state.cabIR.position = prevPos; render();
             return false;
@@ -7395,6 +7402,7 @@
           return true;
         },
         async setBlockModel(slot, modelName) {
+          if (env.isLocked()) return false;
           const b = state.blocks[slot];
           const prev = b ? {
             model: b.model, params: structuredClone(b.params), paramsLoaded: b.paramsLoaded,
@@ -7405,6 +7413,7 @@
           } : null;
           // readBack = false: NEVER ask the pedal for parameters during import (especially for switched-off blocks!).
           const ok = await runTrackedWrite(() => setFXModel(slot, modelName, false));
+          if (env.isLocked()) return false;
           if (!ok && b && prev) {
             Object.assign(b, prev);
             render();
@@ -7417,6 +7426,7 @@
           return ok;
         },
         async setBlockParam(slot, paramPlan) {
+          if (env.isLocked()) return false;
           const b = state.blocks[slot];
           const p = b && b.params && b.params.find((q) => sameName(q.name, paramPlan.name));
           if (!p) return false;
@@ -7424,6 +7434,7 @@
           p.value = coerceParamValue(p, paramPlan.value);
           noteExpressionLocalOverride(slot, 'param', p);
           const ok = await runTrackedWrite(() => setFXParam(slot, p));
+          if (env.isLocked()) return false;
           if (!ok) {
             p.value = prevValue;
             // Never allow a failed parameter write to be treated as known for future export.
@@ -7438,6 +7449,7 @@
           return true;
         },
         markBlockParamsKnown(slot, modelName) {
+          if (env.isLocked()) return;
           const b = state.blocks[slot];
           if (!b) return;
           // Remember for subsequent exports without faking a fresh pedal read-back reply (paramsFreshAt stays 0).
@@ -7447,7 +7459,7 @@
           saveCurrentFxParamCache(slot);
         },
         async setTempo(bpm) {
-          if (!NanoLive.presetSettled()) return false;
+          if (env.isLocked() || !NanoLive.presetSettled()) return false;
           const edits = NanoLive.edits, asked = Date.now();
           if (bpm === state.presetTempo && tempo.live === null && !edits.open('tempo')) return true;
           tempoCommit(bpm);
@@ -7455,6 +7467,7 @@
           return !env.isLocked() && !edits.open('tempo') && edits.get('tempo').takenAt >= asked;
         },
         async setExpression(exprPlan) {
+          if (env.isLocked()) return false;
           state.exp.preset = state.selectedPreset;
           state.exp.loaded = true;
           EXP_RANGES.forEach((r) => {
@@ -7509,11 +7522,12 @@
             requestExpAssignments();
             await waitUntil(() => env.isLocked() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset), 2000);
           }
+          if (env.isLocked()) return { ok: false, actual: null };
           render();
           return { ok: gotFreshState, actual: gotFreshState ? snapshotActualForReadBack({ readStartedAt, beforeRawSeq }) : null };
         },
         markUnsaved() {
-          if (state.connected && stillOn(sound)) {
+          if (!env.isLocked()) {
             state.presetDirty = true;
             render();
           }
