@@ -100,19 +100,42 @@ const PYTHON_FLOCK_SCRIPT = [
 ].join('\n');
 
 const WIN_LOCK_SCRIPT = [
-  'param([string]$p, [int]$ms)',
+  '$p = $env:NANO_LOCK_PATH',
+  '$ms = [int]$env:NANO_LOCK_TIMEOUT_MS',
   '$deadline = [DateTime]::UtcNow.AddMilliseconds($ms)',
   '$fs = $null',
   'while ($null -eq $fs) {',
-  '  try { $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) }',
-  '  catch {',
+  '  try {',
+  '    $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue',
+  '    if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { [Console]::Error.WriteLine("ERR:symlink"); exit 2 }',
+  '    $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
+  '  } catch {',
   '    if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine("ERR:timeout"); exit 4 }',
   '    Start-Sleep -Milliseconds 15',
   '  }',
   '}',
   '[Console]::Out.WriteLine("LOCKED"); [Console]::Out.Flush()',
   'try { [Console]::In.ReadToEnd() | Out-Null } finally { $fs.Dispose() }',
-].join('\n');
+].join('; ');
+
+function isLockReadyOutput(stdout) {
+  return typeof stdout === 'string' && /(?:^|\r?\n)LOCKED\r?\n/.test(stdout);
+}
+
+function buildLockCommandSpec(platform, lockPath, timeoutMs) {
+  if (platform === 'win32') {
+    return [{
+      cmd: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-Command', WIN_LOCK_SCRIPT],
+      env: { NANO_LOCK_PATH: lockPath, NANO_LOCK_TIMEOUT_MS: String(timeoutMs) },
+    }];
+  }
+  return [
+    { cmd: '/usr/bin/perl', args: ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)], env: null },
+    { cmd: 'perl', args: ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)], env: null },
+    { cmd: 'python3', args: ['-c', PYTHON_FLOCK_SCRIPT, lockPath, String(timeoutMs)], env: null },
+  ];
+}
 
 function isValidLibraryId(value) {
   return typeof value === 'string' && value.length === 10 && ID_RE.test(value);
@@ -378,15 +401,15 @@ async function writeAll(fh, buf) {
     if (bytesWritten <= 0) throw new Error('Short write while saving file.');
     offset += bytesWritten;
   }
-  await fh.sync().catch(() => {});
+  // Propagate fsync errors: fail closed rather than publishing an un-synced file.
+  await fh.sync();
 }
 
 // Atomic file writer.
 // - Default (noOverwrite: false): exclusive temp file -> fsync -> rename (atomic replace for index.json).
 // - noOverwrite: true (preset publication): exclusive temp file -> fsync -> kernel-atomic link(2) + unlink temp.
-//   On filesystems that do not support hard links (EPERM/ENOSYS/ENOTSUP), verifies target ENOENT and atomically
-//   renames the ALREADY-COMPLETE fsynced temp file in the same directory so an incomplete destination is NEVER
-//   exposed and write failures NEVER leave partial bytes behind at targetPath.
+//   If link(2) is unsupported on the filesystem (EPERM/ENOSYS/ENOTSUP/EXDEV), fails closed without using
+//   lstat+replace-rename so a destination created in any gap can NEVER be overwritten and no partial file is left.
 async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
   if (pathErr) return { ok: false, error: pathErr };
@@ -416,28 +439,17 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
         await fs.promises.link(tmpPath, targetPath);
         await fs.promises.unlink(tmpPath).catch(() => {});
       } catch (err) {
+        await fs.promises.unlink(tmpPath).catch(() => {});
         if (err && err.code === 'EEXIST') {
-          await fs.promises.unlink(tmpPath).catch(() => {});
           return { ok: false, exists: true, error: 'Target preset file already exists.' };
         }
-        if (err && ['EPERM', 'ENOSYS', 'ENOTSUP'].includes(err.code)) {
-          // Filesystem does not support hard links: never write partial bytes directly into targetPath!
-          // Verify targetPath does not exist, then atomically rename the already-complete fsynced temp file.
-          let targetExists = false;
-          try {
-            await fs.promises.lstat(targetPath);
-            targetExists = true;
-          } catch (stErr) {
-            if (!stErr || stErr.code !== 'ENOENT') throw stErr;
-          }
-          if (targetExists) {
-            await fs.promises.unlink(tmpPath).catch(() => {});
-            return { ok: false, exists: true, error: 'Target preset file already exists.' };
-          }
-          await fs.promises.rename(tmpPath, targetPath);
-        } else {
-          throw err;
+        if (err && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV'].includes(err.code)) {
+          return {
+            ok: false,
+            error: 'Cannot publish preset atomically without overwrite on this filesystem (hard links unsupported: ' + err.code + ').',
+          };
         }
+        throw err;
       }
     } else {
       await fs.promises.rename(tmpPath, targetPath);
@@ -452,25 +464,21 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   }
 }
 
-function spawnFlockHolder(lockPath, timeoutMs) {
-  const candidates = process.platform === 'win32'
-    ? [['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_LOCK_SCRIPT, lockPath, String(timeoutMs)]]]
-    : [
-      ['/usr/bin/perl', ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
-      ['perl', ['-e', PERL_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
-      ['python3', ['-c', PYTHON_FLOCK_SCRIPT, lockPath, String(timeoutMs)]],
-    ];
+function spawnFlockHolder(lockPath, timeoutMs, { platform = process.platform, spawnFn = spawn } = {}) {
+  const candidates = buildLockCommandSpec(platform, lockPath, timeoutMs);
 
   const tryCandidate = (idx) => new Promise((resolve) => {
     if (idx >= candidates.length) {
       resolve({ ok: false, error: 'Could not acquire OS file lock on .index.lock (no lock helper available).' });
       return;
     }
-    const [cmd, args] = candidates[idx];
+    const { cmd, args, env } = candidates[idx];
     let settled = false;
     let stdout = '';
     let stderr = '';
-    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const opts = { stdio: ['pipe', 'pipe', 'pipe'] };
+    if (env) opts.env = { ...process.env, ...env };
+    const child = spawnFn(cmd, args, opts);
     const done = (res) => { if (!settled) { settled = true; clearTimeout(safetyTimer); resolve(res); } };
     const safetyTimer = setTimeout(() => {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
@@ -479,7 +487,7 @@ function spawnFlockHolder(lockPath, timeoutMs) {
 
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString('utf8');
-      if (stdout.includes('LOCKED\n')) done({ ok: true, child });
+      if (isLockReadyOutput(stdout)) done({ ok: true, child });
     });
     child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
     child.on('error', (err) => {
@@ -492,9 +500,9 @@ function spawnFlockHolder(lockPath, timeoutMs) {
     });
     child.on('close', (code) => {
       if (settled) return;
-      if (stderr.includes('ERR:symlink')) done({ ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' });
-      else if (stderr.includes('ERR:nonregular')) done({ ok: false, error: 'Library lock file .index.lock must be a regular file.' });
-      else if (stderr.includes('ERR:timeout') || code === 4) {
+      if (/ERR:symlink/.test(stderr)) done({ ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' });
+      else if (/ERR:nonregular/.test(stderr)) done({ ok: false, error: 'Library lock file .index.lock must be a regular file.' });
+      else if (/ERR:timeout/.test(stderr) || code === 4) {
         done({ ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' });
       } else {
         done({ ok: false, error: 'Could not acquire shared library lock (.index.lock): ' + (stderr.trim() || 'exit ' + code) });
@@ -549,23 +557,49 @@ function safePresetRelPath(rel) {
   return parts[1];
 }
 
+function isValidV1Summary(s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return false;
+  if (typeof s.formatVersion !== 'string' || !s.formatVersion.trim()) return false;
+  if (s.tempoBpm !== null && s.tempoBpm !== undefined && (typeof s.tempoBpm !== 'number' || !Number.isFinite(s.tempoBpm))) return false;
+  if (s.captureName !== null && s.captureName !== undefined && typeof s.captureName !== 'string') return false;
+  if (typeof s.captureSource !== 'string' || !s.captureSource.trim()) return false;
+  if (s.captureHash !== null && s.captureHash !== undefined && typeof s.captureHash !== 'string') return false;
+  if (s.cabName !== null && s.cabName !== undefined && typeof s.cabName !== 'string') return false;
+  if (typeof s.cabSource !== 'string' || !s.cabSource.trim()) return false;
+  if (s.cabMic !== null && s.cabMic !== undefined && typeof s.cabMic !== 'string') return false;
+  if (!Array.isArray(s.effects) || !s.effects.every((e) => typeof e === 'string')) return false;
+  if (!s.effectSlots || typeof s.effectSlots !== 'object' || Array.isArray(s.effectSlots)) return false;
+  for (const slot of SLOTS) {
+    const v = s.effectSlots[slot];
+    if (v !== null && v !== undefined && typeof v !== 'string') return false;
+  }
+  return true;
+}
+
+// Matches Mac LibraryStore.swift v1 Codable schema exactly: accepts notes: null (and folder/irMd5: null),
+// while requiring timestamps (addedAt, updatedAt), finite mtimeMs, and full summary fields.
 function isValidV1Entry(id, entry) {
   if (!isValidLibraryId(id)) return false;
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   if (!safePresetRelPath(entry.file)) return false;
   if (typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) return false;
+  if (typeof entry.mtimeMs !== 'number' || !Number.isFinite(entry.mtimeMs)) return false;
   if (typeof entry.name !== 'string' || !entry.name.trim()) return false;
   if (!Array.isArray(entry.tags) || !entry.tags.every((t) => typeof t === 'string')) return false;
   if (entry.folder !== null && entry.folder !== undefined && typeof entry.folder !== 'string') return false;
   if (typeof entry.favorite !== 'boolean') return false;
-  if (typeof entry.notes !== 'string') return false;
-  if (!entry.summary || typeof entry.summary !== 'object' || Array.isArray(entry.summary)) return false;
+  if (entry.notes !== null && entry.notes !== undefined && typeof entry.notes !== 'string') return false;
+  if (entry.irMd5 !== null && entry.irMd5 !== undefined && (typeof entry.irMd5 !== 'string' || !/^[0-9a-f]{32}$/i.test(entry.irMd5))) return false;
+  if (typeof entry.addedAt !== 'string' || !entry.addedAt.trim()) return false;
+  if (typeof entry.updatedAt !== 'string' || !entry.updatedAt.trim()) return false;
+  if (!isValidV1Summary(entry.summary)) return false;
   return true;
 }
 
 function isValidV1IndexShape(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   if (parsed.schemaVersion !== INDEX_SCHEMA_VERSION) return false;
+  if (typeof parsed.updatedAt !== 'string' || !parsed.updatedAt.trim()) return false;
   if (!Array.isArray(parsed.folders) || !parsed.folders.every((f) => typeof f === 'string')) return false;
   if (!parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) return false;
   for (const [id, entry] of Object.entries(parsed.entries)) {
@@ -1174,6 +1208,9 @@ module.exports = {
   stripRawFromPreset,
   summarizePreset,
   writeAtomicFile,
+  buildLockCommandSpec,
+  isLockReadyOutput,
+  spawnFlockHolder,
   LIBRARY_FOLDER_NAME,
   INDEX_SCHEMA_VERSION,
   ID_RE,

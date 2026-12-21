@@ -13,7 +13,7 @@ const IO = require('../pro/preset-io');
 const { createPresetFiles, sanitizePresetFilename, loadFormat, MAX_PRESET_BYTES } = require('../src/preset-files');
 const {
   createPresetLibrary, defaultLibraryDir, isAllowedLibraryFilename, isValidRiffWave,
-  checkNoCaptureOrPrivacyViolation, writeAtomicFile, ID_RE,
+  checkNoCaptureOrPrivacyViolation, writeAtomicFile, buildLockCommandSpec, isLockReadyOutput, spawnFlockHolder, ID_RE,
 } = require('../src/preset-library');
 const { captureCloudId } = require('../pro/capture-text');
 
@@ -1078,52 +1078,127 @@ async function run() {
           getTampered);
       }
 
-      // Round-3 Finding 5: no-link fallback does NOT expose incomplete destination or leave partial bytes behind on write failure
+      // Round-3 Finding 5 + Round-4 Finding 3: fsync error fails closed (unlinks temp, never publishes) and no-link FS fails closed without replacing destination created in the gap
       {
         const noLinkDir = path.join(tmpLib, 'no-link-fallback');
         fs.mkdirSync(noLinkDir, { recursive: true });
         const dest = path.join(noLinkDir, 'pub.nano-preset.json');
-        const failDest = path.join(noLinkDir, 'fail-pub.nano-preset.json');
-        const origLink = fs.promises.link;
+        const fsyncDest = path.join(noLinkDir, 'fsync-fail.nano-preset.json');
+        const gapDest = path.join(noLinkDir, 'gap-race.nano-preset.json');
+
+        // 1. fsync failure must fail closed, unlink temp, and never publish fsyncDest
         const origOpen = fs.promises.open;
-        fs.promises.link = async () => { const e = new Error('not supported'); e.code = 'ENOTSUP'; throw e; };
-        let resNoLink, resNoLinkExist, resNoLinkFail;
-        try {
-          resNoLink = await writeAtomicFile(dest, Buffer.from('{"ok":1}\n'), { noOverwrite: true });
-          resNoLinkExist = await writeAtomicFile(dest, Buffer.from('{"overwrite":2}\n'), { noOverwrite: true });
-          // Simulate mid-write failure on direct destination open (proves fallback never leaves partial bytes at failDest)
-          fs.promises.open = async (p, flags, mode) => {
-            const fh = await origOpen.call(fs.promises, p, flags, mode);
-            if (p === failDest) {
-              const origWrite = fh.write.bind(fh);
-              fh.write = async (buf, off, len, pos) => {
-                await origWrite(buf, off, Math.min(3, len), pos);
-                const err = new Error('simulated ENOSPC'); err.code = 'ENOSPC'; throw err;
-              };
-            }
-            return fh;
-          };
-          const origRename = fs.promises.rename;
-          fs.promises.rename = async (a, b) => {
-            if (b === failDest) { const err = new Error('simulated rename failure'); err.code = 'EIO'; throw err; }
-            return origRename.call(fs.promises, a, b);
-          };
-          try {
-            resNoLinkFail = await writeAtomicFile(failDest, Buffer.from('{"partial":true}\n'), { noOverwrite: true });
-          } finally {
-            fs.promises.rename = origRename;
+        let resFsyncFail;
+        fs.promises.open = async (p, flags, mode) => {
+          const fh = await origOpen.call(fs.promises, p, flags, mode);
+          if (p.includes('.fsync-fail.nano-preset.json.tmp-')) {
+            fh.sync = async () => { const e = new Error('simulated EIO on fsync'); e.code = 'EIO'; throw e; };
           }
+          return fh;
+        };
+        try {
+          resFsyncFail = await writeAtomicFile(fsyncDest, Buffer.from('{"fsync":false}\n'), { noOverwrite: true });
         } finally {
           fs.promises.open = origOpen;
+        }
+
+        // 2. Destination created in the gap before link() is refused via EEXIST (original bytes untouched!)
+        const origLink = fs.promises.link;
+        let resGapRace, resNoLink;
+        fs.promises.link = async (tmpP, targetP) => {
+          if (targetP === gapDest) {
+            fs.writeFileSync(gapDest, '{"created":"in-gap"}\n');
+            return origLink.call(fs.promises, tmpP, targetP);
+          }
+          if (targetP === dest) {
+            fs.writeFileSync(dest, '{"created":"in-no-link-gap"}\n');
+            const e = new Error('not supported'); e.code = 'ENOTSUP'; throw e;
+          }
+          return origLink.call(fs.promises, tmpP, targetP);
+        };
+        try {
+          resGapRace = await writeAtomicFile(gapDest, Buffer.from('{"overwrite":"gap"}\n'), { noOverwrite: true });
+          resNoLink = await writeAtomicFile(dest, Buffer.from('{"overwrite":"nolink"}\n'), { noOverwrite: true });
+        } finally {
           fs.promises.link = origLink;
         }
-        check('Round-3 Finding 5: no-link fallback publishes complete temp bytes safely, never overwrites existing, and leaves no partial destination on failure',
-          resNoLink.ok && fs.readFileSync(dest, 'utf8') === '{"ok":1}\n'
-          && !resNoLinkExist.ok && resNoLinkExist.exists === true
-          && fs.readFileSync(dest, 'utf8') === '{"ok":1}\n'
-          && !resNoLinkFail.ok && !fs.existsSync(failDest)
+        check('Round-4 Finding 3: fsync failure fails closed, gap-created destination is refused, and no-link FS fails closed without replacing destination',
+          !resFsyncFail.ok && !fs.existsSync(fsyncDest)
+          && !resGapRace.ok && resGapRace.exists === true && fs.readFileSync(gapDest, 'utf8') === '{"created":"in-gap"}\n'
+          && !resNoLink.ok && fs.readFileSync(dest, 'utf8') === '{"created":"in-no-link-gap"}\n'
           && fs.readdirSync(noLinkDir).filter((f) => f.includes('.tmp-')).length === 0,
-          { resNoLink, resNoLinkExist, resNoLinkFail, failDestExists: fs.existsSync(failDest) });
+          { resFsyncFail, resGapRace, resNoLink, fsyncExists: fs.existsSync(fsyncDest) });
+      }
+
+      // Round-4 Finding 1: Mac index.json v1 shape parity (accepts notes:null preserving tags & favorites; rejects missing timestamps / empty summary)
+      {
+        const macRoot = path.join(tmpLib, 'mac-index-parity-lib');
+        const macLib = createPresetLibrary({ dir: macRoot, formatDir });
+        const macSaved = await macLib.save({ preset: baseDoc, tags: ['MacTag', 'Live'], folder: 'Mac Folder', favorite: true, notes: '' });
+        const macIdxPath = path.join(macRoot, 'index.json');
+        const macIdx = JSON.parse(fs.readFileSync(macIdxPath, 'utf8'));
+        // Simulate Mac LibraryStore.swift writing notes: null
+        macIdx.entries[macSaved.id].notes = null;
+        fs.writeFileSync(macIdxPath, JSON.stringify(macIdx, null, 2) + '\n');
+        const macGot = await macLib.get({ library_id: macSaved.id });
+        const macCorrupts = fs.readdirSync(macRoot).filter((f) => f.startsWith('index.json.corrupt-'));
+
+        // Missing required timestamps (addedAt/updatedAt) or empty summary:{} must be treated as malformed v1 & backed up before rebuild!
+        const missingTsRoot = path.join(tmpLib, 'missing-ts-index-lib');
+        const missingTsLib = createPresetLibrary({ dir: missingTsRoot, formatDir });
+        const tsSaved = await missingTsLib.save({ preset: baseDoc });
+        const tsIdxPath = path.join(missingTsRoot, 'index.json');
+        const tsIdx = JSON.parse(fs.readFileSync(tsIdxPath, 'utf8'));
+        delete tsIdx.entries[tsSaved.id].addedAt;
+        tsIdx.entries[tsSaved.id].summary = {};
+        const brokenTsText = JSON.stringify(tsIdx, null, 2) + '\n';
+        fs.writeFileSync(tsIdxPath, brokenTsText);
+        const tsList = await missingTsLib.list();
+        const tsBackups = fs.readdirSync(missingTsRoot).filter((f) => f.startsWith('index.json.corrupt-'));
+        const rebuiltTsIdx = JSON.parse(fs.readFileSync(tsIdxPath, 'utf8'));
+        const rebuiltEntry = rebuiltTsIdx.entries[tsSaved.id];
+
+        check('Round-4 Finding 1: Mac notes:null preserves tags & favorites with 0 corrupt backups; missing timestamps / empty summary trigger corrupt backup + full rebuild',
+          macGot.ok && macGot.favorite === true && JSON.stringify(macGot.tags) === '["MacTag","Live"]' && macGot.folder === 'Mac Folder' && macGot.notes === '' && macCorrupts.length === 0
+          && tsList.ok && tsBackups.length === 1 && fs.readFileSync(path.join(missingTsRoot, tsBackups[0]), 'utf8') === brokenTsText
+          && rebuiltEntry && typeof rebuiltEntry.addedAt === 'string' && typeof rebuiltEntry.updatedAt === 'string'
+          && rebuiltEntry.summary && typeof rebuiltEntry.summary.formatVersion === 'string' && Array.isArray(rebuiltEntry.summary.effects),
+          { macGot: macGot.ok ? { fav: macGot.favorite, tags: macGot.tags, notes: macGot.notes } : macGot.error, macCorrupts, tsBackups });
+      }
+
+      // Round-4 Finding 2: Windows PowerShell lock uses env-bound parameters (never raw -Command args) and handles CRLF output
+      {
+        const { EventEmitter } = require('events');
+        const winPath = "C:\\Users\\Alice O'Neil\\Documents\\Nano Cortex Library\\.index.lock";
+        const winSpec = typeof buildLockCommandSpec === 'function' ? buildLockCommandSpec('win32', winPath, 1234) : null;
+        const crlfOk = typeof isLockReadyOutput === 'function'
+          && isLockReadyOutput('LOCKED\r\n')
+          && isLockReadyOutput('LOCKED\n')
+          && !isLockReadyOutput('LOCKED')
+          && !isLockReadyOutput('UNLOCKED\r\n');
+        let spawnedCrlfOk = false;
+        if (typeof spawnFlockHolder === 'function') {
+          const fakeSpawn = (_cmd, _args, _opts) => {
+            const child = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.stdin = { end() { child.emit('close', 0); } };
+            child.kill = () => { child.emit('close', 0); };
+            setTimeout(() => child.stdout.emit('data', Buffer.from('LOCKED\r\n', 'utf8')), 10);
+            return child;
+          };
+          const h = await spawnFlockHolder(winPath, 500, { platform: 'win32', spawnFn: fakeSpawn });
+          spawnedCrlfOk = Boolean(h && h.ok);
+          if (h && h.child) h.child.stdin.end();
+        }
+        check('Round-4 Finding 2: Windows PowerShell lock binds path/timeout via env vars (no raw -Command args) and parses CRLF LOCKED\\r\\n',
+          winSpec && winSpec.length === 1
+          && winSpec[0].cmd === 'powershell.exe'
+          && winSpec[0].args.length === 4 && winSpec[0].args[2] === '-Command'
+          && !winSpec[0].args.includes(winPath)
+          && winSpec[0].env && winSpec[0].env.NANO_LOCK_PATH === winPath && winSpec[0].env.NANO_LOCK_TIMEOUT_MS === '1234'
+          && crlfOk && spawnedCrlfOk,
+          { winSpec, crlfOk, spawnedCrlfOk });
       }
 
       // Finding 5: reject underscore/hyphen forbidden extra fields (serial_number, capture_data, inline tags, unknown fields)
