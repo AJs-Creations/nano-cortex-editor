@@ -204,7 +204,7 @@ const cloudIRTransfers = new Map();
 // remembered pedal, Developer tools (for the menu) and the update settings (checked at launch). Everything else
 // lives in the editor page's localStorage.
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
-let shellSettings = { accent: DEFAULT_ACCENT, dockFollowsAccent: true, pedal: null, devTools: false, autoUpdate: true, skippedVersion: null, ai: false };
+let shellSettings = { accent: DEFAULT_ACCENT, dockFollowsAccent: true, pedal: null, devTools: false, autoUpdate: true, skippedVersion: null, ai: false, libraryDir: null };
 function loadShellSettings() {
   try { Object.assign(shellSettings, JSON.parse(fs.readFileSync(SETTINGS_FILE(), 'utf8'))); } catch { /* defaults */ }
 }
@@ -472,7 +472,7 @@ const fromCloud = (e) => cloud && e.sender === cloud.webContents;
 const fromToolbar = (e) => toolbar && e.sender === toolbar.webContents;
 ipcMain.handle('settings-get', (e) => (fromEditor(e) ? {
   platform: process.platform, accent: shellSettings.accent, dockFollowsAccent: shellSettings.dockFollowsAccent,
-  pedal: shellSettings.pedal, recordingsDir: recordingsDir(), version: app.getVersion(), devTools: shellSettings.devTools,
+  pedal: shellSettings.pedal, recordingsDir: recordingsDir(), libraryDir: libraryDir(), version: app.getVersion(), devTools: shellSettings.devTools,
   logFile: activityLog().file, autoUpdate: shellSettings.autoUpdate !== false, updates: !!updates,
 } : null));
 // Developer tools (Settings → General → Advanced): the page sends it on every change and at launch; the menu follows.
@@ -572,8 +572,18 @@ ipcMain.handle('metro-sample', (e, op, role) => {
 // Single-preset JSON export/import (src/preset-files.js): the schemas and native Save / Open dialogs live here;
 // the page never passes a file path.
 const { createPresetFiles } = require('./preset-files');
+const { createPresetLibrary, defaultLibraryDir } = require('./preset-library');
 let presetFiles = null;
+let presetLibrary = null;
 let presetLastDir = '';
+function libraryDir() {
+  if (typeof shellSettings.libraryDir === 'string' && shellSettings.libraryDir.trim() && path.isAbsolute(shellSettings.libraryDir.trim())) {
+    return shellSettings.libraryDir.trim();
+  }
+  let docs = null;
+  try { docs = app.getPath('documents'); } catch { /* fallback */ }
+  return defaultLibraryDir({ documentsDir: docs });
+}
 ipcMain.handle('preset-file', (e, op, arg) => {
   if (!fromEditor(e)) return null;
   if (!presetFiles) {
@@ -596,6 +606,18 @@ ipcMain.handle('preset-file', (e, op, arg) => {
     });
   }
   return presetFiles.handle(String(op), arg && typeof arg === 'object' ? arg : {});
+});
+// Shared local preset library (src/preset-library.js): managed folder & opaque IDs only; the page never passes a path.
+ipcMain.handle('preset-library', (e, op, arg) => {
+  if (!fromEditor(e)) return { ok: false, error: 'Not allowed.' };
+  if (!presetLibrary) {
+    presetLibrary = createPresetLibrary({
+      getDir: libraryDir,
+      formatDir: path.join(__dirname, '..', 'format'),
+      log: (m) => activityLog().write('[preset-library] ' + m),
+    });
+  }
+  return presetLibrary.handle(String(op), arg && typeof arg === 'object' ? arg : {});
 });
 function sendPresetAction(action) {
   show('editor');

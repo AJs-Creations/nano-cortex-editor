@@ -11,6 +11,10 @@ const { execFileSync } = require('child_process');
 const F = require('../pro/preset-format');
 const IO = require('../pro/preset-io');
 const { createPresetFiles, sanitizePresetFilename, loadFormat, MAX_PRESET_BYTES } = require('../src/preset-files');
+const {
+  createPresetLibrary, defaultLibraryDir, isAllowedLibraryFilename, isValidRiffWave,
+  checkNoCaptureOrPrivacyViolation, ID_RE,
+} = require('../src/preset-library');
 const { captureCloudId } = require('../pro/capture-text');
 
 const formatDir = path.join(__dirname, '..', 'format');
@@ -629,6 +633,271 @@ async function run() {
       && state.blocks.pre1.paramsFreshByIndex instanceof Map
       && JSON.stringify(Array.from(state.blocks.pre1.paramsFreshByIndex.keys())) === '[0]',
       { loaded: state.blocks.pre1.paramsLoaded, keys: state.blocks.pre1.paramsFreshByIndex && Array.from(state.blocks.pre1.paramsFreshByIndex.keys()) });
+  }
+
+  // ------------------------------------------------------------------ 7. Phase A serializePreset & applyExpression=false options
+  {
+    const expNoRaw = IO.serializePreset({
+      formatVersion: F.VERSION,
+      state: sampleState(),
+      presetNumber: 2,
+      presetName: 'Hand Readable',
+      activeCaptureSlot: 1,
+      activeIRSlot: 1,
+      selectedIRIsFactory: true,
+      cabToneKnown: () => true,
+      gateRaw: 148,
+      gatePercent: 40,
+      isDemo: false,
+      includeRaw: false,
+      includeExpression: false,
+      meta: { author: 'Tester', description: 'Phase A export' },
+      effects,
+      checker,
+    });
+    const cNoRaw = checker.check(expNoRaw.json);
+    check('serializePreset supports includeRaw:false, includeExpression:false, meta, and passes schema check',
+      expNoRaw.ok && cNoRaw.ok && cNoRaw.errors.length === 0
+      && !('raw' in expNoRaw.data.preset.amp.gain)
+      && !('raw' in expNoRaw.data.preset.cab.level)
+      && !('expression' in expNoRaw.data.preset)
+      && expNoRaw.data.meta && expNoRaw.data.meta.author === 'Tester' && expNoRaw.data.meta.description === 'Phase A export'
+      && Array.isArray(expNoRaw.unreadSlots) && expNoRaw.unreadSlots.length === 0,
+      { ok: expNoRaw.ok, err: expNoRaw.error, errors: cNoRaw.errors });
+
+    // Out-of-range gate raw=82 (value:null) preserves raw even when includeRaw:false so schema stays valid
+    const expRawGate = IO.serializePreset({
+      formatVersion: F.VERSION,
+      state: sampleState(),
+      presetNumber: 2,
+      presetName: 'Out Of Range Gate',
+      activeCaptureSlot: 1,
+      activeIRSlot: 1,
+      selectedIRIsFactory: true,
+      cabToneKnown: () => true,
+      gateRaw: 82,
+      gatePercent: null,
+      isDemo: false,
+      includeRaw: false,
+      includeExpression: true,
+      effects,
+      checker,
+    });
+    check('includeRaw:false preserves gate raw=82 when value is null and preserves expression heel/toe raw',
+      expRawGate.ok && expRawGate.data.preset.gate.reduction.raw === 82
+      && expRawGate.data.preset.expression.sweeps.gain.heel.raw >= 0);
+
+    // applyExpression:false skips expression write and passes read-back with 0 diffs
+    const pedal = {
+      captureSlots: new Map([[1, 'Silver Jubilee Ch1']]),
+      cabSlots: new Map([[1, '412 V30']]),
+      libraryFactory: [{ name: 'Silver Jubilee Ch1', hash: 'a'.repeat(64) }],
+      libraryUser: [],
+      irFactory: [{ name: '412 V30' }],
+      irUser: [],
+      currentCapture: { name: 'Silver Jubilee Ch1', id: 'a'.repeat(64) },
+      activeCaptureSlot: 1,
+      currentCab: { slot: 1, name: '412 V30', mic: 'Ribbon 160', position: 4 },
+      currentEffects: Object.fromEntries(IO.SLOTS.map((s) => [s, { model: 'None', on: false }])),
+      micsByCab: {},
+      tempoLocked: false,
+      tempoRange: { min: 40, max: 240, decimals: true },
+    };
+    const plan = IO.planImport({ preset: exp.data.preset, pedal, effects });
+    let expWritten = false;
+    const actual = {
+      gate: { on: false, raw: 108 },
+      amp: { gain: 0, bass: 0, mid: 0, treble: 0, level: 0 },
+      capture: { on: false, name: '', volumeDb: 0 },
+      cab: { on: false, name: '', mic: 'Ribbon 160', position: 4, micVerified: true, toneKnown: true, levelDb: 0, highPassHz: 20, lowPassHz: 20000 },
+      effects: Object.fromEntries(IO.SLOTS.map((s) => [s, { model: 'None', on: false, paramsFresh: false, params: [] }])),
+      tempo: 120,
+      expression: { fresh: false, sweeps: {}, switches: {} },
+    };
+    const env = {
+      isLocked: () => '',
+      setFileBusy: () => {},
+      setGate: async (on, raw) => { actual.gate = { on, raw }; return true; },
+      setAmp: async (k, raw) => { actual.amp[k] = raw; return true; },
+      setCaptureSlot: async (slot) => { actual.capture.on = slot > 0; actual.capture.name = pedal.captureSlots.get(slot) || ''; return true; },
+      setCaptureVolume: async (db) => { actual.capture.volumeDb = db; return true; },
+      setCabSlot: async (slot) => { actual.cab.on = slot > 0; actual.cab.name = pedal.cabSlots.get(slot) || ''; return true; },
+      confirmCabSlot: async () => true,
+      setCabMic: async () => true,
+      setCabTone: async (t) => { Object.assign(actual.cab, t); return true; },
+      getBlockOn: (slot) => actual.effects[slot].on,
+      setBlockOn: async (slot, on) => { actual.effects[slot].on = on; actual.effects[slot].paramsFresh = on; return true; },
+      clearBlock: async (slot) => { actual.effects[slot].on = false; return true; },
+      setBlockModel: async (slot, model) => { actual.effects[slot].model = model; actual.effects[slot].params = []; return true; },
+      setBlockParam: async (slot, p) => { actual.effects[slot].params.push({ name: p.name, value: p.value }); return true; },
+      markBlockParamsKnown: () => {},
+      setTempo: async (bpm) => { actual.tempo = bpm; return true; },
+      setExpression: async () => { expWritten = true; return true; },
+      readBack: async () => ({ ok: true, actual }),
+      markUnsaved: () => {},
+    };
+    const resNoExp = await IO.applyImportPlan({ plan, options: { applyExpression: false, applyCabMic: false }, env });
+    check('applyImportPlan with applyExpression:false sends 0 expression writes, records skip note, and passes read-back',
+      resNoExp.ok && !expWritten && resNoExp.diffs.length === 0
+      && resNoExp.skipped.some((s) => /apply_expression is off/i.test(s)),
+      { expWritten, diffs: resNoExp.diffs, skipped: resNoExp.skipped });
+  }
+
+  // ------------------------------------------------------------------ 8. src/preset-library.js (shared local library store)
+  {
+    // Platform default folder resolution (Decision #3)
+    check('defaultLibraryDir matches macOS, Windows, and Linux XDG/fallback conventions',
+      defaultLibraryDir({ platform: 'darwin', home: '/Users/alice' }) === path.join('/Users/alice', 'Documents', 'Nano Cortex Library')
+      && defaultLibraryDir({ platform: 'win32', home: 'C:\\Users\\alice', env: { USERPROFILE: 'C:\\Users\\alice' } }) === path.join('C:\\Users\\alice', 'Documents', 'Nano Cortex Library')
+      && defaultLibraryDir({ platform: 'linux', home: '/home/alice', env: { XDG_DOCUMENTS_DIR: '/home/alice/Docs' } }) === path.join('/home/alice/Docs', 'Nano Cortex Library')
+      && defaultLibraryDir({ platform: 'linux', home: '/home/alice', env: { XDG_CONFIG_HOME: '/nonexistent-dir' } }) === path.join('/home/alice', 'Documents', 'Nano Cortex Library'));
+
+    // Hard capture & WAV guards
+    check('library filename & WAV header guards reject .cns/.nam/.bin/.aidata and non-WAVE files',
+      !isAllowedLibraryFilename('preset', 'amp.cns')
+      && !isAllowedLibraryFilename('preset', 'amp.nam')
+      && !isAllowedLibraryFilename('preset', 'amp.bin')
+      && !isAllowedLibraryFilename('preset', 'amp.aidata')
+      && !isAllowedLibraryFilename('preset', '../escape.nano-preset.json')
+      && isAllowedLibraryFilename('preset', 'blues-club-9f2c1a7b.nano-preset.json')
+      && isAllowedLibraryFilename('ir', '0123456789abcdef0123456789abcdef.wav')
+      && !isAllowedLibraryFilename('ir', 'model.cns')
+      && isValidRiffWave(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'latin1'))
+      && !isValidRiffWave(Buffer.from('NOTAWAVE1234', 'latin1')));
+
+    const baseDoc = JSON.parse(exp.json);
+    const withCaptureBlob = structuredClone(baseDoc);
+    withCaptureBlob.preset.capture.cns = 'AAAA';
+    const withWeights = structuredClone(baseDoc);
+    withWeights['x-weights'] = Array.from({ length: 100 }, (_, i) => i * 0.01);
+    const withSerial = structuredClone(baseDoc);
+    withSerial.origin.serialNumber = 'NP00AM279';
+    check('capture payload, raw weight array, and serial number privacy guards reject forbidden JSON',
+      /capture/i.test(checkNoCaptureOrPrivacyViolation(withCaptureBlob))
+      && /numeric array/i.test(checkNoCaptureOrPrivacyViolation(withWeights))
+      && /serial/i.test(checkNoCaptureOrPrivacyViolation(withSerial))
+      && checkNoCaptureOrPrivacyViolation(baseDoc) === '');
+
+    const tmpLib = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'nano-lib-test-'));
+    try {
+      const libRoot = path.join(tmpLib, 'Nano Cortex Library');
+      const lib = createPresetLibrary({ dir: libRoot, formatDir });
+
+      // Initial empty list creates exact folder tree
+      const emptyList = await lib.list();
+      check('library creates exact §2.1 folder tree (index.json, presets/, backups/, irs/, .trash/)',
+        emptyList.ok && emptyList.library_ready === true && emptyList.total === 0
+        && fs.existsSync(path.join(libRoot, 'index.json'))
+        && fs.statSync(path.join(libRoot, 'presets')).isDirectory()
+        && fs.statSync(path.join(libRoot, 'backups')).isDirectory()
+        && fs.statSync(path.join(libRoot, 'irs')).isDirectory()
+        && fs.statSync(path.join(libRoot, '.trash')).isDirectory());
+
+      // Save preset with sidecar metadata (tags, folder, favorite, notes) — sidecar never leaks into .nano-preset.json!
+      const s1 = await lib.save({
+        preset: baseDoc,
+        tags: ['Blues', 'Live', 'blues'],   // deduped case-insensitively
+        folder: 'Live Set',
+        notes: 'Bridge pickup, roll tone back slightly',
+        favorite: true,
+      });
+      const s2 = await lib.save({
+        preset: baseDoc,
+        name: 'Blues Club Bright',
+        tags: ['Studio', 'Clean'],
+        folder: 'Studio',
+        favorite: false,
+      });
+      check('library save creates unique opaque IDs (p_<8hex>), never overwrites, dedupes tags, and leaves no .tmp files',
+        s1.ok && s2.ok && ID_RE.test(s1.id) && ID_RE.test(s2.id) && s1.id !== s2.id
+        && JSON.stringify(s1.tags) === '["Blues","Live"]'
+        && s1.folder === 'Live Set' && s2.name === 'Blues Club Bright'
+        && fs.readdirSync(path.join(libRoot, 'presets')).filter((f) => f.includes('.tmp')).length === 0,
+        { s1, s2 });
+
+      // Sidecar metadata stays strictly in index.json, never inside .nano-preset.json (Decision #5)
+      const indexJson = JSON.parse(fs.readFileSync(path.join(libRoot, 'index.json'), 'utf8'));
+      const savedFileRaw = JSON.parse(fs.readFileSync(path.join(libRoot, indexJson.entries[s1.id].file), 'utf8'));
+      check('tags/folder/favorite/notes live in index.json sidecar only (not inside .nano-preset.json)',
+        indexJson.schemaVersion === 1
+        && indexJson.entries[s1.id].favorite === true
+        && indexJson.entries[s1.id].folder === 'Live Set'
+        && indexJson.entries[s1.id].notes === 'Bridge pickup, roll tone back slightly'
+        && !('tags' in savedFileRaw) && !('folder' in savedFileRaw) && !('favorite' in savedFileRaw) && !('notes' in savedFileRaw)
+        && savedFileRaw.formatVersion === '1.0-draft.1');
+
+      // Save strips cab.wav and rejects capture payloads / serials / oversized / invalid
+      const cloudPreset = JSON.parse(fs.readFileSync(path.join(formatDir, 'examples', 'cloud-references.nano-preset.json'), 'utf8'));
+      const sCloud = await lib.save({ preset: cloudPreset, tags: ['Cloud'] });
+      const gotCloud = await lib.get({ library_id: sCloud.id });
+      const rejCap = await lib.save({ preset: withCaptureBlob });
+      const rejWeights = await lib.save({ preset: withWeights });
+      const rejSerial = await lib.save({ preset: withSerial });
+      const rejBad = await lib.save({ preset: { format: 'nano-preset', formatVersion: '1.0-draft.1', preset: { name: 'Bad' } } });
+      const bigPreset = structuredClone(baseDoc);
+      bigPreset.meta = { description: 'x'.repeat(260 * 1024) };
+      const rejHuge = await lib.save({ preset: bigPreset });
+      check('library save strips cab.wav and rejects capture blobs, raw weights, serial numbers, invalid schemas, and >256KB files',
+        sCloud.ok && !('wav' in gotCloud.preset.preset.cab) && sCloud.warnings.some((w) => /Stripped cab\.wav/i.test(w))
+        && !rejCap.ok && !rejWeights.ok && !rejSerial.ok && !rejBad.ok && !rejHuge.ok && /256 KB/.test(rejHuge.error),
+        { sCloud, rejCap: rejCap.error, rejWeights: rejWeights.error, rejSerial: rejSerial.error, rejHuge: rejHuge.error });
+
+      // Offline get (with and without raw), list (sort & pagination), search (text, tag, folder, capture, cab, effect, source, favorite)
+      const gRaw = await lib.get({ library_id: s1.id, include_raw: true });
+      const gNoRaw = await lib.get({ library_id: s1.id, include_raw: false });
+      const lName = await lib.list({ sort: 'name', limit: 2, offset: 0 });
+      const qTag = await lib.search({ tag: 'live' });
+      const qFolder = await lib.search({ folder: 'studio' });
+      const qFav = await lib.search({ favorite: true });
+      const qFx = await lib.search({ effect: 'green 808' });
+      const qSrc = await lib.search({ source: 'cloud' });
+      const qText = await lib.search({ query: 'bridge pickup' });
+      const gBadId = await lib.get({ library_id: '../evil' });
+      check('offline list, get (raw & no-raw), and search (query/tag/folder/effect/source/favorite) work cleanly and reject bad IDs',
+        gRaw.ok && gRaw.preset.preset.amp.gain.raw === 178
+        && gNoRaw.ok && !('raw' in gNoRaw.preset.preset.amp.gain)
+        && lName.ok && lName.total === 3 && lName.presets.length === 2 && lName.presets[0].name === 'Blues Club'
+        && qTag.ok && qTag.total === 1 && qTag.presets[0].id === s1.id
+        && qFolder.ok && qFolder.total === 1 && qFolder.presets[0].id === s2.id
+        && qFav.ok && qFav.total === 1 && qFav.presets[0].id === s1.id
+        && qFx.ok && qFx.total === 3
+        && qSrc.ok && qSrc.total === 1 && qSrc.presets[0].id === sCloud.id
+        && qText.ok && qText.total === 1 && qText.presets[0].id === s1.id
+        && !gBadId.ok && /library_id/i.test(gBadId.error),
+        { lTotal: lName.total, qTag: qTag.total, qFolder: qFolder.total, qFav: qFav.total, qSrc: qSrc.total, qText: qText.total });
+
+      // Resilience: corrupted index.json rebuilds from presets/
+      fs.writeFileSync(path.join(libRoot, 'index.json'), '{ corrupted json');
+      const rebuilt = await lib.list();
+      check('corrupted index.json is rebuilt transparently from presets/ without losing preset files',
+        rebuilt.ok && rebuilt.total === 3 && rebuilt.presets.some((p) => p.id === s1.id),
+        rebuilt);
+
+      // Security: symlink, dot-segment, and FIFO rejection
+      const dotLib = createPresetLibrary({ dir: tmpLib + path.sep + '..' + path.sep + 'escape', formatDir });
+      const dotRes = await dotLib.list();
+      const symTarget = path.join(tmpLib, 'real-dir'); fs.mkdirSync(symTarget);
+      const symRoot = path.join(tmpLib, 'sym-lib'); fs.symlinkSync(symTarget, symRoot);
+      const symLib = createPresetLibrary({ dir: symRoot, formatDir });
+      const symRes = await symLib.list();
+
+      // Symlink preset file and POSIX FIFO inside presets/ are ignored by sync and refused if targeted
+      const outside = path.join(tmpLib, 'outside.nano-preset.json');
+      fs.writeFileSync(outside, exp.json);
+      fs.symlinkSync(outside, path.join(libRoot, 'presets', 'sneaky-deadbeef.nano-preset.json'));
+      let fifoSkipped = true;
+      if (process.platform !== 'win32') {
+        const fifoPreset = path.join(libRoot, 'presets', 'pipe-cafebabe.nano-preset.json');
+        execFileSync('mkfifo', [fifoPreset]);
+      }
+      const afterSneaky = await lib.list();
+      fifoSkipped = afterSneaky.ok && !afterSneaky.presets.some((p) => p.id === 'p_deadbeef' || p.id === 'p_cafebabe');
+      check('library refuses dot-segment roots, symlink roots, and ignores symlink & FIFO entries in presets/',
+        !dotRes.ok && !symRes.ok && /symbolic link/i.test(symRes.error) && fifoSkipped,
+        { dot: dotRes.error, sym: symRes.error, count: afterSneaky.total });
+    } finally {
+      fs.rmSync(tmpLib, { recursive: true, force: true });
+    }
   }
 
   console.log(`\n${passed}/${passed + failed} passed`);

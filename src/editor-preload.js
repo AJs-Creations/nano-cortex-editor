@@ -69,3 +69,15 @@ contextBridge.exposeInMainWorld('nanoAgent', {
   addToChatGPT: () => ipcRenderer.invoke('agent-chatgpt'),
 });
 // </nanoAgent>
+
+// <nanoLibrary> Shared local preset library (src/preset-library.js). The shell owns the managed folder and disk I/O;
+// the page never passes a filesystem path, only opaque preset IDs and structured JSON data.
+contextBridge.exposeInMainWorld('nanoLibrary', {
+  format: () => ipcRenderer.invoke('preset-library', 'format', {}),
+  list: (args) => ipcRenderer.invoke('preset-library', 'list', args && typeof args === 'object' ? args : {}),
+  get: (args) => ipcRenderer.invoke('preset-library', 'get', args && typeof args === 'object' ? args : {}),
+  search: (args) => ipcRenderer.invoke('preset-library', 'search', args && typeof args === 'object' ? args : {}),
+  save: (args) => ipcRenderer.invoke('preset-library', 'save', args && typeof args === 'object' ? args : {}),
+  info: () => ipcRenderer.invoke('preset-library', 'info', {}),
+});
+// </nanoLibrary>
