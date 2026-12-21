@@ -7618,7 +7618,7 @@
     return { ok: true, reason: '' };
   }
 
-  async function confirmAndApplyValidatedPreset({ validated, format, link, sound, pinnedLabel, checkPinned, switchToEditorOnApply = false, expressionDefaultOn = true }) {
+  async function confirmAndApplyValidatedPreset({ validated, format, link, sound, pinnedLabel, checkPinned, switchToEditorOnApply = false, expressionDefaultOn = true, allowPersistentCabMic = true }) {
     if (!state.library.loaded) await ensureLibrary();
     { const err = checkPinned('before import started'); if (err) { toast(err); return { ok: false, error: err }; } }
 
@@ -7634,7 +7634,7 @@
     const bodyNodes = [
       el('p', {
         text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. Nothing is saved on the pedal until you click Save or Save as'
-          + (plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
+          + (allowPersistentCabMic && plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
       }),
     ];
     if (isDirtyNow()) {
@@ -7678,7 +7678,7 @@
       bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
         el('p', { text: plan.cab.message }), cabChoiceEl));
     }
-    if (plan.cab.micChange) {
+    if (allowPersistentCabMic && plan.cab.micChange) {
       const mc = plan.cab.micChange;
       applyMicEl = el('input', { type: 'checkbox', dataset: { fk: 'import-apply-cab-mic' } });
       bodyNodes.push(el('label', { class: 'preset-io-opt' },
@@ -7691,7 +7691,13 @@
         applyExpEl,
         el('span', { text: 'Also apply expression pedal assignments as live edits (off by default)' })));
     }
-    const allNotes = [...plan.warnings, ...plan.skipped];
+    const allNotes = [
+      ...(!allowPersistentCabMic && plan.cab.micChange
+        ? ['Shared cab slot ' + plan.cab.micChange.slot + ' microphone will NOT be changed by Send to Pedal (change it in the Cab / IR inspector if wanted).']
+        : []),
+      ...plan.warnings,
+      ...plan.skipped,
+    ];
     if (allNotes.length) {
       bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
         el('h4', { text: 'Notes & warnings' }),
@@ -7708,7 +7714,7 @@
 
     const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
     const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
-    const applyCabMic = Boolean(applyMicEl && applyMicEl.checked);
+    const applyCabMic = allowPersistentCabMic ? Boolean(applyMicEl && applyMicEl.checked) : false;
     const applyExpression = applyExpEl ? Boolean(applyExpEl.checked) : Boolean(expressionDefaultOn);
 
     { const err = checkPinned('while the dialog was open'); if (err) { toast(err); return { ok: false, error: err }; } }
@@ -7772,13 +7778,17 @@
     return result;
   }
 
-  async function sendLibraryPresetToPedal(presetDoc, { warnings = [] } = {}) {
+  async function sendLibraryPresetToPedal(presetDocOrOpts, optsArg = {}) {
+    // Synchronously check busy/connection and claim ownership + pin link/sound BEFORE ANY await (including library lookup)!
     const busyWhy = presetIOBusyReason();
     if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
     if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
     if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
 
-    const link = ui.links, sound = currentSound();
+    const loadPreset = presetDocOrOpts && typeof presetDocOrOpts.loadPreset === 'function' ? presetDocOrOpts.loadPreset : null;
+    const pinnedLink = presetDocOrOpts && presetDocOrOpts.pinnedLink !== undefined ? presetDocOrOpts.pinnedLink : ui.links;
+    const pinnedSound = (presetDocOrOpts && presetDocOrOpts.pinnedSound) || currentSound();
+    const link = pinnedLink, sound = pinnedSound;
     const pinnedLabel = presetName(sound.n);
     ui.presetIOBusy = true;
     renderHead();
@@ -7788,6 +7798,20 @@
         if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
         return '';
       };
+
+      let presetDoc = loadPreset ? null : presetDocOrOpts;
+      let warnings = (optsArg && Array.isArray(optsArg.warnings)) ? optsArg.warnings : [];
+      if (loadPreset) {
+        const loaded = await loadPreset();
+        { const err = checkPinned('while loading the preset from the library'); if (err) { toast(err); return { ok: false, error: err }; } }
+        if (!loaded || !loaded.ok || !loaded.preset) {
+          const why = (loaded && loaded.error) || 'Could not load preset from library.';
+          toast(why);
+          return { ok: false, error: why };
+        }
+        presetDoc = loaded.preset;
+        warnings = Array.isArray(loaded.warnings) ? loaded.warnings : [];
+      }
 
       const unread = await refuseStart();
       if (unread) return { ok: false, error: unread };
@@ -7805,6 +7829,7 @@
         await modal({ title: 'Could not send preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
         return { ok: false, error: err.message };
       }
+      { const err = checkPinned('while loading preset format'); if (err) { toast(err); return { ok: false, error: err }; } }
 
       const validated = NanoPresetIO.validatePresetFile(JSON.stringify(presetDoc), format.checker);
       if (!validated.ok) {
@@ -7826,6 +7851,7 @@
         checkPinned,
         switchToEditorOnApply: true,
         expressionDefaultOn: false,
+        allowPersistentCabMic: false,
       });
     } finally {
       state.fileBusy = false;

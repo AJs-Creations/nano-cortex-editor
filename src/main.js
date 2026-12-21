@@ -694,6 +694,13 @@ ipcMain.handle('preset-library', async (e, op, arg) => {
   if (cleanOp === 'export-backup') {
     const got = await presetLibrary.backupGet({ backupId: cleanArg.backupId });
     if (!got || !got.ok) return got || { ok: false, error: 'Could not load backup for export.' };
+    if (got.manifestInvalid || !got.manifest) {
+      return {
+        ok: false,
+        manifestInvalid: true,
+        error: 'Refused: backup manifest is missing or invalid (' + (got.manifestError || 'integrity cannot be verified') + ').',
+      };
+    }
     const r = await dialog.showSaveDialog(win, {
       title: 'Export Pedal Backup JSON',
       defaultPath: path.join(defaultDir(), 'backup-' + cleanArg.backupId + '.nano-backup.json'),

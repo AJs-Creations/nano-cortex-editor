@@ -90,6 +90,7 @@ contextBridge.exposeInMainWorld('nanoLibrary', {
   importPayloads: (args) => ipcRenderer.invoke('preset-library', 'import-payloads', args && typeof args === 'object' ? args : {}),
   importBackup: (args) => ipcRenderer.invoke('preset-library', 'import-backup', args && typeof args === 'object' ? args : {}),
   extractBackupPreset: (args) => ipcRenderer.invoke('preset-library', 'extract-backup-preset', args && typeof args === 'object' ? args : {}),
+  extractBackupAll: (args) => ipcRenderer.invoke('preset-library', 'extract-backup-all', args && typeof args === 'object' ? args : {}),
   exportPreset: (args) => ipcRenderer.invoke('preset-library', 'export-preset', args && typeof args === 'object' ? args : {}),
   exportBackup: (args) => ipcRenderer.invoke('preset-library', 'export-backup', args && typeof args === 'object' ? args : {}),
   importDialog: () => ipcRenderer.invoke('preset-library', 'import-dialog', {}),

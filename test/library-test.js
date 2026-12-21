@@ -306,11 +306,79 @@ async function run() {
       expOn.ok && expOn.includedIrWav === true && expOnDoc.preset.cab.wav && expOnDoc.preset.cab.wav.md5 === wavMd5
       && fs.existsSync(expWavPath) && fs.readFileSync(expWavPath).equals(wavBytes), expOn);
 
+    // Astra P1 (2): Existing different-content sibling WAV must NEVER be overwritten on export!
+    {
+      const collideDir = path.join(tmpRoot, 'export-collide');
+      fs.mkdirSync(path.join(collideDir, 'irs'), { recursive: true });
+      const existingWavName = path.basename(expOn.irWavFile);
+      const existingWavPath = path.join(collideDir, 'irs', existingWavName);
+      const existingSentinel = makeMinimalWav(16);
+      fs.writeFileSync(existingWavPath, existingSentinel);
+      const collideTarget = path.join(collideDir, 'cab-ir.nano-preset.json');
+      const expCol = await lib.exportPresetToPath({ library_id: wavImported.id, includeIrWav: true, targetPath: collideTarget });
+      const afterExisting = fs.readFileSync(existingWavPath);
+      const expColDoc = expCol.ok ? JSON.parse(fs.readFileSync(collideTarget, 'utf8')) : null;
+      const newWavPath = expCol.ok && expCol.irWavFile ? path.join(collideDir, expCol.irWavFile) : '';
+      check('Astra P1 (2): exportPresetToPath never clobbers an existing different-content sibling WAV',
+        expCol.ok && afterExisting.equals(existingSentinel)
+        && expCol.irWavFile !== ('irs/' + existingWavName)
+        && expColDoc && expColDoc.preset.cab.wav.file === expCol.irWavFile
+        && fs.existsSync(newWavPath) && fs.readFileSync(newWavPath).equals(wavBytes),
+        { expCol, existingPreserved: afterExisting.equals(existingSentinel) });
+    }
+
+    // Astra P1 (4): Weak WAV validation — non-audio payload starting with RIFF....WAVE must be rejected!
+    {
+      const fakeWav = Buffer.from('RIFF\x24\x00\x00\x00WAVEnot-audio-payload-at-all-1234567890123456', 'latin1');
+      const fakeMd5 = crypto.createHash('md5').update(fakeWav).digest('hex');
+      const fakePreset = makePreset({
+        name: 'Fake WAV Tone',
+        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/fake.wav', md5: fakeMd5 } },
+      });
+      const fakeImp = await lib.importPayloads({
+        files: [{ name: 'fake-wav.nano-preset.json', bytes: Buffer.from(JSON.stringify(fakePreset), 'utf8'), irFiles: [{ relPath: 'irs/fake.wav', bytes: fakeWav }] }],
+      });
+      const fakeRes = fakeImp.results && fakeImp.results[0];
+      check('Astra P1 (4): importPayloads rejects non-audio RIFF/WAVE payload even with matching MD5',
+        fakeImp.ok && fakeRes && fakeRes.status === 'rejected' && !fs.existsSync(path.join(libDir, 'irs', fakeMd5 + '.wav')),
+        fakeRes);
+    }
+
     // Backup import (add-backup + extract-presets) & invalid manifest flagging in backupGet / backupList
     const impB = await lib.importBackup({ backup: EXAMPLE_BACKUP, mode: 'add-backup' });
     const impExt = await lib.importBackup({ backup: EXAMPLE_BACKUP, mode: 'extract-presets', folder: 'Extracted Backup' });
     check('importBackup supports both add-backup and extract-presets modes',
       impB.ok && impB.backupId && impExt.ok && impExt.extractedCount > 0, { impB, impExt });
+
+    // Astra P1 (3): Malformed finalized backupSha256 MUST flag manifestInvalid AND fail closed on extract/export!
+    {
+      const manifestPath = path.join(libDir, 'backups', impB.backupId, 'manifest.json');
+      const origManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const badDigestManifest = { ...origManifest, backupSha256: 'not-a-valid-sha256' };
+      fs.writeFileSync(manifestPath, JSON.stringify(badDigestManifest, null, 2) + '\n', 'utf8');
+
+      const badDigestList = await lib.backupList();
+      const badDigestItem = badDigestList.backups.find((b) => b.backupId === impB.backupId);
+      const badDigestGet = await lib.backupGet({ backupId: impB.backupId });
+      const badExtractOne = await lib.extractBackupPreset({ backupId: impB.backupId, presetNumber: 1 });
+      const badExtractAll = typeof lib.extractBackupAll === 'function'
+        ? await lib.extractBackupAll({ backupId: impB.backupId, folder: 'Blocked' })
+        : { ok: false, missingFn: true };
+      const badExportBk = await lib.exportBackupToPath({ backupId: impB.backupId, targetPath: path.join(tmpRoot, 'blocked-backup.nano-backup.json') });
+
+      check('Astra P1 (3): malformed finalized backupSha256 flags manifestInvalid and fails closed on extract/export (including Extract All)',
+        badDigestItem && badDigestItem.manifestInvalid === true && badDigestItem.manifest === null
+        && badDigestGet.ok && badDigestGet.manifestInvalid === true && badDigestGet.manifest === null
+        && badDigestGet.warnings.some((w) => w.code === 'manifest.invalid')
+        && !badExtractOne.ok && badExtractOne.manifestInvalid === true
+        && !badExtractAll.ok && !badExtractAll.missingFn && badExtractAll.manifestInvalid === true
+        && !badExportBk.ok && badExportBk.manifestInvalid === true
+        && !fs.existsSync(path.join(tmpRoot, 'blocked-backup.nano-backup.json')),
+        { badDigestItem, badDigestGetMeta: { ok: badDigestGet.ok, manifestInvalid: badDigestGet.manifestInvalid, warnings: badDigestGet.warnings }, badExtractOne, badExtractAll, badExportBk });
+
+      // Restore valid manifest before next checks
+      fs.writeFileSync(manifestPath, JSON.stringify(origManifest, null, 2) + '\n', 'utf8');
+    }
 
     // Corrupt manifest.json in imported backup -> backupGet & backupList flag manifestInvalid cleanly!
     const corruptManifestPath = path.join(libDir, 'backups', impB.backupId, 'manifest.json');

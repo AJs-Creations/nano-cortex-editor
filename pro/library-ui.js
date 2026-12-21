@@ -56,6 +56,7 @@
   let searchTimer = null;
   let detailReqSeq = 0;
   let backupReqSeq = 0;
+  let metaMutationChain = Promise.resolve();
   let sendBtnRef = null;
   let backupStartBtnRef = null;
 
@@ -232,6 +233,18 @@
     }
   }
 
+  function queueMetaUpdate(id, buildPatch) {
+    const job = metaMutationChain.then(async () => {
+      const latest = uiState.presets.find((p) => p.id === id)
+        || (uiState.selectedPresetDetail && uiState.selectedPresetDetail.id === id ? uiState.selectedPresetDetail : null);
+      const patch = typeof buildPatch === 'function' ? buildPatch(latest) : buildPatch;
+      if (!patch || typeof patch !== 'object') return false;
+      return saveMetaPatch(id, patch);
+    });
+    metaMutationChain = job.catch(() => {});
+    return job;
+  }
+
   async function saveMetaPatch(id, patch) {
     const bridge = libBridge();
     if (!bridge || !bridge.updateMeta) return false;
@@ -403,22 +416,15 @@
 
   async function handleSendToPedal(id) {
     const bridge = libBridge();
-    if (!bridge || !id) return;
-    const ready = U.canSendToPedal();
-    if (!ready.ok) {
-      U.toast(ready.reason || 'Connect your Nano Cortex first.');
-      return;
+    if (!bridge || !id) return { ok: false, error: 'Library unavailable.' };
+    // Pin link + preset synchronously inside sendLibraryPresetToPedal BEFORE awaiting bridge.get()!
+    const cachedDetail = uiState.selectedPresetDetail && uiState.selectedPresetDetail.id === id ? uiState.selectedPresetDetail : null;
+    if (cachedDetail) {
+      return U.sendLibraryPresetToPedal(cachedDetail.preset, { warnings: cachedDetail.warnings || [] });
     }
-    let detail = uiState.selectedPresetDetail && uiState.selectedPresetDetail.id === id ? uiState.selectedPresetDetail : null;
-    if (!detail) {
-      const got = await bridge.get({ library_id: id, include_raw: true });
-      if (!got || !got.ok) {
-        U.toast((got && got.error) || 'Could not load preset from library.');
-        return;
-      }
-      detail = got;
-    }
-    await U.sendLibraryPresetToPedal(detail.preset, { warnings: detail.warnings || [] });
+    return U.sendLibraryPresetToPedal({
+      loadPreset: () => bridge.get({ library_id: id, include_raw: true }),
+    });
   }
 
   async function handleBackupChoiceModal(backupItem) {
@@ -555,6 +561,7 @@
   const MAX_DROP_DEPTH = 4;
   const MAX_DROP_WAV_BYTES = 16 * 1024 * 1024;
   const MAX_DROP_JSON_BYTES = 4 * 1024 * 1024;
+  const MAX_DROP_TOTAL_JSON_BYTES = 32 * 1024 * 1024;
 
   function readFileEntry(entry) {
     return new Promise((resolve, reject) => entry.file(resolve, reject));
@@ -631,6 +638,8 @@
     }
 
     const payloads = [];
+    let totalJsonBytes = 0;
+    const utf8Dec = new TextDecoder('utf-8');
     for (const item of nonWavs) {
       const cls = C.classifyDroppedFilename(item.name);
       if (!cls.allowed) {
@@ -638,20 +647,34 @@
         payloads.push({ name: item.name, bytes: new Uint8Array(0) });
         continue;
       }
-      if (item.file.size > MAX_DROP_JSON_BYTES) {
+      if (item.file.size > MAX_DROP_JSON_BYTES || totalJsonBytes + item.file.size > MAX_DROP_TOTAL_JSON_BYTES) {
         payloads.push({ name: item.name, tooLarge: true, bytes: new Uint8Array(0) });
         continue;
       }
+      totalJsonBytes += item.file.size;
       const bytes = new Uint8Array(await item.file.arrayBuffer());
-      const normRel = String(item.relPath || item.name).replace(/\\/g, '/');
-      const dirKey = normRel.includes('/') ? normRel.slice(0, normRel.lastIndexOf('/')) : '';
-      const siblingWavs = wavsByDir.get(dirKey) || [];
+      // Only read a sibling WAV if this preset JSON explicitly references it via preset.cab.wav.file!
+      let referencedWavRel = null;
+      try {
+        const parsed = JSON.parse(utf8Dec.decode(bytes));
+        const rawRel = parsed && parsed.preset && parsed.preset.cab && parsed.preset.cab.wav && parsed.preset.cab.wav.file;
+        if (typeof rawRel === 'string' && rawRel.trim() && !rawRel.includes('\\')) {
+          referencedWavRel = rawRel.trim().replace(/^\.\//, '');
+        }
+      } catch { /* let backend report JSON syntax error */ }
+
       const irFiles = [];
-      for (const w of siblingWavs.slice(0, 32)) {
-        if (w.file.size > MAX_DROP_WAV_BYTES) {
-          irFiles.push({ relPath: w.relPath, tooLarge: true });
-        } else {
-          irFiles.push({ relPath: w.relPath, bytes: new Uint8Array(await w.file.arrayBuffer()) });
+      if (referencedWavRel) {
+        const normRel = String(item.relPath || item.name).replace(/\\/g, '/');
+        const dirKey = normRel.includes('/') ? normRel.slice(0, normRel.lastIndexOf('/')) : '';
+        const siblingWavs = wavsByDir.get(dirKey) || [];
+        const matched = siblingWavs.find((w) => w.relPath === referencedWavRel || w.relPath.toLowerCase() === referencedWavRel.toLowerCase());
+        if (matched) {
+          if (matched.file.size > MAX_DROP_WAV_BYTES) {
+            irFiles.push({ relPath: matched.relPath, tooLarge: true });
+          } else {
+            irFiles.push({ relPath: matched.relPath, bytes: new Uint8Array(await matched.file.arrayBuffer()) });
+          }
         }
       }
       payloads.push({ name: item.name, bytes, irFiles });
@@ -1116,7 +1139,7 @@
             'aria-label': item.favorite ? 'Unfavorite ' + item.name : 'Favorite ' + item.name,
             'aria-pressed': String(Boolean(item.favorite)),
             dataset: { fk: 'lib-row-fav', id: item.id },
-            onclick: (e) => { e.stopPropagation(); void saveMetaPatch(item.id, { favorite: !item.favorite }); },
+            onclick: (e) => { e.stopPropagation(); void queueMetaUpdate(item.id, (latest) => ({ favorite: !(latest ? latest.favorite : item.favorite) })); },
           }, item.favorite ? '★' : '☆')),
         el('div', { class: 'lib-mini-strip', 'aria-hidden': 'true' },
           ...miniDots.map((d) => el('span', {
@@ -1142,6 +1165,7 @@
               class: 'btn primary small',
               disabled: !canSend.ok,
               title: canSend.ok ? 'Send to connected pedal as unsaved live edits' : canSend.reason,
+              dataset: { fk: 'lib-card-send-btn', id: item.id },
               onclick: (e) => { e.stopPropagation(); void handleSendToPedal(item.id); },
             }, 'Send'))));
       });
@@ -1167,7 +1191,7 @@
         'aria-label': item.favorite ? 'Unfavorite ' + item.name : 'Favorite ' + item.name,
         'aria-pressed': String(Boolean(item.favorite)),
         dataset: { fk: 'lib-row-fav', id: item.id },
-        onclick: (e) => { e.stopPropagation(); void saveMetaPatch(item.id, { favorite: !item.favorite }); },
+        onclick: (e) => { e.stopPropagation(); void queueMetaUpdate(item.id, (latest) => ({ favorite: !(latest ? latest.favorite : item.favorite) })); },
       }, item.favorite ? '★' : '☆'),
       el('div', { class: 'lib-row-main' },
         el('div', { class: 'lib-row-top' },
@@ -1212,6 +1236,7 @@
 
     const bk = detail.backup;
     const m = detail.manifest;
+    const manifestBlocked = Boolean(detail.manifestInvalid || !m);
     const usedSlots = (bk.presets || []).filter((p) => p && p.preset);
     const fsMap = bk.pedal && bk.pedal.footswitches ? bk.pedal.footswitches : {};
 
@@ -1220,9 +1245,11 @@
       el('div', { class: 'lib-insp-body', dataset: { fk: 'lib-backup-inspector' } },
         el('div', { class: 'lib-insp-head' },
           el('h2', { text: 'Backup ' + detail.backupId }),
-          el('span', { class: 'lib-badge ' + (bk.complete ? 'ok' : 'warn'), text: bk.complete ? 'Complete' : 'Partial' })),
-        detail.manifestInvalid
-          ? el('div', { class: 'lib-insp-warn' }, el('strong', { text: 'Manifest invalid: ' }), detail.manifestError || 'manifest.json failed validation.')
+          el('span', { class: 'lib-badge ' + (manifestBlocked ? 'warn' : (bk.complete ? 'ok' : 'warn')), text: manifestBlocked ? 'Unverified' : (bk.complete ? 'Complete' : 'Partial') })),
+        manifestBlocked
+          ? el('div', { class: 'lib-insp-warn', dataset: { fk: 'lib-backup-manifest-warn' } },
+            el('strong', { text: 'Manifest invalid or missing: ' }),
+            (detail.manifestError || 'Backup integrity could not be verified.') + ' Extraction and export are blocked.')
           : null,
         el('div', { class: 'lib-kv-list' },
           el('div', { class: 'lib-kv' }, el('span', { class: 'k', text: 'Exported' }), el('span', { class: 'v', text: formatDateTime(bk.origin && bk.origin.exportedAt) })),
@@ -1234,11 +1261,13 @@
             ? el('button', {
               type: 'button',
               class: 'btn primary small',
+              disabled: manifestBlocked,
+              title: manifestBlocked ? 'Blocked because the backup manifest is missing or invalid' : 'Extract all used presets into the local library',
               dataset: { fk: 'lib-backup-extract-all' },
               onclick: async () => {
-                if (!bridge || !bridge.importBackup) return;
+                if (manifestBlocked || !bridge || !bridge.extractBackupAll) return;
                 const folderName = 'Backup ' + detail.backupId.slice(0, 10);
-                const r = await bridge.importBackup({ backup: bk, mode: 'extract-presets', folder: folderName });
+                const r = await bridge.extractBackupAll({ backupId: detail.backupId, folder: folderName });
                 if (!r || !r.ok) { U.toast((r && r.error) || 'Could not extract presets.'); return; }
                 await refreshAll({ keepSelection: true });
                 U.toast('Extracted ' + r.extractedCount + ' presets to folder “' + folderName + '”.');
@@ -1248,9 +1277,11 @@
           el('button', {
             type: 'button',
             class: 'btn small',
+            disabled: manifestBlocked,
+            title: manifestBlocked ? 'Blocked because the backup manifest is missing or invalid' : 'Export backup JSON',
             dataset: { fk: 'lib-backup-export' },
             onclick: async () => {
-              if (!bridge || !bridge.exportBackup) return;
+              if (manifestBlocked || !bridge || !bridge.exportBackup) return;
               const r = await bridge.exportBackup({ backupId: detail.backupId });
               if (!r || r.canceled) return;
               if (!r.ok) U.toast(r.error || 'Could not export backup.');
@@ -1265,9 +1296,10 @@
             el('button', {
               type: 'button',
               class: 'btn ghost small',
+              disabled: manifestBlocked,
               dataset: { fk: 'lib-backup-extract-one', slot: String(slot.number) },
               onclick: async () => {
-                if (!bridge || !bridge.extractBackupPreset) return;
+                if (manifestBlocked || !bridge || !bridge.extractBackupPreset) return;
                 const r = await bridge.extractBackupPreset({ backupId: detail.backupId, presetNumber: slot.number });
                 if (!r || !r.ok) { U.toast((r && r.error) || 'Could not extract preset.'); return; }
                 await refreshAll({ keepSelection: true });
@@ -1416,11 +1448,11 @@
           const clean = tagInput.value.replace(/,/g, '').trim();
           if (!clean) return;
           tagInput.value = '';
-          const next = [...(detail.tags || [])];
-          if (!next.some((x) => x.toLowerCase() === clean.toLowerCase())) {
-            next.push(clean);
-            void saveMetaPatch(detail.id, { tags: next });
-          }
+          void queueMetaUpdate(detail.id, (latest) => {
+            const cur = (latest && Array.isArray(latest.tags)) ? latest.tags : [];
+            if (cur.some((x) => x.toLowerCase() === clean.toLowerCase())) return null;
+            return { tags: [...cur, clean] };
+          });
         }
       },
     });
@@ -1431,7 +1463,7 @@
       dataset: { fk: 'lib-meta-folder' },
       onchange: (e) => {
         const val = e.target.value;
-        void saveMetaPatch(detail.id, { folder: val || null });
+        void queueMetaUpdate(detail.id, () => ({ folder: val || null }));
       },
     },
     el('option', { value: '', selected: !detail.folder, text: 'None (All Presets)' }),
@@ -1449,7 +1481,8 @@
       dataset: { fk: 'lib-meta-notes' },
       onblur: () => {
         if (notesArea.value !== (detail.notes || '')) {
-          void saveMetaPatch(detail.id, { notes: notesArea.value });
+          const nextNotes = notesArea.value;
+          void queueMetaUpdate(detail.id, () => ({ notes: nextNotes }));
         }
       },
     });
@@ -1467,7 +1500,7 @@
           class: 'btn small' + (detail.favorite ? ' on' : ''),
           'aria-pressed': String(Boolean(detail.favorite)),
           dataset: { fk: 'lib-meta-fav' },
-          onclick: () => void saveMetaPatch(detail.id, { favorite: !detail.favorite }),
+          onclick: () => void queueMetaUpdate(detail.id, (latest) => ({ favorite: !(latest ? latest.favorite : detail.favorite) })),
         }, detail.favorite ? '★ Favorited' : '☆ Add to Favorites')),
       el('div', { class: 'lib-meta-row' },
         el('span', { class: 'k', text: 'Folder' }),
@@ -1481,8 +1514,10 @@
               type: 'button',
               'aria-label': 'Remove tag ' + t,
               onclick: () => {
-                const next = (detail.tags || []).filter((x) => x !== t);
-                void saveMetaPatch(detail.id, { tags: next });
+                void queueMetaUpdate(detail.id, (latest) => {
+                  const cur = (latest && Array.isArray(latest.tags)) ? latest.tags : [];
+                  return { tags: cur.filter((x) => x !== t) };
+                });
               },
             }, '×')))),
         tagInput,
@@ -1501,7 +1536,7 @@
             'aria-label': detail.favorite ? 'Unfavorite' : 'Favorite',
             'aria-pressed': String(Boolean(detail.favorite)),
             dataset: { fk: 'lib-insp-fav' },
-            onclick: () => void saveMetaPatch(detail.id, { favorite: !detail.favorite }),
+            onclick: () => void queueMetaUpdate(detail.id, (latest) => ({ favorite: !(latest ? latest.favorite : detail.favorite) })),
           }, detail.favorite ? '★' : '☆')),
         overview,
         metaInfo,
@@ -1522,13 +1557,13 @@
     renderInspectorPane();
   }
 
-  // Keep Send to Pedal & Back Up Pedal buttons live-synced with connection/settled state without full re-render!
+  // Keep ALL Send to Pedal (inspector + grid cards) & Back Up Pedal buttons live-synced with connection/settled state!
   function syncPedalActionButtons() {
     if (U.getViewTab() !== 'library') return;
     const ready = U.canSendToPedal();
-    if (sendBtnRef && sendBtnRef.isConnected) {
-      sendBtnRef.disabled = !ready.ok;
-      sendBtnRef.title = ready.ok ? 'Send to connected pedal as unsaved live edits' : ready.reason;
+    for (const btn of rootEl.querySelectorAll('[data-fk="lib-send-btn"], [data-fk="lib-card-send-btn"]')) {
+      btn.disabled = !ready.ok;
+      btn.title = ready.ok ? 'Send to connected pedal as unsaved live edits' : ready.reason;
     }
     if (backupStartBtnRef && backupStartBtnRef.isConnected) {
       backupStartBtnRef.disabled = !ready.ok;
@@ -1611,6 +1646,9 @@
     close: () => U.setViewTab('editor'),
     refresh: (opts) => refreshAll(opts),
     handleDroppedPayloads,
+    collectDroppedPayloads,
+    handleSendToPedal,
+    queueMetaUpdate,
     state: uiState,
   };
 })();

@@ -8357,15 +8357,15 @@ async function run() {
       && inspOffline.hasIncomplete === true,
       JSON.stringify(inspOffline));
 
-    // Switch List <-> Grid toggle
+    // Switch List <-> Grid toggle & Astra P2 (6): verify Grid card Send button disabled state tracks offline -> online -> offline!
     await click('[data-fk="lib-view-grid"]');
     await waitFor('!!document.querySelector(\'[data-fk="lib-grid"]\')', 3000);
-    const hasGridCard = await js('!!document.querySelector(\'[data-fk="lib-card"][data-id="' + seedRes.id + '"]\')');
+    const gridOfflineDisabled = await js('document.querySelector(\'[data-fk="lib-card-send-btn"][data-id="' + seedRes.id + '"]\')?.disabled');
     await click('[data-fk="lib-view-list"]');
     await waitFor('!!document.querySelector(\'[data-fk="lib-list"]\')', 3000);
-    check('Phase C List/Grid toggle switches cleanly', hasGridCard === true);
+    check('Phase C List/Grid toggle switches cleanly and Grid Send button is disabled offline', gridOfflineDisabled === true);
 
-    // C2. Folder / Tag / Favorite / Note persistence (NEVER mutates original .nano-preset.json!)
+    // C2. Folder / Tag / Favorite / Note persistence (NEVER mutates original .nano-preset.json!) + Astra P2 (7) rapid consecutive tag adds!
     await click('[data-fk="lib-folder-new"]');
     await waitFor('!!document.querySelector(\'[data-fk="lib-folder-name-input"]\')', 4000);
     await js('(() => { const i = document.querySelector(\'[data-fk="lib-folder-name-input"]\'); i.value = "Tour Rig"; i.dispatchEvent(new Event("input", { bubbles: true })); })()');
@@ -8373,13 +8373,19 @@ async function run() {
     await waitFor('!document.querySelector(".modal-bg")', 4000);
     await waitFor('!!document.querySelector(\'[data-fk="lib-folder-row"][data-folder="Tour Rig"]\')', 4000);
 
-    // Toggle favorite, assign folder "Tour Rig", add tag "live", edit notes -> blur to save!
+    // Toggle favorite, assign folder "Tour Rig", add TWO tags back-to-back rapidly ("live", "gig"), edit notes -> blur to save!
     await click('[data-fk="lib-meta-fav"]');
     await waitFor('document.querySelector(\'[data-fk="lib-meta-fav"]\')?.getAttribute("aria-pressed") === "true"', 4000);
     await js('(() => { const s = document.querySelector(\'[data-fk="lib-meta-folder"]\'); s.value = "Tour Rig"; s.dispatchEvent(new Event("change", { bubbles: true })); })()');
     await waitFor('document.querySelector(\'[data-fk="lib-meta-folder"]\')?.value === "Tour Rig"', 4000);
-    await js('(() => { const i = document.querySelector(\'[data-fk="lib-meta-tag-input"]\'); i.value = "live"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()');
-    await waitFor('/live/.test(document.querySelector(\'[data-fk="lib-meta-tags"]\')?.textContent || "")', 4000);
+    await js(`(() => {
+      const i = document.querySelector('[data-fk="lib-meta-tag-input"]');
+      i.value = 'live';
+      i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      i.value = 'gig';
+      i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    })()`);
+    await waitFor('/live/.test(document.querySelector(\'[data-fk="lib-meta-tags"]\')?.textContent || "") && /gig/.test(document.querySelector(\'[data-fk="lib-meta-tags"]\')?.textContent || "")', 5000);
     await js('(() => { const t = document.querySelector(\'[data-fk="lib-meta-notes"]\'); t.value = "Strat neck pickup <b>test</b>"; t.dispatchEvent(new Event("blur", { bubbles: true })); })()');
     await settle();
     await waitFor('__libraryUI.state.presets.find(p => p.id === "' + seedRes.id + '")?.notes === "Strat neck pickup <b>test</b>"', 4000);
@@ -8387,14 +8393,27 @@ async function run() {
     const afterIndexC = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'index.json'), 'utf8'));
     const savedEntryC = afterIndexC.entries[seedRes.id];
     const origBytesAfterMeta = fs.readFileSync(origPresetPath);
-    check('Phase C metadata persistence: favorite/folder/tag/notes persist in index.json and NEVER mutate original .nano-preset.json',
+    check('Phase C metadata persistence + Astra P2 (7): rapid consecutive tags, favorite/folder/notes persist in index.json and NEVER mutate original .nano-preset.json',
       savedEntryC.favorite === true
       && savedEntryC.folder === 'Tour Rig'
-      && savedEntryC.tags.includes('blues') && savedEntryC.tags.includes('live')
+      && savedEntryC.tags.includes('blues') && savedEntryC.tags.includes('live') && savedEntryC.tags.includes('gig')
       && savedEntryC.notes === 'Strat neck pickup <b>test</b>'
       && origPresetBytes.equals(origBytesAfterMeta)
       && savedEntryC.sha256 === origPresetSha,
       JSON.stringify(savedEntryC));
+
+    // Astra P1 (5): collectDroppedPayloads NEVER reads unreferenced sibling WAV files!
+    const unrefWavRes = await js(`(async () => {
+      let wavReads = 0;
+      const presetJson = ${JSON.stringify(JSON.stringify(examplePreset))};
+      const fakeJsonFile = { name: 'no-wav.nano-preset.json', size: presetJson.length, webkitRelativePath: 'folder/no-wav.nano-preset.json', arrayBuffer: async () => new TextEncoder().encode(presetJson).buffer };
+      const fakeHugeWav = { name: 'unreferenced.wav', size: 10 * 1024 * 1024, webkitRelativePath: 'folder/irs/unreferenced.wav', arrayBuffer: async () => { wavReads++; throw new Error('Should never read unreferenced WAV'); } };
+      const payloads = await __libraryUI.collectDroppedPayloads({ items: [], files: [fakeJsonFile, fakeHugeWav] });
+      return { wavReads, count: payloads.length, irCount: payloads[0] && payloads[0].irFiles ? payloads[0].irFiles.length : -1 };
+    })()`);
+    check('Astra P1 (5): collectDroppedPayloads skips unreferenced sibling WAVs without reading them into memory',
+      unrefWavRes.wavReads === 0 && unrefWavRes.count === 1 && unrefWavRes.irCount === 0,
+      JSON.stringify(unrefWavRes));
 
     // C3. Drag-and-drop safety: reject .cns/.nam/.bin with inline alert and ZERO pedal writes!
     const dropRejectRes = await js(`(async () => {
@@ -8459,19 +8478,60 @@ async function run() {
       bkButtons.some((b) => /Add to Backups/.test(b)) && bkButtons.some((b) => /Extract \d+ Presets/.test(b)),
       JSON.stringify(bkButtons));
 
-    // C5. Send to Pedal: reconnect demo pedal -> open Library -> Send to Pedal opens confirmation dialog & applies unsaved live edits ONLY (zero type-3 Save packets!)
+    // C5. Send to Pedal: reconnect demo pedal -> verify Grid Send button live-sync (P2-6), delayed lookup pin abort (P1-1),
+    //     no persistent cab-mic checkbox (P1-1), loudness warning, and ZERO type-3 Save wire frames (P2-8)!
+    await click('[data-fk="lib-view-grid"]');
+    await waitFor('document.querySelector(\'[data-fk="lib-card-send-btn"][data-id="' + seedRes.id + '"]\')?.disabled === true', 3000);
     await js('__demo.start(); 0');
     await waitFor(BOOTED);
     await settle();
+    await waitFor('document.querySelector(\'[data-fk="lib-card-send-btn"][data-id="' + seedRes.id + '"]\')?.disabled === false', 5000);
+    const gridReconnectedEnabled = await js('document.querySelector(\'[data-fk="lib-card-send-btn"][data-id="' + seedRes.id + '"]\')?.disabled === false');
+    check('Astra P2 (6): Grid card Send button refreshes disabled state live on reconnect', gridReconnectedEnabled === true);
+
+    // Astra P1 (1) delayed lookup regression: clear selectedPresetDetail and switch presets while bridge.get() is in flight!
+    agentT.onLibraryGet = async () => {
+      await js('selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); 0');
+      await new Promise((r) => setTimeout(r, 80));
+    };
+    const delayedSendRes = await js(`(async () => {
+      __libraryUI.state.selectedPresetDetail = null;
+      const r = await __libraryUI.handleSendToPedal(${JSON.stringify(seedRes.id)});
+      return { res: r, modalOpen: !!document.querySelector('.modal-bg'), preset: state.selectedPreset, dirty: state.presetDirty };
+    })()`);
+    check('Astra P1 (1): Send to Pedal pins target BEFORE library lookup and aborts cleanly if preset switches mid-lookup',
+      delayedSendRes.res && !delayedSendRes.res.ok && /switched to another preset/i.test(delayedSendRes.res.error || '')
+      && delayedSendRes.modalOpen === false && delayedSendRes.preset === 2 && delayedSendRes.dirty === false,
+      JSON.stringify(delayedSendRes));
+
+    // Switch back to preset 1 and test full Send to Pedal with raw wire-frame capture!
+    await js('selectPreset(1).then(() => __demo.load(1)); NanoLive.presetKnown(); state.presetDirty = false; 0');
+    await settle();
+    await click('[data-fk="lib-view-list"]');
+    await waitFor('!!document.querySelector(\'[data-fk="lib-row"][data-id="' + seedRes.id + '"]\')', 4000);
     await click('[data-fk="lib-row"][data-id="' + seedRes.id + '"]');
     await waitFor('document.querySelector(\'[data-fk="lib-send-btn"]\')?.disabled === false', 5000);
 
-    const mSend = await mark();
+    // Spy raw wire frames on state.c304.writeValueWithResponse for P2 (8) exact type-3 frame check!
+    await js(`(() => {
+      window.__phaseCRawTypes = [];
+      window.__phaseCOrigWrite = state.c304.writeValueWithResponse;
+      state.c304.writeValueWithResponse = async (bytes) => {
+        const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        if (u8.length >= 6 && u8[1] === 0xC0) {
+          const dv = new DataView(u8.buffer, u8.byteOffset + u8.byteLength - 4, 4);
+          window.__phaseCRawTypes.push(dv.getUint32(0, true));
+        }
+        return window.__phaseCOrigWrite(bytes);
+      };
+    })()`);
+
     await click('[data-fk="lib-send-btn"]');
     await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')', 5000);
     const sendModal = await js(`(() => ({
       title: document.querySelector('.modal-bg .modal h2')?.textContent || '',
       hasLoudness: !!document.querySelector('[data-fk="import-loudness"]'),
+      hasCabMicCheckbox: !!document.querySelector('[data-fk="import-apply-cab-mic"]'),
       body: document.querySelector('[data-fk="preset-import-modal"]')?.textContent || '',
     }))()`);
     await click('.modal-bg .modal .row button.primary');
@@ -8482,17 +8542,23 @@ async function run() {
       await click('.modal-bg .modal .row button.primary');
       await waitFor('!document.querySelector(".modal-bg")', 4000);
     }
-    const txSend = await txSince(mSend);
-    const afterSend = await js('({ viewTab: __nanoAgentUI.getViewTab(), dirty: state.presetDirty, ampLevel: state.amp.level })');
-    const sentSaveFrame = txSend.some((t) => /Save preset|TX Save\b/i.test(t));
-    check('Phase C Send to Pedal opens shared confirmation dialog (with loudness warning) and applies unsaved live edits ONLY (zero Save packets)',
+    const afterSend = await js(`(() => {
+      const types = (window.__phaseCRawTypes || []).slice();
+      if (window.__phaseCOrigWrite) { state.c304.writeValueWithResponse = window.__phaseCOrigWrite; delete window.__phaseCOrigWrite; }
+      delete window.__phaseCRawTypes;
+      return { viewTab: __nanoAgentUI.getViewTab(), dirty: state.presetDirty, ampLevel: state.amp.level, wireTypes: types };
+    })()`);
+    const sentType3SaveWireFrame = afterSend.wireTypes.includes(3);
+    check('Phase C Send to Pedal + Astra P1 (1) / P2 (8): shared confirmation dialog (loudness warning, NO persistent cab-mic checkbox) applies unsaved live edits ONLY with ZERO type-3 wire frames',
       /Nothing is saved on the pedal until you click Save/i.test(sendModal.body)
       && sendModal.hasLoudness === true
+      && sendModal.hasCabMicCheckbox === false
       && afterSend.viewTab === 'editor'
       && afterSend.dirty === true
       && afterSend.ampLevel === 242
-      && sentSaveFrame === false,
-      JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness }, afterSend, sentSaveFrame }));
+      && afterSend.wireTypes.length > 0
+      && sentType3SaveWireFrame === false,
+      JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness, hasCabMicCheckbox: sendModal.hasCabMicCheckbox }, afterSend, sentType3SaveWireFrame }));
 
     // Discard unsaved live edits cleanly before exit
     await js('__nanoAgentUI.discardNow()');

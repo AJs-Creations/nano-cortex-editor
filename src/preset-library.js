@@ -36,6 +36,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const NanoPresetFormat = require('../pro/preset-format');
+const { checkWav } = require('./cloud-ir');
 const { loadFormat, hasDotSegment, checkSafePath, PRESET_EXT, MAX_PRESET_BYTES } = require('./preset-files');
 
 const LIBRARY_FOLDER_NAME = 'Nano Cortex Library';
@@ -176,6 +177,7 @@ function sanitizePresetSlotNum(v) {
 const VALID_MANIFEST_STATES = new Set(['in_progress', 'complete', 'partial', 'cancelled', 'interrupted', 'failed']);
 
 // Strict validation for an existing manifest.json read from disk: never default missing fields to in_progress!
+// Also rejects any malformed backupSha256 (must be null/undefined or exact 64 lowercase hex).
 function isValidExistingManifestShape(parsed, expectedBackupId) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   if (parsed.schemaVersion !== MANIFEST_SCHEMA_VERSION) return false;
@@ -184,6 +186,9 @@ function isValidExistingManifestShape(parsed, expectedBackupId) {
   if (typeof parsed.inProgress !== 'boolean') return false;
   if (parsed.state === 'in_progress' && parsed.inProgress !== true) return false;
   if (parsed.state !== 'in_progress' && parsed.inProgress !== false) return false;
+  if (parsed.backupSha256 !== undefined && parsed.backupSha256 !== null) {
+    if (typeof parsed.backupSha256 !== 'string' || !SHA256_RE.test(parsed.backupSha256)) return false;
+  }
   return true;
 }
 
@@ -315,11 +320,33 @@ function isAllowedLibraryFilename(kind, filename) {
   return false;
 }
 
+function validateIrWavBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return { ok: false, error: 'IR file is not a valid RIFF/WAVE (.wav) file.' };
+  if (buf.length > MAX_WAV_BYTES) return { ok: false, error: 'IR WAV file exceeds the 16 MB limit.' };
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    return { ok: false, error: 'IR file is not a valid RIFF/WAVE (.wav) file.' };
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 36 || 8 + riffSize > buf.length || buf.length - (8 + riffSize) > 1) {
+    return { ok: false, error: 'IR WAV header size does not match file length.' };
+  }
+  const riffEnd = 8 + riffSize;
+  const bounded = buf.subarray(0, riffEnd);
+  let info;
+  try {
+    info = checkWav(bounded);
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'IR WAV chunk validation failed.' };
+  }
+  const frameBytes = info.channels * (info.bits / 8);
+  if (!frameBytes || (info.dataBytes % frameBytes) !== 0) {
+    return { ok: false, error: 'IR WAV audio data is not aligned to whole sample frames.' };
+  }
+  return { ok: true, info };
+}
+
 function isValidRiffWave(buf) {
-  return Buffer.isBuffer(buf)
-    && buf.length >= 12
-    && buf.toString('ascii', 0, 4) === 'RIFF'
-    && buf.toString('ascii', 8, 12) === 'WAVE';
+  return validateIrWavBuffer(buf).ok;
 }
 
 function normalizeGuardKey(key) {
@@ -1125,6 +1152,10 @@ function createPresetLibrary({
             backupBytes = bst.size;
           }
         } catch { /* no backup file yet */ }
+        if (hasBackupFile && manifest && manifest.state !== 'in_progress' && !manifest.backupSha256) {
+          manifest = null;
+          manifestInvalid = true;
+        }
         out.push({ backupId: name, relDir: 'backups/' + name, hasBackupFile, backupBytes, manifest, manifestInvalid });
       }
       return { ok: true, backups: out };
@@ -1180,6 +1211,12 @@ function createPresetLibrary({
 
       const bRd = await readBoundedRegularFile(path.join(backupDir, BACKUP_FILENAME), MAX_BACKUP_BYTES);
       if (!bRd.ok) return bRd;
+
+      if (manifest && manifest.state !== 'in_progress' && !manifest.backupSha256) {
+        manifest = null;
+        manifestInvalid = true;
+        manifestError = 'Backup manifest.json is missing a valid backupSha256 digest; integrity cannot be verified.';
+      }
 
       if (manifest && manifest.backupSha256) {
         const actualSha256 = crypto.createHash('sha256').update(bRd.bytes).digest('hex');
@@ -2142,9 +2179,8 @@ function createPresetLibrary({
   }
 
   async function cacheVerifiedIrWavLocked(rootDir, wavBytes, expectedMd5) {
-    if (!Buffer.isBuffer(wavBytes) || wavBytes.length === 0) return { ok: false, error: 'IR WAV file is empty.' };
-    if (wavBytes.length > MAX_WAV_BYTES) return { ok: false, error: 'IR WAV file exceeds the 16 MB limit.' };
-    if (!isValidRiffWave(wavBytes)) return { ok: false, error: 'IR file is not a valid RIFF/WAVE (.wav) file.' };
+    const wavCheck = validateIrWavBuffer(wavBytes);
+    if (!wavCheck.ok) return wavCheck;
     const actualMd5 = crypto.createHash('md5').update(wavBytes).digest('hex');
     if (expectedMd5 && actualMd5 !== String(expectedMd5).toLowerCase()) {
       return { ok: false, error: 'IR WAV MD5 mismatch (expected ' + String(expectedMd5).toLowerCase() + ', got ' + actualMd5 + ').' };
@@ -2154,7 +2190,7 @@ function createPresetLibrary({
     if (safeErr) return { ok: false, error: safeErr };
     try {
       const existing = await readBoundedRegularFile(targetPath, MAX_WAV_BYTES);
-      if (existing.ok && crypto.createHash('md5').update(existing.bytes).digest('hex') === actualMd5) {
+      if (existing.ok && crypto.createHash('md5').update(existing.bytes).digest('hex') === actualMd5 && validateIrWavBuffer(existing.bytes).ok) {
         return { ok: true, md5: actualMd5, existed: true };
       }
     } catch { /* write fresh */ }
@@ -2499,6 +2535,18 @@ function createPresetLibrary({
     };
   }
 
+  function requireVerifiedBackupManifest(got) {
+    if (!got || !got.ok) return got || { ok: false, error: 'Could not read backup.' };
+    if (got.manifestInvalid || !got.manifest) {
+      return {
+        ok: false,
+        manifestInvalid: true,
+        error: 'Refused: backup manifest is missing or invalid (' + (got.manifestError || 'integrity cannot be verified') + ').',
+      };
+    }
+    return null;
+  }
+
   async function extractBackupPreset(arg = {}) {
     const backupId = arg && arg.backupId;
     const presetNumber = Number(arg && arg.presetNumber);
@@ -2507,11 +2555,21 @@ function createPresetLibrary({
       return { ok: false, error: 'presetNumber must be an integer between 1 and 64.' };
     }
     const got = await backupGet({ backupId });
-    if (!got.ok) return got;
+    const manifestErr = requireVerifiedBackupManifest(got);
+    if (manifestErr) return manifestErr;
     const slot = (got.backup.presets || []).find((p) => p && p.number === presetNumber);
     if (!slot || !slot.preset) return { ok: false, error: 'Preset ' + presetNumber + ' in backup ' + backupId + ' is empty or unavailable.' };
     const presetDoc = wrapBackupSlotAsPresetDoc(got.backup, slot);
     return save({ preset: presetDoc, folder: arg.folder });
+  }
+
+  async function extractBackupAll(arg = {}) {
+    const backupId = arg && arg.backupId;
+    if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
+    const got = await backupGet({ backupId });
+    const manifestErr = requireVerifiedBackupManifest(got);
+    if (manifestErr) return manifestErr;
+    return importBackup({ backup: got.backup, mode: 'extract-presets', folder: arg.folder });
   }
 
   // Called ONLY by main process after showing a native Save dialog (renderer never passes targetPath!).
@@ -2541,6 +2599,7 @@ function createPresetLibrary({
       let irWavFile = null;
       let irWavBytes = null;
       let irDstPath = null;
+      let irAlreadyIdentical = false;
 
       if (includeIrWav === true) {
         if (!entry.irMd5 || !MD5_RE.test(String(entry.irMd5).toLowerCase())) {
@@ -2550,7 +2609,8 @@ function createPresetLibrary({
         const cachedWavPath = path.join(loaded.rootDir, 'irs', md5 + '.wav');
         const wavRd = await readBoundedRegularFile(cachedWavPath, MAX_WAV_BYTES);
         if (!wavRd.ok) return { ok: false, error: 'Could not read cached IR WAV: ' + wavRd.error };
-        if (!isValidRiffWave(wavRd.bytes)) return { ok: false, error: 'Cached IR WAV is not a valid RIFF/WAVE file.' };
+        const wavValid = validateIrWavBuffer(wavRd.bytes);
+        if (!wavValid.ok) return wavValid;
         const actualMd5 = crypto.createHash('md5').update(wavRd.bytes).digest('hex');
         if (actualMd5 !== md5) return { ok: false, error: 'Cached IR WAV failed MD5 verification.' };
 
@@ -2559,15 +2619,47 @@ function createPresetLibrary({
         const irsDirErr = await checkSafeDir(irsDir, { allowMissing: true });
         if (irsDirErr) return { ok: false, error: 'Refused to write IR WAV into unsafe folder: ' + irsDirErr };
 
-        const wavName = sanitizeWavFilename((doc.preset.cab && doc.preset.cab.name) || entry.name);
-        irDstPath = path.join(irsDir, wavName);
-        const irDstErr = await checkSafePath(irDstPath, { allowMissingTarget: true });
-        if (irDstErr) return { ok: false, error: irDstErr };
+        const baseWavName = sanitizeWavFilename((doc.preset.cab && doc.preset.cab.name) || entry.name);
+        const stem = baseWavName.replace(/\.wav$/i, '');
+        const candidates = [baseWavName, stem + '-' + md5.slice(0, 8) + '.wav'];
+        let chosenName = null;
+        let chosenPath = null;
+        for (const candName of candidates) {
+          const candPath = path.join(irsDir, candName);
+          const candErr = await checkSafePath(candPath, { allowMissingTarget: true });
+          if (candErr) return { ok: false, error: candErr };
+          try {
+            const st = await fs.promises.lstat(candPath);
+            if (st.isSymbolicLink() || !st.isFile()) {
+              return { ok: false, error: 'Refused to use a symbolic link or non-regular file at irs/' + candName + '.' };
+            }
+            const existingRd = await readBoundedRegularFile(candPath, MAX_WAV_BYTES);
+            if (existingRd.ok && crypto.createHash('md5').update(existingRd.bytes).digest('hex') === md5) {
+              chosenName = candName;
+              chosenPath = candPath;
+              irAlreadyIdentical = true;
+              break;
+            }
+            // Different content exists at this filename: try collision-free suffix rather than overwriting!
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              chosenName = candName;
+              chosenPath = candPath;
+              irAlreadyIdentical = false;
+              break;
+            }
+            return { ok: false, error: 'Could not inspect export IR path: ' + err.message };
+          }
+        }
+        if (!chosenName || !chosenPath) {
+          return { ok: false, error: 'Could not export IR WAV without overwriting an existing different file in irs/.' };
+        }
 
-        doc.preset.cab.wav = { file: 'irs/' + wavName, md5 };
+        doc.preset.cab.wav = { file: 'irs/' + chosenName, md5 };
+        irDstPath = chosenPath;
         irWavBytes = wavRd.bytes;
         includedIrWav = true;
-        irWavFile = 'irs/' + wavName;
+        irWavFile = 'irs/' + chosenName;
       }
 
       const json = JSON.stringify(doc, null, 2) + '\n';
@@ -2578,19 +2670,24 @@ function createPresetLibrary({
         return { ok: false, error: 'Export self-check failed: ' + recheck.errors.map((e) => e.message).join(' ') };
       }
 
+      let wroteNewWav = false;
       try {
         await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-        if (includedIrWav && irDstPath && irWavBytes) {
+        if (includedIrWav && irDstPath && irWavBytes && !irAlreadyIdentical) {
           await fs.promises.mkdir(path.dirname(irDstPath), { recursive: true });
-          const wavWr = await writeAtomicFile(irDstPath, irWavBytes, { noOverwrite: false });
+          const wavWr = await writeAtomicFile(irDstPath, irWavBytes, { noOverwrite: true });
           if (!wavWr.ok) return wavWr;
+          wroteNewWav = true;
         }
       } catch (err) {
         return { ok: false, error: 'Could not prepare export folder: ' + err.message };
       }
 
       const wr = await writeAtomicFile(targetPath, outBuf, { noOverwrite: false });
-      if (!wr.ok) return wr;
+      if (!wr.ok) {
+        if (wroteNewWav && irDstPath) await fs.promises.unlink(irDstPath).catch(() => {});
+        return wr;
+      }
       log('Exported library preset ' + library_id + ' to ' + path.basename(targetPath) + (includedIrWav ? ' (with ' + irWavFile + ')' : ''));
       return { ok: true, name: path.basename(targetPath), includedIrWav, irWavFile };
     });
@@ -2599,7 +2696,8 @@ function createPresetLibrary({
   // Exports backup.nano-backup.json ONLY (never manifest.json!). Called ONLY by main process after native Save dialog.
   async function exportBackupToPath({ backupId, targetPath }) {
     const got = await backupGet({ backupId });
-    if (!got.ok) return got;
+    const manifestErr = requireVerifiedBackupManifest(got);
+    if (manifestErr) return manifestErr;
     const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
     if (pathErr) return { ok: false, error: pathErr };
     const buf = Buffer.from(JSON.stringify(got.backup, null, 2) + '\n', 'utf8');
@@ -2677,6 +2775,7 @@ function createPresetLibrary({
     if (op === 'import-payloads') return importPayloads(arg);
     if (op === 'import-backup') return importBackup(arg);
     if (op === 'extract-backup-preset') return extractBackupPreset(arg);
+    if (op === 'extract-backup-all') return extractBackupAll(arg);
     if (op === 'info') return info();
     if (op === 'backup-create') return backupCreate(arg);
     if (op === 'backup-save') return backupSave(arg);
@@ -2703,6 +2802,7 @@ function createPresetLibrary({
     importPayloads,
     importBackup,
     extractBackupPreset,
+    extractBackupAll,
     exportPresetToPath,
     exportBackupToPath,
     importFromDiskPaths,
@@ -2728,6 +2828,7 @@ module.exports = {
   formatBackupId,
   isAllowedLibraryFilename,
   isValidRiffWave,
+  validateIrWavBuffer,
   checkNoCaptureOrPrivacyViolation,
   stripRawFromPreset,
   summarizePreset,
