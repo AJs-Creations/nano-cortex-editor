@@ -135,6 +135,32 @@
     return UUID_RE.test(s) ? s : null;
   }
 
+  function stripRawFromPreset(doc) {
+    const clone = structuredClone(doc);
+    const p = clone && clone.preset;
+    if (!p || typeof p !== 'object') return clone;
+    const dropRaw = (obj) => {
+      if (obj && typeof obj === 'object' && obj.value !== undefined && obj.value !== null && 'raw' in obj) delete obj.raw;
+    };
+    if (p.gate) dropRaw(p.gate.reduction);
+    if (p.amp) for (const k of AMP_KEYS) dropRaw(p.amp[k]);
+    if (p.capture) dropRaw(p.capture.volume);
+    if (p.cab) {
+      dropRaw(p.cab.level);
+      dropRaw(p.cab.highPass);
+      dropRaw(p.cab.lowPass);
+    }
+    if (p.effects) {
+      for (const slot of SLOTS) {
+        const fx = p.effects[slot];
+        if (fx && fx.params && typeof fx.params === 'object') {
+          for (const v of Object.values(fx.params)) dropRaw(v);
+        }
+      }
+    }
+    return clone;
+  }
+
   // ------------------------------------------------------------------ 1. export (serialize current preset)
   // Builds a valid nano-preset JSON string from the current editor/pedal state and validates it with `checker`.
   // Refuses lossy export when required gate, cab tone, or tempo values are unknown rather than inventing defaults.
@@ -154,6 +180,10 @@
     appVersion = null,
     exportedAt = null,
     isDemo = false,
+    includeRaw = true,
+    includeExpression = true,
+    allowPartial = false,
+    meta = null,
     effects,
     checker,
     captureCloudIdFn = null,
@@ -277,8 +307,9 @@
       lowPass: { value: clamp(Math.round(cabFilterRawToHz(lpRaw, 1000, 20000)), 1000, 20000), unit: 'Hz', raw: lpRaw },
     };
 
-    // Effects (pre1..post3) — never query off effects; mark unread when params were not read/known
+    // Effects (pre1..post3) — never query off effects; never silently drop undecodable effects or mislabel active unread FX as off.
     const effectsOut = {};
+    let hasPartialUnread = false;
     for (const slot of SLOTS) {
       const b = state.blocks && state.blocks[slot];
       if (!b || (b.model === 'None' && !b.unknownId)) {
@@ -288,11 +319,14 @@
       if (b.unknownId) {
         const id = decodeVarintHex(b.unknownId);
         if (!id) {
-          effectsOut[slot] = null;
-          notices.push(slot + ': unknown effect id could not be decoded and was left empty.');
-          continue;
+          return { ok: false, error: 'Cannot export: effect in ' + slot + ' has an undecodable effect id (“' + String(b.unknownId) + '”).' };
         }
-        effectsOut[slot] = { model: null, id, on: Boolean(b.on), unread: true };
+        const isOn = Boolean(b.on);
+        effectsOut[slot] = { model: null, id, on: isOn, unread: true };
+        if (isOn) {
+          hasPartialUnread = true;
+          notices.push('Unknown newer-firmware effect (id ' + id + ') in ' + slot + ' is active (on) and its values could not be read (partial).');
+        }
         continue;
       }
       const def = byName.get(String(b.model || '').toLowerCase());
@@ -305,7 +339,19 @@
         || (b.importedModel === b.model && b.importedPreset === presetNumber)
       );
       if (!paramsKnown) {
-        effectsOut[slot] = { model: def.name, id: def.id, on: Boolean(b.on), unread: true };
+        if (b.on) {
+          if (!allowPartial) {
+            return {
+              ok: false,
+              error: 'Cannot export: active effect “' + def.name + '” (' + slot + ') is switched on, but its parameter values have not been read from the pedal yet. Refresh the pedal state and try again.',
+            };
+          }
+          hasPartialUnread = true;
+          effectsOut[slot] = { model: def.name, id: def.id, on: true, unread: true };
+          notices.push(def.name + ' (' + slot + ') is active (on), but its values were not read from the pedal; exported as unread (partial).');
+          continue;
+        }
+        effectsOut[slot] = { model: def.name, id: def.id, on: false, unread: true };
         notices.push(def.name + ' (' + slot + ') is switched off and its values were not read from the pedal; exported as unread.');
         continue;
       }
@@ -325,9 +371,9 @@
       effectsOut[slot] = { model: def.name, id: def.id, on: Boolean(b.on), params: paramsOut };
     }
 
-    // Expression assignments (included only when loaded for this preset)
+    // Expression assignments (included only when requested and loaded for this preset)
     let expression = null;
-    if (state.exp && state.exp.loaded && state.exp.preset === presetNumber) {
+    if (includeExpression && state.exp && state.exp.loaded && state.exp.preset === presetNumber) {
       const sweeps = {};
       for (const [coreKey, fmtKey] of SWEEP_KEYS) {
         const r = state.exp.ranges && state.exp.ranges[coreKey];
@@ -353,8 +399,15 @@
       expression = { sweeps, switches };
     }
 
+    const metaOut = meta && typeof meta === 'object' ? (() => {
+      const m = {};
+      if (typeof meta.author === 'string' && meta.author.trim()) m.author = meta.author.trim();
+      if (typeof meta.description === 'string' && meta.description.trim()) m.description = meta.description.trim();
+      return Object.keys(m).length ? m : null;
+    })() : null;
+
     const iso = (exportedAt instanceof Date ? exportedAt : new Date(exportedAt || Date.now())).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const data = {
+    let data = {
       format: 'nano-preset',
       formatVersion: version,
       origin: {
@@ -374,9 +427,14 @@
         ...(expression !== null ? { expression } : {}),
         incomplete: ['irPhase', 'usbMidiOut'],
       },
+      ...(metaOut ? { meta: metaOut } : {}),
     };
 
+    if (!includeRaw) data = stripRawFromPreset(data);
+
+    const unreadSlots = SLOTS.filter((slot) => Boolean(effectsOut[slot] && effectsOut[slot].unread));
     const json = JSON.stringify(data, null, 2) + '\n';
+    let warnings = [];
     if (checker) {
       const checked = checker.check(json);
       if (!checked.ok) {
@@ -386,8 +444,10 @@
           errors: checked.errors,
         };
       }
+      warnings = checked.warnings || [];
     }
-    return { ok: true, data, json, suggestedName: rawName, notices };
+    const backupStatus = hasPartialUnread || expression === null || (cabOn && isFactoryCab && !(micName && micPos)) ? 'partial' : 'ok';
+    return { ok: true, data, json, suggestedName: rawName, notices, unreadSlots, warnings, backupStatus };
   }
 
   // ------------------------------------------------------------------ 2. validate imported file
@@ -712,10 +772,12 @@
   //   missingCapture: 'keep' | 'bypass' (default 'keep')
   //   missingCab: 'keep' | 'bypass' (default 'keep')
   //   applyCabMic: boolean (default FALSE — live-edit import never silently mutates a persistent shared cab slot!)
+  //   applyExpression: boolean (default true for direct file import; MCP import_preset passes false by default)
   async function applyImportPlan({ plan, options = {}, env }) {
     const missingCapture = options.missingCapture || 'keep';
     const missingCab = options.missingCab || 'keep';
     const applyCabMic = Boolean(options.applyCabMic);
+    const applyExpression = options.applyExpression !== undefined ? Boolean(options.applyExpression) : true;
     const applied = [];
     const skipped = [...(plan.skipped || [])];
     const failed = [];
@@ -920,7 +982,11 @@
 
     // Expression
     if (plan.expression && plan.expression.action === 'apply') {
-      addStep('Expression assignments', () => env.setExpression(plan.expression));
+      if (applyExpression) {
+        addStep('Expression assignments', () => env.setExpression(plan.expression));
+      } else {
+        skipped.push('Expression assignments were not applied (apply_expression is off).');
+      }
     }
 
     env.setFileBusy(true);
@@ -960,7 +1026,7 @@
     // Wait for fresh read-back replies from the pedal and verify every part
     const expectOnFxSlots = SLOTS.filter((s) => plan.effects[s] && plan.effects[s].action === 'apply' && plan.effects[s].on && !plan.effects[s].unread);
     const rb = await env.readBack({
-      expression: Boolean(plan.expression && plan.expression.action === 'apply'),
+      expression: Boolean(applyExpression && plan.expression && plan.expression.action === 'apply'),
       expectCabTone: Boolean(appliedCab && plan.cab.on && cabSlotSucceeded),
       expectOnFxSlots,
     });
@@ -972,9 +1038,27 @@
       return { ok: false, aborted: lockAfterRead, message: msg, applied, remaining: [], skipped, failed, diffs: [], persistentChanges };
     }
 
-    const diffs = rb && rb.ok && rb.actual
-      ? compareReadBack({ plan, options: { missingCapture, missingCab, applyCabMic }, actual: rb.actual, appliedCapture, appliedCab, appliedCabMic })
+    const readBackOk = Boolean(rb && rb.ok && rb.actual);
+    const diffs = readBackOk
+      ? compareReadBack({ plan, options: { missingCapture, missingCab, applyCabMic, applyExpression }, actual: rb.actual, appliedCapture, appliedCab, appliedCabMic })
       : ['Could not read back a fresh state reply from the pedal to verify the imported preset.'];
+
+    const totalFailure = applied.length === 0 && failed.length > 0;
+    if (totalFailure) {
+      return {
+        ok: false,
+        totalFailure: true,
+        error: 'Every preset write failed on the pedal (' + failed.length + ' failed), so the preset was not applied.',
+        presetName: plan.preset.name,
+        applied,
+        skipped,
+        failed,
+        diffs,
+        readBackOk,
+        verified: false,
+        persistentChanges,
+      };
+    }
 
     if (applied.length > 0 && env.markUnsaved) env.markUnsaved();
 
@@ -985,6 +1069,8 @@
       skipped,
       failed,
       diffs,
+      readBackOk,
+      verified: Boolean(readBackOk && failed.length === 0 && diffs.length === 0),
       persistentChanges,
     };
   }
@@ -1126,7 +1212,7 @@
     }
 
     // Expression (require fresh expression reply when expression was imported!)
-    if (plan.expression && plan.expression.action === 'apply') {
+    if (options.applyExpression !== false && plan.expression && plan.expression.action === 'apply') {
       if (!actual.expression || !actual.expression.fresh) {
         diffs.push('Expression assignments could not be verified (no fresh reply from the pedal).');
       } else {
@@ -1177,6 +1263,7 @@
     cabFilterRawToHz,
     paramValueToRaw,
     shownParam,
+    stripRawFromPreset,
     serializePreset,
     validatePresetFile,
     planImport,
