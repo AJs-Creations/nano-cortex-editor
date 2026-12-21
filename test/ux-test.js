@@ -254,9 +254,17 @@ function setUpAgent() {
     formatDir: path.join(__dirname, '..', 'format'),
     log: (line) => agentT.log.push('[preset-library] ' + line),
   });
-  ipcMain.handle('preset-library', (e, op, arg) => (wc && !wc.isDestroyed() && e.sender === wc
-    ? agentT.library.handle(String(op), arg && typeof arg === 'object' ? arg : {})
-    : { ok: false, error: 'Not allowed.' }));
+  agentT.onLibraryGet = null;
+  ipcMain.handle('preset-library', async (e, op, arg) => {
+    if (!(wc && !wc.isDestroyed() && e.sender === wc)) return { ok: false, error: 'Not allowed.' };
+    const r = await agentT.library.handle(String(op), arg && typeof arg === 'object' ? arg : {});
+    if (op === 'get' && agentT.onLibraryGet) {
+      const fn = agentT.onLibraryGet;
+      agentT.onLibraryGet = null;
+      await fn(arg, r);
+    }
+    return r;
+  });
   agentT.shell = createAgentShell({
     ipcMain, getPage: () => wc, env: agentT.env, version: require('../package.json').version, setup: agentT.setup,
     store: { get: () => agentT.on, set: (v) => { agentT.on = v; } },
@@ -6889,7 +6897,7 @@ async function run() {
       const impOk = await impPend;
       const impTx = await txSince(n0);
       check('MCP import_preset shows loudness notice, applies unsaved live edits only (0 Save, 0 cabMic, 0 exp-save, 0 off-FX reads)',
-        hasLoudNotice && !impOk.isError && impOk.data.applied === true && impOk.data.unsaved === true && impOk.data.number === 3
+        hasLoudNotice && !impOk.isError && impOk.data.applied === true && impOk.data.verified === true && impOk.data.unsaved === true && impOk.data.number === 3
         && (await js('state.presetDirty')) === true
         && !impTx.some((t) => /^TX (Save preset|Store preset|save preset)/i.test(t))
         && !impTx.some((t) => /Cab mic\/position/.test(t))
@@ -6898,6 +6906,37 @@ async function run() {
         JSON.stringify({ hasLoudNotice, impOk: impOk.data || impOk.text, badFx: await js('__demo.fx.bad') }));
       await mc.call('discard_edits');
       await waitFor('!state.presetDirty');
+
+      // 4d. Finding 8: preset switch DURING async library_id lookup aborts cleanly without re-pinning to the new preset!
+      {
+        A.onLibraryGet = async () => {
+          // Simulate pedal switching from preset 3 to preset 4 while library_id IPC lookup is in flight!
+          await js('NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); 0');
+        };
+        const impMidLookup = await mc.call('import_preset', { library_id: save1.data.id }, 60000);
+        A.onLibraryGet = null;
+        await js('__demo.load(3); state.selectedPreset = 3; NanoLive.presetKnown(); render(); 0');
+        await settle();
+        check('Finding 8: preset switch during async library_id lookup aborts import_preset without opening dialog or re-pinning',
+          impMidLookup.isError && /switched to another preset/i.test(impMidLookup.text)
+          && !(await js('!!document.querySelector(\'[data-fk="agent-import-modal"]\')')),
+          impMidLookup.text);
+      }
+
+      // 4e. Finding 9: absent read-back verification in import_preset refuses instead of falsely returning applied:true!
+      {
+        await js('__demo.hooks.dropStateReads = true; 0');
+        impPend = mc.call('import_preset', { library_id: save1.data.id }, 60000);
+        await waitFor('!!document.querySelector(\'[data-fk="agent-import-modal"]\')');
+        await click(modalButton('ok'));
+        const impNoRb = await impPend;
+        await js('__demo.hooks.dropStateReads = false; 0');
+        check('Finding 9: import_preset with absent read-back verification refuses honestly (never reports applied:true)',
+          impNoRb.isError && /Could not verify|no fresh read-back/i.test(impNoRb.text),
+          impNoRb.text);
+        await mc.call('discard_edits');
+        await waitFor('!state.presetDirty');
+      }
 
       // 5. Offline allowlist (disconnected pedal): inspect + 4 library tools succeed; pedal-required tools refuse with errors.notConnected
       await js('__demo.stop()');

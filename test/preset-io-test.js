@@ -13,7 +13,7 @@ const IO = require('../pro/preset-io');
 const { createPresetFiles, sanitizePresetFilename, loadFormat, MAX_PRESET_BYTES } = require('../src/preset-files');
 const {
   createPresetLibrary, defaultLibraryDir, isAllowedLibraryFilename, isValidRiffWave,
-  checkNoCaptureOrPrivacyViolation, ID_RE,
+  checkNoCaptureOrPrivacyViolation, writeAtomicFile, ID_RE,
 } = require('../src/preset-library');
 const { captureCloudId } = require('../pro/capture-text');
 
@@ -769,7 +769,7 @@ async function run() {
     const withCaptureBlob = structuredClone(baseDoc);
     withCaptureBlob.preset.capture.cns = 'AAAA';
     const withWeights = structuredClone(baseDoc);
-    withWeights['x-weights'] = Array.from({ length: 100 }, (_, i) => i * 0.01);
+    withWeights['x-blob-floats'] = Array.from({ length: 100 }, (_, i) => i * 0.01);
     const withSerial = structuredClone(baseDoc);
     withSerial.origin.serialNumber = 'NP00AM279';
     check('capture payload, raw weight array, and serial number privacy guards reject forbidden JSON',
@@ -866,12 +866,215 @@ async function run() {
         && !gBadId.ok && /library_id/i.test(gBadId.error),
         { lTotal: lName.total, qTag: qTag.total, qFolder: qFolder.total, qFav: qFav.total, qSrc: qSrc.total, qText: qText.total });
 
-      // Resilience: corrupted index.json rebuilds from presets/
-      fs.writeFileSync(path.join(libRoot, 'index.json'), '{ corrupted json');
+      // Resilience: corrupted index.json preserves original as index.json.corrupt-* before rebuilding from presets/
+      const corruptPayload = '{ corrupted json payload';
+      fs.writeFileSync(path.join(libRoot, 'index.json'), corruptPayload);
       const rebuilt = await lib.list();
-      check('corrupted index.json is rebuilt transparently from presets/ without losing preset files',
-        rebuilt.ok && rebuilt.total === 3 && rebuilt.presets.some((p) => p.id === s1.id),
-        rebuilt);
+      const corruptBackups = fs.readdirSync(libRoot).filter((f) => f.startsWith('index.json.corrupt-'));
+      check('corrupted index.json is preserved as index.json.corrupt-* before rebuilding from presets/',
+        rebuilt.ok && rebuilt.total === 3 && rebuilt.presets.some((p) => p.id === s1.id)
+        && corruptBackups.length === 1
+        && fs.readFileSync(path.join(libRoot, corruptBackups[0]), 'utf8') === corruptPayload,
+        { rebuilt: rebuilt.total, corruptBackups });
+
+      // Finding 1: refuse newer schemaVersion > 1 without modifying index.json, refuse unreadable/oversized index.json, and enforce 16 MiB write cap
+      {
+        const newerRoot = path.join(tmpLib, 'newer-schema-lib');
+        fs.mkdirSync(path.join(newerRoot, 'presets'), { recursive: true });
+        const newerContent = JSON.stringify({ schemaVersion: 2, updatedAt: '2027-01-01T00:00:00Z', folders: [], entries: {} }) + '\n';
+        fs.writeFileSync(path.join(newerRoot, 'index.json'), newerContent);
+        const newerLib = createPresetLibrary({ dir: newerRoot, formatDir });
+        const newerList = await newerLib.list();
+        const newerSave = await newerLib.save({ preset: baseDoc });
+        check('Finding 1: refuses newer index.json schemaVersion > 1 without modifying index.json',
+          !newerList.ok && /schemaVersion|newer/i.test(newerList.error || '')
+          && !newerSave.ok && /schemaVersion|newer/i.test(newerSave.error || '')
+          && fs.readFileSync(path.join(newerRoot, 'index.json'), 'utf8') === newerContent,
+          { newerList, newerSave });
+
+        const bigIdxRoot = path.join(tmpLib, 'oversized-index-lib');
+        fs.mkdirSync(path.join(bigIdxRoot, 'presets'), { recursive: true });
+        fs.writeFileSync(path.join(bigIdxRoot, 'index.json'), Buffer.alloc(16 * 1024 * 1024 + 16, 0x20));
+        const bigIdxLib = createPresetLibrary({ dir: bigIdxRoot, formatDir });
+        const bigIdxRes = await bigIdxLib.list();
+        check('Finding 1: refuses oversized (>16 MiB) index.json without modifying it',
+          !bigIdxRes.ok && /16 MiB|exceeds|limit/i.test(bigIdxRes.error || '')
+          && fs.statSync(path.join(bigIdxRoot, 'index.json')).size === 16 * 1024 * 1024 + 16,
+          bigIdxRes);
+
+        const capWriteRoot = path.join(tmpLib, 'cap-write-lib');
+        const capWriteLib = createPresetLibrary({ dir: capWriteRoot, formatDir, maxIndexBytes: 200 });
+        const capWriteRes = await capWriteLib.save({ preset: baseDoc, notes: 'a'.repeat(300) });
+        check('Finding 1: enforces index byte cap before writing index.json and rolls back preset file',
+          !capWriteRes.ok && /limit|exceed/i.test(capWriteRes.error || '')
+          && (!fs.existsSync(path.join(capWriteRoot, 'presets')) || fs.readdirSync(path.join(capWriteRoot, 'presets')).length === 0),
+          capWriteRes);
+      }
+
+      // Finding 2: unreadable preset file during scan fails safely without dropping metadata from index.json
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const unreadableRoot = path.join(tmpLib, 'unreadable-scan-lib');
+        const uLib = createPresetLibrary({ dir: unreadableRoot, formatDir });
+        const uSaved = await uLib.save({ preset: baseDoc, tags: ['KeepMe'], notes: 'Important' });
+        const uIdxBefore = fs.readFileSync(path.join(unreadableRoot, 'index.json'), 'utf8');
+        const uEntryFile = JSON.parse(uIdxBefore).entries[uSaved.id].file;
+        const uFull = path.join(unreadableRoot, uEntryFile);
+        // Bump mtime slightly and make file unreadable (0o000) so sync must read it and hits EACCES
+        const now = new Date(Date.now() + 2000);
+        fs.utimesSync(uFull, now, now);
+        fs.chmodSync(uFull, 0o000);
+        const uRes = await uLib.list();
+        fs.chmodSync(uFull, 0o644);
+        check('Finding 2: unreadable preset file fails safely without rewriting index.json or dropping metadata',
+          !uRes.ok && fs.readFileSync(path.join(unreadableRoot, 'index.json'), 'utf8') === uIdxBefore,
+          uRes);
+      }
+
+      // Finding 3: two-pass exact-match priority — alphabetically earlier duplicate never steals original ID/notes
+      {
+        const dupRoot = path.join(tmpLib, 'dup-priority-lib');
+        const dupLib = createPresetLibrary({ dir: dupRoot, formatDir });
+        const orig = await dupLib.save({ preset: baseDoc, name: 'Zebra Original', tags: ['OrigTag'], notes: 'Keep on original' });
+        const idxBefore = JSON.parse(fs.readFileSync(path.join(dupRoot, 'index.json'), 'utf8'));
+        const origFile = path.join(dupRoot, idxBefore.entries[orig.id].file);
+        // Drop an identical copy whose filename sorts BEFORE zebra-original-... AND bump orig mtime so both are hashed
+        const earlyCopy = path.join(dupRoot, 'presets', 'aaa-copy-deadbeef.nano-preset.json');
+        fs.copyFileSync(origFile, earlyCopy);
+        const future = new Date(Date.now() + 2000);
+        fs.utimesSync(origFile, future, future);
+        const afterDup = await dupLib.list();
+        const gotOrig = await dupLib.get({ library_id: orig.id });
+        const idxAfter = JSON.parse(fs.readFileSync(path.join(dupRoot, 'index.json'), 'utf8'));
+        check('Finding 3: alphabetically earlier duplicate never steals original ID, tags, or notes',
+          afterDup.ok && afterDup.total === 2
+          && gotOrig.ok && gotOrig.notes === 'Keep on original' && gotOrig.tags.includes('OrigTag')
+          && idxAfter.entries[orig.id].file === idxBefore.entries[orig.id].file
+          && idxAfter.entries['p_deadbeef'] && idxAfter.entries['p_deadbeef'].notes === '',
+          { origId: orig.id, origFileAfter: idxAfter.entries[orig.id] && idxAfter.entries[orig.id].file, copyEntry: idxAfter.entries['p_deadbeef'] });
+      }
+
+      // Finding 4: shared cross-process .index.lock waits and reloads inside lock
+      {
+        const lockRoot = path.join(tmpLib, 'lock-lib');
+        const lockLib = createPresetLibrary({ dir: lockRoot, formatDir, lockTimeoutMs: 400 });
+        await lockLib.list();
+        const lockFile = path.join(lockRoot, '.index.lock');
+        fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+        const blockedRes = await lockLib.save({ preset: baseDoc, name: 'Blocked By Lock' });
+        fs.unlinkSync(lockFile);
+        const unblockedRes = await lockLib.save({ preset: baseDoc, name: 'After Lock Freed' });
+        check('Finding 4: respects shared cross-process .index.lock (fails while held, succeeds once released and cleans up lock)',
+          !blockedRes.ok && /lock/i.test(blockedRes.error || '')
+          && unblockedRes.ok && !fs.existsSync(lockFile),
+          { blockedRes, unblockedRes, lockRemains: fs.existsSync(lockFile) });
+      }
+
+      // Finding 5: reject underscore/hyphen forbidden extra fields (serial_number, capture_data, inline tags, unknown fields)
+      {
+        const withSerialUnderscore = structuredClone(baseDoc);
+        withSerialUnderscore.origin.serial_number = 'NP00AM279';
+        const withCaptureData = structuredClone(baseDoc);
+        withCaptureData.preset.capture.capture_data = 'base64blob';
+        const withInlineTags = structuredClone(baseDoc);
+        withInlineTags.tags = ['should-not-be-in-preset-json'];
+        const withExtraUnknown = structuredClone(baseDoc);
+        withExtraUnknown.preset.extra_field = 'unexpected';
+        const r1 = await lib.save({ preset: withSerialUnderscore });
+        const r2 = await lib.save({ preset: withCaptureData });
+        const r3 = await lib.save({ preset: withInlineTags });
+        const r4 = await lib.save({ preset: withExtraUnknown });
+        check('Finding 5: library save rejects serial_number, capture_data, inline tags, and arbitrary extra fields',
+          !r1.ok && !r2.ok && !r3.ok && !r4.ok,
+          { r1: r1.error, r2: r2.error, r3: r3.error, r4: r4.error });
+      }
+
+      // Finding 6: kernel-atomic no-replace preset publication never clobbers an existing file
+      {
+        const existingPath = path.join(tmpLib, 'no-replace.nano-preset.json');
+        fs.writeFileSync(existingPath, '{"keep":"original"}\n');
+        const noRepRes = await writeAtomicFile(existingPath, Buffer.from('{"overwrite":"bad"}\n'), { noOverwrite: true });
+        check('Finding 6: writeAtomicFile(noOverwrite:true) refuses to replace existing file and preserves original bytes',
+          !noRepRes.ok && noRepRes.exists === true
+          && fs.readFileSync(existingPath, 'utf8') === '{"keep":"original"}\n'
+          && fs.readdirSync(tmpLib).filter((f) => f.startsWith('.no-replace.nano-preset.json.tmp-')).length === 0,
+          noRepRes);
+      }
+
+      // Finding 7: strict untrimmed ^p_[0-9a-f]{8}$ ID validation (no whitespace, no trailing newline, no uppercase)
+      {
+        const badIds = [s1.id + '\n', ' ' + s1.id, s1.id + ' ', s1.id.toUpperCase(), 'p_1234567', 'p_123456789', 'p_zzzzzzzz'];
+        const results = await Promise.all(badIds.map((id) => lib.get({ library_id: id })));
+        check('Finding 7: library get rejects untrimmed, trailing-newline, uppercase, or wrong-length library_id values',
+          results.every((r) => !r.ok && /library_id/i.test(r.error || '')),
+          results.map((r, i) => [badIds[i], r.ok, r.error]));
+      }
+
+      // Finding 9 & 10: honest applied status (total write failure / absent read-back) and undecodable / unread active FX
+      {
+        const stUndecodable = sampleState();
+        stUndecodable.blocks.pre2 = { model: 'None', unknownId: 'ZZZ-NOT-HEX', on: true, params: [] };
+        const resUndec = IO.serializePreset({
+          formatVersion: F.VERSION, state: stUndecodable, presetNumber: 2, presetName: 'Undecodable FX',
+          activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+          gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
+        });
+        const stActiveUnread = sampleState();
+        stActiveUnread.blocks.post2 = makeBlock('Analog Delay', true, {}, { paramsLoaded: false });
+        const resActiveUnread = IO.serializePreset({
+          formatVersion: F.VERSION, state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread FX',
+          activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+          gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
+        });
+        const resActivePartial = IO.serializePreset({
+          formatVersion: F.VERSION, state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread Partial',
+          activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+          gateRaw: 128, gatePercent: 20, isDemo: false, allowPartial: true, effects, checker,
+        });
+        check('Finding 10: undecodable effect id refuses lossy export; active unread FX refuses by default and never mislabels as switched off when allowPartial:true',
+          !resUndec.ok && /undecodable/i.test(resUndec.error || '')
+          && !resActiveUnread.ok && /active|switched on/i.test(resActiveUnread.error || '')
+          && resActivePartial.ok && resActivePartial.data.preset.effects.post2.on === true && resActivePartial.data.preset.effects.post2.unread === true
+          && resActivePartial.notices.some((n) => /active/i.test(n) && !/switched off/i.test(n)),
+          { resUndec, resActiveUnread, resActivePartial: resActivePartial.ok ? resActivePartial.notices : resActivePartial.error });
+
+        // Finding 9: total write failure -> ok:false; absent read-back -> readBackOk:false, verified:false
+        const pedalStub = {
+          captureSlots: new Map([[1, 'Silver Jubilee Ch1']]), cabSlots: new Map([[1, '412 V30']]),
+          libraryFactory: [{ name: 'Silver Jubilee Ch1', hash: 'a'.repeat(64) }], libraryUser: [],
+          irFactory: [{ name: '412 V30' }], irUser: [],
+          currentCapture: { name: 'Silver Jubilee Ch1', id: 'a'.repeat(64) }, activeCaptureSlot: 1,
+          currentCab: { slot: 1, name: '412 V30', mic: 'Ribbon 160', position: 4 },
+          currentEffects: Object.fromEntries(IO.SLOTS.map((s) => [s, { model: 'None', on: false }])),
+          micsByCab: {}, tempoLocked: false, tempoRange: { min: 40, max: 240, decimals: true },
+        };
+        const p9 = IO.planImport({ preset: exp.data.preset, pedal: pedalStub, effects });
+        let markedUnsavedFail = false;
+        const failAllEnv = {
+          isLocked: () => '', setFileBusy: () => {},
+          setGate: async () => false, setAmp: async () => false,
+          setCaptureSlot: async () => false, setCaptureVolume: async () => false,
+          setCabSlot: async () => false, confirmCabSlot: async () => false, setCabMic: async () => false, setCabTone: async () => false,
+          getBlockOn: () => false, setBlockOn: async () => false, clearBlock: async () => false, setBlockModel: async () => false, setBlockParam: async () => false,
+          markBlockParamsKnown: () => {}, setTempo: async () => false, setExpression: async () => false,
+          readBack: async () => ({ ok: false, actual: null }),
+          markUnsaved: () => { markedUnsavedFail = true; },
+        };
+        const rTotalFail = await IO.applyImportPlan({ plan: p9, options: { applyExpression: false }, env: failAllEnv });
+        const totalFailMarked = markedUnsavedFail;
+        const noReadBackEnv = {
+          ...failAllEnv,
+          setGate: async () => true, setAmp: async () => true, setCaptureSlot: async () => true, setCaptureVolume: async () => true,
+          setCabSlot: async () => true, setCabTone: async () => true, setBlockOn: async () => true, clearBlock: async () => true,
+          setBlockModel: async () => true, setBlockParam: async () => true, setTempo: async () => true,
+          readBack: async () => ({ ok: false, actual: null }),
+          markUnsaved: () => {},
+        };
+        const rNoRb = await IO.applyImportPlan({ plan: p9, options: { applyExpression: false }, env: noReadBackEnv });
+        check('Finding 9: total write failure returns ok:false (never marks unsaved); absent read-back reports readBackOk:false and verified:false',
+          !rTotalFail.ok && !totalFailMarked && rTotalFail.failed.length > 0 && rTotalFail.applied.length === 0
+          && rNoRb.readBackOk === false && rNoRb.verified === false,
+          { rTotalFail: { ok: rTotalFail.ok, applied: rTotalFail.applied.length, failed: rTotalFail.failed.length, totalFailMarked }, rNoRb: { ok: rNoRb.ok, readBackOk: rNoRb.readBackOk, verified: rNoRb.verified } });
+      }
 
       // Security: symlink, dot-segment, and FIFO rejection
       const dotLib = createPresetLibrary({ dir: tmpLib + path.sep + '..' + path.sep + 'escape', formatDir });

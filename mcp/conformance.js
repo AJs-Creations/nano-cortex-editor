@@ -127,10 +127,25 @@ function hasRef(node) {
     && ['export_current_preset', 'inspect_preset', 'import_preset', 'list_library_presets', 'get_library_preset', 'search_library_presets', 'save_preset_to_library'].every((n) => listed.some((t) => t.name === n)),
     { contractVersion: CONTRACT.contractVersion, count: listed.length });
   const getLib = listed.find((t) => t.name === 'get_library_preset');
+  const inspPreset = listed.find((t) => t.name === 'inspect_preset');
   const impPreset = listed.find((t) => t.name === 'import_preset');
   const saveLib = listed.find((t) => t.name === 'save_preset_to_library');
-  check('preset/library tool schemas inline libraryId and carry expected annotations',
-    getLib && getLib.inputSchema.properties && getLib.inputSchema.properties.library_id && getLib.inputSchema.properties.library_id.pattern === CONTRACT.$defs.libraryId.pattern
+  const libIdOk = (schema) => {
+    if (!schema || schema.type !== 'string' || schema.minLength !== 10 || schema.maxLength !== 10 || schema.pattern !== '^p_[0-9a-f]{8}$') return false;
+    const re = new RegExp(schema.pattern);
+    const accept = (s) => typeof s === 'string' && s.length >= schema.minLength && s.length <= schema.maxLength && re.test(s);
+    return accept('p_0123abcd')
+      && !accept('p_0123abcd\n')
+      && !accept(' p_0123abcd')
+      && !accept('p_0123ABCD')
+      && !accept('p_0123abc')
+      && !accept('p_0123abcde')
+      && !accept('../evil');
+  };
+  check('preset/library tool schemas inline strict libraryId (^p_[0-9a-f]{8}$, len 10, rejects trailing newline) and carry expected annotations',
+    libIdOk(getLib && getLib.inputSchema.properties && getLib.inputSchema.properties.library_id)
+    && libIdOk(inspPreset && inspPreset.inputSchema.properties && inspPreset.inputSchema.properties.library_id)
+    && libIdOk(impPreset && impPreset.inputSchema.properties && impPreset.inputSchema.properties.library_id)
     && ann.export_current_preset && ann.export_current_preset.readOnlyHint === true && ann.export_current_preset.destructiveHint === false
     && ann.inspect_preset && ann.inspect_preset.readOnlyHint === true && ann.inspect_preset.destructiveHint === false
     && ann.list_library_presets && ann.list_library_presets.readOnlyHint === true && ann.list_library_presets.destructiveHint === false

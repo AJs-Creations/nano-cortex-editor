@@ -936,7 +936,9 @@
   "$defs": {
     "libraryId": {
       "type": "string",
-      "pattern": "^p_[0-9a-zA-Z_-]{6,32}$"
+      "minLength": 10,
+      "maxLength": 10,
+      "pattern": "^p_[0-9a-f]{8}$"
     },
     "fxSlot": {
       "type": "string",

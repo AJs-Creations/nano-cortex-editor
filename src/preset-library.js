@@ -4,20 +4,25 @@
 // Folder layout (shared with the native macOS edition and future iOS app):
 //   <libraryDir>/
 //     index.json                              # Local-only sidecar (tags, folders, favorites, notes, search cache)
+//     .index.lock                             # Shared cross-process advisory lock file (O_CREAT|O_EXCL + stale recovery)
 //     presets/<slug>-<short8>.nano-preset.json # Open nano-preset JSON (UTF-8, <= 256 KB; no capture data, no serial)
 //     backups/                                # Whole-pedal backups (Phase B)
 //     irs/                                    # Optional local cache of Cortex Cloud IR WAVs (NEVER captures)
 //     .trash/                                 # Soft-deleted entries
 //
-// Security & I/O invariants (matching src/preset-files.js):
-//   - Renderer never passes filesystem paths; every operation uses opaque IDs (`p_<8hex>`) and structured JSON.
-//   - Dot-segments ('.' / '..'), NUL bytes, and symlinks (in root, subdirs, or files) are refused.
+// Security & I/O invariants (matching src/preset-files.js and Mac LibraryStore.swift):
+//   - Renderer never passes filesystem paths; every operation uses strict untrimmed opaque IDs (`^p_[0-9a-f]{8}$`).
+//   - Dot-segments ('.' / '..'), NUL bytes, and symlinks (in root, subdirs, lock, or files) are refused.
 //   - Files are opened with O_NOFOLLOW (and O_NONBLOCK on POSIX so FIFOs never block), verified via fstat() to be
-//     regular files, and read in strictly bounded chunks up to MAX_PRESET_BYTES / MAX_INDEX_BYTES.
-//   - Writes are atomic (exclusive O_NOFOLLOW temp file in the same directory -> fsync -> rename).
-//   - Never overwrites an existing preset entry on save.
-//   - Hard capture & privacy guard: rejects .cns/.nam/.bin/.aidata files, raw capture/weight payloads, and serial
-//     numbers; strips any cab.wav reference when saving into the library.
+//     regular files, and read in strictly bounded chunks up to MAX_PRESET_BYTES / MAX_INDEX_BYTES (16 MiB).
+//   - index.json writes are coordinated with cross-process .index.lock, capped at 16 MiB before writing, refuse
+//     to clobber newer schemaVersion > 1 or unreadable/oversized files, and preserve corrupt JSON as
+//     index.json.corrupt-<timestamp> before rebuilding.
+//   - Preset publication uses kernel-atomic no-replace (hard-link temp -> target + unlink temp, with O_CREAT|O_EXCL
+//     fallback on filesystems without link(2)) so concurrent saves can never overwrite an existing preset file.
+//   - Hard capture, privacy & sidecar guard: rejects .cns/.nam/.bin/.aidata files, raw capture/weight payloads,
+//     serial numbers / pedal names, inline sidecar fields (tags/folder/favorite/notes), and unknown extra fields;
+//     strips any cab.wav reference when saving into the library.
 'use strict';
 
 const crypto = require('crypto');
@@ -29,10 +34,12 @@ const { loadFormat, hasDotSegment, checkSafePath, PRESET_EXT, MAX_PRESET_BYTES }
 
 const LIBRARY_FOLDER_NAME = 'Nano Cortex Library';
 const INDEX_SCHEMA_VERSION = 1;
-const MAX_INDEX_BYTES = 8 * 1024 * 1024;
+const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
+const DEFAULT_LOCK_TIMEOUT_MS = 5000;
+const DEFAULT_STALE_LOCK_MS = 30 * 1000;
 const SLOTS = Object.freeze(['pre1', 'pre2', 'post1', 'post2', 'post3']);
-const ID_RE = /^p_[0-9a-zA-Z_-]{6,32}$/;
+const ID_RE = /^p_[0-9a-f]{8}$/;
 const RESERVED_WIN = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³])$/i;
 const FORBIDDEN_CAPTURE_EXT = /\.(cns|nam|bin|aidata)$/i;
 const FORBIDDEN_PAYLOAD_KEYS = new Set([
@@ -40,8 +47,13 @@ const FORBIDDEN_PAYLOAD_KEYS = new Set([
   'audiodata', 'pcm', 'wavdata', 'rawaudio', 'samples',
 ]);
 const FORBIDDEN_PRIVACY_KEYS = new Set(['serial', 'serialnumber', 'pedalname', 'devicename']);
+const FORBIDDEN_SIDECAR_KEYS = new Set(['tags', 'folder', 'favorite', 'notes']);
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK || 0;
+
+function isValidLibraryId(value) {
+  return typeof value === 'string' && value.length === 10 && ID_RE.test(value);
+}
 
 function resolveXdgDocumentsDir(env, home) {
   if (env && typeof env.XDG_DOCUMENTS_DIR === 'string' && env.XDG_DOCUMENTS_DIR.trim()) {
@@ -102,7 +114,12 @@ function isValidRiffWave(buf) {
     && buf.toString('ascii', 8, 12) === 'WAVE';
 }
 
-// Reject capture binary payloads, raw neural weight arrays, and serial numbers / pedal names anywhere in a preset JSON.
+function normalizeGuardKey(key) {
+  return String(key || '').toLowerCase().replace(/^x[-_]/, '').replace(/[^a-z0-9]/g, '');
+}
+
+// Reject capture binary payloads, raw neural weight arrays, serial numbers / pedal names, and sidecar-only fields
+// anywhere in a preset JSON (normalizing underscores/hyphens and optional x- prefixes).
 function checkNoCaptureOrPrivacyViolation(value, pathStr = '', depth = 0) {
   if (depth > 34) return 'The preset JSON is nested too deeply.';
   if (Array.isArray(value)) {
@@ -117,13 +134,16 @@ function checkNoCaptureOrPrivacyViolation(value, pathStr = '', depth = 0) {
   }
   if (!value || typeof value !== 'object') return '';
   for (const [k, v] of Object.entries(value)) {
-    const low = k.toLowerCase();
+    const norm = normalizeGuardKey(k);
     const at = pathStr ? pathStr + '.' + k : k;
-    if (FORBIDDEN_PAYLOAD_KEYS.has(low)) {
+    if (FORBIDDEN_PAYLOAD_KEYS.has(norm)) {
       return 'Refused: capture or audio payload field “' + at + '” cannot be stored in the preset library. Presets reference captures only.';
     }
-    if (FORBIDDEN_PRIVACY_KEYS.has(low) && v !== null && v !== undefined && String(v).trim() !== '') {
+    if (FORBIDDEN_PRIVACY_KEYS.has(norm) && v !== null && v !== undefined && String(v).trim() !== '') {
       return 'Refused: private field “' + at + '” (serial number or pedal name) cannot be stored in a preset file.';
+    }
+    if (FORBIDDEN_SIDECAR_KEYS.has(norm)) {
+      return 'Refused: local sidecar field “' + at + '” belongs in index.json only, never inside a .nano-preset.json file.';
     }
     if (typeof v === 'string' && FORBIDDEN_CAPTURE_EXT.test(v.trim())) {
       return 'Refused: capture file reference “' + at + '” cannot be stored in the preset library.';
@@ -254,14 +274,17 @@ async function readBoundedRegularFile(filePath, maxBytes) {
   try {
     fh = await fs.promises.open(filePath, flags);
   } catch (err) {
-    if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) return { ok: false, error: 'Symbolic links are not allowed.' };
+    if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) return { ok: false, symlink: true, error: 'Symbolic links are not allowed.' };
     if (err && err.code === 'ENOENT') return { ok: false, notFound: true, error: 'File not found.' };
-    return { ok: false, error: 'Could not open file: ' + err.message };
+    return { ok: false, ioError: true, code: err && err.code, error: 'Could not open file: ' + err.message };
   }
   try {
     const st = await fh.stat();
-    if (!st.isFile()) return { ok: false, error: 'Only regular files are allowed.' };
-    if (st.size > maxBytes) return { ok: false, tooLarge: true, error: 'The file exceeds the ' + Math.round(maxBytes / 1024) + ' KB limit.' };
+    if (!st.isFile()) return { ok: false, nonRegular: true, error: 'Only regular files are allowed.' };
+    if (st.size > maxBytes) {
+      const capLabel = maxBytes >= 1024 * 1024 ? (maxBytes / (1024 * 1024)) + ' MiB' : Math.round(maxBytes / 1024) + ' KB';
+      return { ok: false, tooLarge: true, error: 'The file exceeds the ' + capLabel + ' limit.' };
+    }
     const chunks = [];
     let total = 0;
     const scratch = Buffer.allocUnsafe(READ_CHUNK_BYTES);
@@ -271,28 +294,38 @@ async function readBoundedRegularFile(filePath, maxBytes) {
       const { bytesRead } = await fh.read(scratch, 0, toRead, null);
       if (bytesRead <= 0) break;
       total += bytesRead;
-      if (total > maxBytes) return { ok: false, tooLarge: true, error: 'The file exceeds the ' + Math.round(maxBytes / 1024) + ' KB limit.' };
+      if (total > maxBytes) {
+        const capLabel = maxBytes >= 1024 * 1024 ? (maxBytes / (1024 * 1024)) + ' MiB' : Math.round(maxBytes / 1024) + ' KB';
+        return { ok: false, tooLarge: true, error: 'The file exceeds the ' + capLabel + ' limit.' };
+      }
       chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
     }
     return { ok: true, bytes: Buffer.concat(chunks, total), mtimeMs: st.mtimeMs };
   } catch (err) {
-    return { ok: false, error: 'Could not read file: ' + err.message };
+    return { ok: false, ioError: true, code: err && err.code, error: 'Could not read file: ' + err.message };
   } finally {
     await fh.close().catch(() => {});
   }
 }
 
+async function writeAll(fh, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const { bytesWritten } = await fh.write(buf, offset, buf.length - offset, null);
+    if (bytesWritten <= 0) throw new Error('Short write while saving file.');
+    offset += bytesWritten;
+  }
+  await fh.sync().catch(() => {});
+}
+
+// Atomic file writer.
+// - Default (noOverwrite: false): exclusive temp file -> fsync -> rename (atomic replace for index.json).
+// - noOverwrite: true (preset publication): exclusive temp file -> fsync -> kernel-atomic link(2) + unlink temp
+//   so a concurrent writer can NEVER replace an existing file (falls back to direct O_CREAT|O_EXCL if link(2) is
+//   unsupported on the underlying filesystem).
 async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
   if (pathErr) return { ok: false, error: pathErr };
-  if (noOverwrite) {
-    try {
-      await fs.promises.lstat(targetPath);
-      return { ok: false, exists: true, error: 'Target preset file already exists.' };
-    } catch (err) {
-      if (!err || err.code !== 'ENOENT') return { ok: false, error: 'Could not inspect target file: ' + err.message };
-    }
-  }
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
   const tmpName = '.' + base + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
@@ -307,27 +340,47 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   try {
     const st = await fh.stat();
     if (!st.isFile()) throw new Error('Temporary path is not a regular file.');
-    let offset = 0;
-    while (offset < buf.length) {
-      const { bytesWritten } = await fh.write(buf, offset, buf.length - offset, null);
-      if (bytesWritten <= 0) throw new Error('Short write while saving file.');
-      offset += bytesWritten;
-    }
-    await fh.sync().catch(() => {});
+    await writeAll(fh, buf);
     await fh.close();
     fh = null;
-    // Re-check target just before rename so a symlink swapped in cannot be followed or clobbered silently.
+
     const recheck = await checkSafePath(targetPath, { allowMissingTarget: true });
     if (recheck) throw new Error(recheck);
+
     if (noOverwrite) {
       try {
-        await fs.promises.lstat(targetPath);
-        throw new Error('Target preset file already exists.');
+        await fs.promises.link(tmpPath, targetPath);
+        await fs.promises.unlink(tmpPath).catch(() => {});
       } catch (err) {
-        if (!err || err.code !== 'ENOENT') throw err;
+        if (err && err.code === 'EEXIST') {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+          return { ok: false, exists: true, error: 'Target preset file already exists.' };
+        }
+        if (err && ['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP'].includes(err.code)) {
+          // Filesystem does not support hard links: fall back to kernel-atomic O_CREAT | O_EXCL direct create.
+          let directFh = null;
+          try {
+            directFh = await fs.promises.open(targetPath, flags, 0o644);
+            const dst = await directFh.stat();
+            if (!dst.isFile()) throw new Error('Target path is not a regular file.');
+            await writeAll(directFh, buf);
+            await directFh.close();
+            directFh = null;
+            await fs.promises.unlink(tmpPath).catch(() => {});
+          } catch (directErr) {
+            if (directFh) await directFh.close().catch(() => {});
+            await fs.promises.unlink(tmpPath).catch(() => {});
+            if (directErr && directErr.code === 'EEXIST') return { ok: false, exists: true, error: 'Target preset file already exists.' };
+            throw directErr;
+          }
+        } else {
+          throw err;
+        }
       }
+    } else {
+      await fs.promises.rename(tmpPath, targetPath);
     }
-    await fs.promises.rename(tmpPath, targetPath);
+
     const finalStat = await fs.promises.lstat(targetPath);
     return { ok: true, mtimeMs: finalStat.mtimeMs };
   } catch (err) {
@@ -337,7 +390,81 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
   }
 }
 
-function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
+// Shared cross-process lock (<libraryDir>/.index.lock) using O_CREAT | O_EXCL | O_NOFOLLOW with bounded retry and
+// stale lock recovery so Electron and the native macOS app safely coordinate index.json updates.
+async function withIndexLock(rootDir, { lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS, staleLockMs = DEFAULT_STALE_LOCK_MS } = {}, fn) {
+  const lockPath = path.join(rootDir, '.index.lock');
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW;
+  const token = process.pid + '-' + crypto.randomBytes(8).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, host: os.hostname(), token, createdAt: Date.now() }) + '\n';
+  const deadline = Date.now() + Math.max(50, Number(lockTimeoutMs) || DEFAULT_LOCK_TIMEOUT_MS);
+  let acquired = false;
+  let backoff = 12;
+
+  while (!acquired) {
+    let fh = null;
+    try {
+      fh = await fs.promises.open(lockPath, flags, 0o600);
+      await writeAll(fh, Buffer.from(payload, 'utf8'));
+      await fh.close();
+      fh = null;
+      acquired = true;
+      break;
+    } catch (err) {
+      if (fh) await fh.close().catch(() => {});
+      if (err && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+        return { ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' };
+      }
+      if (!err || err.code !== 'EEXIST') {
+        return { ok: false, error: 'Could not acquire library lock .index.lock: ' + (err ? err.message : 'unknown error') };
+      }
+      // Inspect existing lock: refuse symlinks; reclaim only if demonstrably stale.
+      try {
+        const st = await fs.promises.lstat(lockPath);
+        if (st.isSymbolicLink()) return { ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' };
+        if (Date.now() - st.mtimeMs > staleLockMs) {
+          await fs.promises.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr && statErr.code === 'ENOENT') continue;
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' };
+      }
+      await new Promise((r) => setTimeout(r, backoff));
+      backoff = Math.min(80, Math.round(backoff * 1.5));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await fs.promises.unlink(lockPath).catch(() => {});
+  }
+}
+
+async function preserveCorruptIndex(rootDir, indexPath, rawBytes) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '').replace(/Z$/, 'Z');
+  for (let i = 0; i < 8; i++) {
+    const suffix = i === 0 ? stamp : stamp + '-' + crypto.randomBytes(2).toString('hex');
+    const backupPath = path.join(rootDir, 'index.json.corrupt-' + suffix);
+    const wr = await writeAtomicFile(backupPath, rawBytes, { noOverwrite: true });
+    if (wr.ok) return { ok: true, backupName: path.basename(backupPath) };
+    if (!wr.exists) return wr;
+  }
+  return { ok: false, error: 'Could not allocate a unique backup filename for corrupt index.json.' };
+}
+
+function createPresetLibrary({
+  dir,
+  getDir,
+  formatDir,
+  maxIndexBytes = MAX_INDEX_BYTES,
+  lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+  staleLockMs = DEFAULT_STALE_LOCK_MS,
+  log = () => {},
+}) {
   let cachedFormat = null;
   let cachedChecker = null;
   let queue = Promise.resolve();
@@ -390,69 +517,89 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
   }
 
   function newPresetId(existingEntries) {
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 128; i++) {
       const id = 'p_' + crypto.randomBytes(4).toString('hex');
       if (!existingEntries[id]) return id;
     }
-    return 'p_' + crypto.randomBytes(8).toString('hex');
+    return null;
   }
 
   function idFromFilename(fileName, usedIds) {
     const m = /-([0-9a-f]{8})\.nano-preset\.json$/i.exec(fileName);
     if (m) {
       const candidate = 'p_' + m[1].toLowerCase();
-      if (!usedIds.has(candidate)) return candidate;
+      if (isValidLibraryId(candidate) && !usedIds.has(candidate)) return candidate;
     }
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 128; i++) {
       const id = 'p_' + crypto.randomBytes(4).toString('hex');
       if (!usedIds.has(id)) return id;
     }
-    return 'p_' + crypto.randomBytes(8).toString('hex');
+    return null;
   }
 
-  async function loadAndSyncIndex(rootDir) {
-    const prep = await ensureStructure(rootDir);
-    if (!prep.ok) return prep;
+  async function writeIndexCapped(indexPath, index) {
+    const buf = Buffer.from(JSON.stringify(index, null, 2) + '\n', 'utf8');
+    if (buf.length > maxIndexBytes) {
+      const capLabel = maxIndexBytes >= 1024 * 1024 ? (maxIndexBytes / (1024 * 1024)) + ' MiB' : maxIndexBytes + ' bytes';
+      return { ok: false, error: 'Library index.json exceeds the ' + capLabel + ' write limit; refusing to write.' };
+    }
+    return writeAtomicFile(indexPath, buf, { noOverwrite: false });
+  }
 
+  // Must be called while holding .index.lock so index.json is reloaded fresh and written atomically inside the lock.
+  async function loadAndSyncIndexLocked(rootDir) {
     const indexPath = path.join(rootDir, 'index.json');
     const presetsDir = path.join(rootDir, 'presets');
     let rawIndex = null;
-    let indexCorruptOrMissing = false;
+    let indexMissing = false;
+    let corruptRawBytes = null;
 
     try {
       const st = await fs.promises.lstat(indexPath);
       if (st.isSymbolicLink() || !st.isFile()) {
         return { ok: false, error: 'Library index.json must be a regular file (not a symbolic link).' };
       }
-      const rd = await readBoundedRegularFile(indexPath, MAX_INDEX_BYTES);
-      if (rd.ok) {
-        try {
-          const parsed = JSON.parse(rd.bytes.toString('utf8'));
-          if (parsed && typeof parsed === 'object' && parsed.schemaVersion === INDEX_SCHEMA_VERSION && parsed.entries && typeof parsed.entries === 'object') {
-            rawIndex = parsed;
-          } else {
-            indexCorruptOrMissing = true;
-          }
-        } catch {
-          indexCorruptOrMissing = true;
+      const rd = await readBoundedRegularFile(indexPath, maxIndexBytes);
+      if (!rd.ok) {
+        // Refuse cleanly on unreadable or oversized index.json WITHOUT modifying it!
+        return { ok: false, error: 'Could not read library index.json (refusing to overwrite): ' + rd.error };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(rd.bytes.toString('utf8'));
+      } catch {
+        corruptRawBytes = rd.bytes;
+      }
+      if (corruptRawBytes === null) {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          corruptRawBytes = rd.bytes;
+        } else if (typeof parsed.schemaVersion === 'number' && Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion > INDEX_SCHEMA_VERSION) {
+          return {
+            ok: false,
+            error: 'Library index.json uses newer schemaVersion ' + parsed.schemaVersion
+              + ' (this editor supports version ' + INDEX_SCHEMA_VERSION + '); refusing to overwrite.',
+          };
+        } else if (parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+          corruptRawBytes = rd.bytes;
+        } else {
+          rawIndex = parsed;
         }
-      } else {
-        indexCorruptOrMissing = true;
       }
     } catch (err) {
-      if (err && err.code === 'ENOENT') indexCorruptOrMissing = true;
-      else return { ok: false, error: 'Could not inspect library index.json: ' + err.message };
+      if (err && err.code === 'ENOENT') indexMissing = true;
+      else return { ok: false, error: 'Could not inspect library index.json (refusing to overwrite): ' + err.message };
     }
 
     const oldEntries = (rawIndex && rawIndex.entries) || {};
     const byFile = new Map();
-    const bySha = new Map();
+    const oldList = [];
     for (const [id, entry] of Object.entries(oldEntries)) {
-      if (!ID_RE.test(id) || !entry || typeof entry !== 'object') continue;
+      if (!isValidLibraryId(id) || !entry || typeof entry !== 'object') continue;
       const base = safePresetRelPath(entry.file);
       if (!base) continue;
-      byFile.set('presets/' + base, { id, entry });
-      if (typeof entry.sha256 === 'string' && entry.sha256) bySha.set(entry.sha256, { id, entry });
+      const rel = 'presets/' + base;
+      byFile.set(rel, { id, entry });
+      oldList.push({ id, rel, entry });
     }
 
     let dirItems;
@@ -462,46 +609,53 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
       return { ok: false, error: 'Could not read presets folder: ' + err.message };
     }
 
-    const checker = getChecker();
-    const nextEntries = {};
-    const usedIds = new Set();
-    let dirty = indexCorruptOrMissing;
-    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const folderSet = new Set(Array.isArray(rawIndex && rawIndex.folders) ? rawIndex.folders.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()) : []);
-
+    // Collect candidate files first; fail safely on ANY lstat error other than ENOENT!
+    const candidates = [];
     for (const fileName of dirItems.sort()) {
       if (fileName.startsWith('.')) continue;
       if (!isAllowedLibraryFilename('preset', fileName)) continue;
       const fullPath = path.join(presetsDir, fileName);
       let st;
-      try { st = await fs.promises.lstat(fullPath); } catch { continue; }
-      if (st.isSymbolicLink() || !st.isFile()) continue;
-
-      const rel = 'presets/' + fileName;
-      const prevByFile = byFile.get(rel);
-      if (prevByFile && prevByFile.entry.mtimeMs === st.mtimeMs && prevByFile.entry.summary && !usedIds.has(prevByFile.id)) {
-        nextEntries[prevByFile.id] = prevByFile.entry;
-        usedIds.add(prevByFile.id);
-        if (prevByFile.entry.folder) folderSet.add(prevByFile.entry.folder);
-        continue;
+      try {
+        st = await fs.promises.lstat(fullPath);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        return { ok: false, error: 'Could not inspect preset file “' + fileName + '”: ' + err.message };
       }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      candidates.push({ fileName, rel: 'presets/' + fileName, fullPath, st });
+    }
 
-      const rd = await readBoundedRegularFile(fullPath, MAX_PRESET_BYTES);
-      if (!rd.ok) continue;
+    const checker = getChecker();
+    const nextEntries = {};
+    const usedIds = new Set();
+    const claimedPrevIds = new Set();
+    let dirty = indexMissing || corruptRawBytes !== null;
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const folderSet = new Set(Array.isArray(rawIndex && rawIndex.folders)
+      ? rawIndex.folders.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
+      : []);
+
+    const readCandidate = async (cand) => {
+      const rd = await readBoundedRegularFile(cand.fullPath, MAX_PRESET_BYTES);
+      if (!rd.ok) {
+        if (rd.notFound) return { skip: true };
+        if (rd.symlink || rd.nonRegular || rd.tooLarge) return { skip: true };
+        // Unreadable/I/O error (e.g., EACCES, EIO): fail safely without replacing index.json!
+        return { error: 'Could not read preset file “' + cand.fileName + '”: ' + rd.error };
+      }
       const checked = checker.check(rd.bytes);
-      if (!checked.ok || checked.kind !== 'preset' || !checked.data) continue;
-      if (checkNoCaptureOrPrivacyViolation(checked.data)) continue;
-
+      if (!checked.ok || checked.kind !== 'preset' || !checked.data) return { skip: true };
+      if (checkNoCaptureOrPrivacyViolation(checked.data)) return { skip: true };
       const sha256 = crypto.createHash('sha256').update(rd.bytes).digest('hex');
-      const prev = prevByFile || bySha.get(sha256) || null;
-      const id = prev && !usedIds.has(prev.id) ? prev.id : idFromFilename(fileName, usedIds);
-      usedIds.add(id);
+      return { rd, checked, sha256 };
+    };
 
-      const meta = prev ? prev.entry : {};
+    const buildEntry = (cand, rd, checked, sha256, meta) => {
       const folder = sanitizeFolder(meta.folder) || null;
       if (folder) folderSet.add(folder);
-      nextEntries[id] = {
-        file: rel,
+      return {
+        file: cand.rel,
         sha256,
         mtimeMs: rd.mtimeMs,
         name: checked.data.preset.name,
@@ -514,6 +668,53 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
         updatedAt: typeof meta.updatedAt === 'string' && meta.updatedAt ? meta.updatedAt : nowIso,
         summary: summarizePreset(checked.data),
       };
+    };
+
+    // Pass 1: exact `file` matches FIRST so a sorted-earlier duplicate can never steal an original entry's ID/notes!
+    const unmatched = [];
+    for (const cand of candidates) {
+      const prevByFile = byFile.get(cand.rel);
+      if (!prevByFile) {
+        unmatched.push(cand);
+        continue;
+      }
+      if (prevByFile.entry.mtimeMs === cand.st.mtimeMs && prevByFile.entry.summary && !usedIds.has(prevByFile.id)) {
+        nextEntries[prevByFile.id] = prevByFile.entry;
+        usedIds.add(prevByFile.id);
+        claimedPrevIds.add(prevByFile.id);
+        if (prevByFile.entry.folder) folderSet.add(prevByFile.entry.folder);
+        continue;
+      }
+      const read = await readCandidate(cand);
+      if (read.error) return { ok: false, error: read.error };
+      if (read.skip) { dirty = true; continue; }
+      const id = !usedIds.has(prevByFile.id) ? prevByFile.id : idFromFilename(cand.fileName, usedIds);
+      if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
+      usedIds.add(id);
+      claimedPrevIds.add(prevByFile.id);
+      nextEntries[id] = buildEntry(cand, read.rd, read.checked, read.sha256, prevByFile.entry);
+      dirty = true;
+    }
+
+    // Pass 2: new / renamed files — only unclaimed old entries (whose file disappeared) are eligible for sha256 fallback.
+    const unclaimedBySha = new Map();
+    for (const item of oldList) {
+      if (claimedPrevIds.has(item.id)) continue;
+      if (typeof item.entry.sha256 === 'string' && item.entry.sha256 && !unclaimedBySha.has(item.entry.sha256)) {
+        unclaimedBySha.set(item.entry.sha256, item);
+      }
+    }
+
+    for (const cand of unmatched) {
+      const read = await readCandidate(cand);
+      if (read.error) return { ok: false, error: read.error };
+      if (read.skip) continue;
+      const fallback = unclaimedBySha.get(read.sha256) || null;
+      if (fallback) unclaimedBySha.delete(read.sha256);
+      const id = fallback && !usedIds.has(fallback.id) ? fallback.id : idFromFilename(cand.fileName, usedIds);
+      if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
+      usedIds.add(id);
+      nextEntries[id] = buildEntry(cand, read.rd, read.checked, read.sha256, fallback ? fallback.entry : {});
       dirty = true;
     }
 
@@ -527,11 +728,30 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
     };
 
     if (dirty) {
-      const wr = await writeAtomicFile(indexPath, Buffer.from(JSON.stringify(index, null, 2) + '\n', 'utf8'));
+      // Preserve corrupt index.json BEFORE writing the rebuilt index so user sidecar data is never lost silently.
+      if (corruptRawBytes !== null) {
+        const preserved = await preserveCorruptIndex(rootDir, indexPath, corruptRawBytes);
+        if (!preserved.ok) return { ok: false, error: 'Refused to replace corrupt index.json because backup failed: ' + preserved.error };
+        log('Preserved corrupt index.json as ' + preserved.backupName);
+      }
+      const wr = await writeIndexCapped(indexPath, index);
       if (!wr.ok) return wr;
     }
 
     return { ok: true, index, rootDir };
+  }
+
+  async function withLockedLibrary(fn) {
+    return serialized(async () => {
+      const rootDir = currentDir();
+      const prep = await ensureStructure(rootDir);
+      if (!prep.ok) return prep;
+      return withIndexLock(rootDir, { lockTimeoutMs, staleLockMs }, async () => {
+        const loaded = await loadAndSyncIndexLocked(rootDir);
+        if (!loaded.ok) return loaded;
+        return fn(loaded);
+      });
+    });
   }
 
   function toListItem(id, entry) {
@@ -564,9 +784,7 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
   }
 
   async function list(arg = {}) {
-    return serialized(async () => {
-      const loaded = await loadAndSyncIndex(currentDir());
-      if (!loaded.ok) return loaded;
+    return withLockedLibrary(async (loaded) => {
       const limit = Number.isInteger(arg.limit) ? Math.max(1, Math.min(200, arg.limit)) : 50;
       const offset = Number.isInteger(arg.offset) ? Math.max(0, arg.offset) : 0;
       const sort = arg.sort === 'name' || arg.sort === 'added' ? arg.sort : 'updated';
@@ -577,9 +795,7 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
   }
 
   async function search(arg = {}) {
-    return serialized(async () => {
-      const loaded = await loadAndSyncIndex(currentDir());
-      if (!loaded.ok) return loaded;
+    return withLockedLibrary(async (loaded) => {
       const limit = Number.isInteger(arg.limit) ? Math.max(1, Math.min(100, arg.limit)) : 50;
       const offset = Number.isInteger(arg.offset) ? Math.max(0, arg.offset) : 0;
       const q = typeof arg.query === 'string' ? arg.query.trim().toLowerCase() : '';
@@ -629,13 +845,11 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
   }
 
   async function get(arg = {}) {
-    return serialized(async () => {
-      const id = typeof arg.library_id === 'string' ? arg.library_id.trim() : '';
-      if (!ID_RE.test(id)) return { ok: false, error: 'library_id is not a valid local library preset id.' };
-      const includeRaw = arg.include_raw !== false;
-      const loaded = await loadAndSyncIndex(currentDir());
-      if (!loaded.ok) return loaded;
-
+    // Strict untrimmed opaque ID validation (^p_[0-9a-f]{8}$, exact length 10, no whitespace/newline).
+    const id = arg && arg.library_id;
+    if (!isValidLibraryId(id)) return { ok: false, error: 'library_id is not a valid local library preset id.' };
+    const includeRaw = arg.include_raw !== false;
+    return withLockedLibrary(async (loaded) => {
       const entry = loaded.index.entries[id];
       if (!entry) return { ok: false, notFound: true, error: 'No preset with library_id “' + id + '” exists in the local library.' };
       const base = safePresetRelPath(entry.file);
@@ -672,59 +886,68 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
   }
 
   async function save(arg = {}) {
-    return serialized(async () => {
-      let doc;
-      if (typeof arg.preset === 'string') {
-        try { doc = JSON.parse(arg.preset); } catch (err) {
-          return { ok: false, error: 'preset is not valid JSON: ' + err.message };
-        }
-      } else if (arg.preset && typeof arg.preset === 'object' && !Array.isArray(arg.preset)) {
-        try { doc = structuredClone(arg.preset); } catch {
-          return { ok: false, error: 'preset could not be cloned as plain JSON.' };
-        }
-      } else {
-        return { ok: false, error: 'preset must be a nano-preset JSON object.' };
+    let doc;
+    if (typeof arg.preset === 'string') {
+      try { doc = JSON.parse(arg.preset); } catch (err) {
+        return { ok: false, error: 'preset is not valid JSON: ' + err.message };
       }
-
-      const guardErr = checkNoCaptureOrPrivacyViolation(doc);
-      if (guardErr) return { ok: false, error: guardErr };
-
-      // Strip any cab.wav reference when saving into the managed library (never leave dangling relative WAV links).
-      let strippedWav = false;
-      if (doc && doc.preset && doc.preset.cab && typeof doc.preset.cab === 'object' && 'wav' in doc.preset.cab) {
-        delete doc.preset.cab.wav;
-        strippedWav = true;
+    } else if (arg.preset && typeof arg.preset === 'object' && !Array.isArray(arg.preset)) {
+      try { doc = structuredClone(arg.preset); } catch {
+        return { ok: false, error: 'preset could not be cloned as plain JSON.' };
       }
+    } else {
+      return { ok: false, error: 'preset must be a nano-preset JSON object.' };
+    }
 
-      if (arg.name !== undefined && arg.name !== null) {
-        if (typeof arg.name !== 'string' || !arg.name.trim()) return { ok: false, error: 'name must be non-empty text (1 to 64 bytes).' };
-        if (doc && doc.preset && typeof doc.preset === 'object') doc.preset.name = arg.name.trim();
-      }
+    const guardErr = checkNoCaptureOrPrivacyViolation(doc);
+    if (guardErr) return { ok: false, error: guardErr };
 
-      const tags = sanitizeTags(arg.tags);
-      if (tags === null) return { ok: false, error: 'tags must be a list of up to 20 strings (each at most 40 characters).' };
-      const folder = sanitizeFolder(arg.folder);
-      if (folder === undefined) return { ok: false, error: 'folder must be text of at most 64 characters.' };
-      const notes = sanitizeNotes(arg.notes);
-      if (notes === undefined) return { ok: false, error: 'notes must be text of at most 2000 characters.' };
-      const favorite = Boolean(arg.favorite);
+    // Strip any cab.wav reference when saving into the managed library (never leave dangling relative WAV links).
+    let strippedWav = false;
+    if (doc && doc.preset && doc.preset.cab && typeof doc.preset.cab === 'object' && 'wav' in doc.preset.cab) {
+      delete doc.preset.cab.wav;
+      strippedWav = true;
+    }
 
-      const json = JSON.stringify(doc, null, 2) + '\n';
-      const buf = Buffer.from(json, 'utf8');
-      if (buf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
+    if (arg.name !== undefined && arg.name !== null) {
+      if (typeof arg.name !== 'string' || !arg.name.trim()) return { ok: false, error: 'name must be non-empty text (1 to 64 bytes).' };
+      if (doc && doc.preset && typeof doc.preset === 'object') doc.preset.name = arg.name.trim();
+    }
 
-      const checked = getChecker().check(buf);
-      if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
-        const errs = checked.errors.length
-          ? checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' ')
-          : 'This is not a valid nano-preset JSON document.';
-        return { ok: false, error: 'Preset validation failed: ' + errs, errors: checked.errors };
-      }
+    const tags = sanitizeTags(arg.tags);
+    if (tags === null) return { ok: false, error: 'tags must be a list of up to 20 strings (each at most 40 characters).' };
+    const folder = sanitizeFolder(arg.folder);
+    if (folder === undefined) return { ok: false, error: 'folder must be text of at most 64 characters.' };
+    const notes = sanitizeNotes(arg.notes);
+    if (notes === undefined) return { ok: false, error: 'notes must be text of at most 2000 characters.' };
+    const favorite = Boolean(arg.favorite);
 
-      const loaded = await loadAndSyncIndex(currentDir());
-      if (!loaded.ok) return loaded;
+    const json = JSON.stringify(doc, null, 2) + '\n';
+    const buf = Buffer.from(json, 'utf8');
+    if (buf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
 
+    const checked = getChecker().check(buf);
+    if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
+      const errs = checked.errors.length
+        ? checked.errors.map((e) => (e.path ? e.path + ': ' : '') + e.message).join(' ')
+        : 'This is not a valid nano-preset JSON document.';
+      return { ok: false, error: 'Preset validation failed: ' + errs, errors: checked.errors };
+    }
+
+    // Refuse arbitrary unknown extra fields when persisting to the managed library so forbidden/private/sidecar
+    // properties cannot slip into saved .nano-preset.json files.
+    const unknownFields = checked.warnings.filter((w) => w.code === 'field.unknown');
+    if (unknownFields.length) {
+      return {
+        ok: false,
+        error: 'Refused: preset JSON contains unknown extra field(s) (' + unknownFields.map((w) => w.path).join(', ')
+          + '). Remove non-standard fields before saving to the local library.',
+      };
+    }
+
+    return withLockedLibrary(async (loaded) => {
       const id = newPresetId(loaded.index.entries);
+      if (!id) return { ok: false, error: 'Could not allocate a unique preset library id.' };
       const short8 = id.slice(2, 10);
       const slug = slugifyName(checked.data.preset.name);
       const fileName = slug + '-' + short8 + PRESET_EXT;
@@ -756,9 +979,8 @@ function createPresetLibrary({ dir, getDir, formatDir, log = () => {} }) {
       }
       loaded.index.updatedAt = nowIso;
 
-      const indexWr = await writeAtomicFile(path.join(loaded.rootDir, 'index.json'), Buffer.from(JSON.stringify(loaded.index, null, 2) + '\n', 'utf8'));
+      const indexWr = await writeIndexCapped(path.join(loaded.rootDir, 'index.json'), loaded.index);
       if (!indexWr.ok) {
-        // Roll back the orphaned preset file if updating index.json failed.
         await fs.promises.unlink(fullPath).catch(() => {});
         return indexWr;
       }
@@ -813,11 +1035,13 @@ module.exports = {
   createPresetLibrary,
   defaultLibraryDir,
   slugifyName,
+  isValidLibraryId,
   isAllowedLibraryFilename,
   isValidRiffWave,
   checkNoCaptureOrPrivacyViolation,
   stripRawFromPreset,
   summarizePreset,
+  writeAtomicFile,
   LIBRARY_FOLDER_NAME,
   INDEX_SCHEMA_VERSION,
   ID_RE,

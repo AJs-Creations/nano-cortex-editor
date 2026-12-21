@@ -838,12 +838,19 @@
       return { line: 'sent ' + quote(outcome.name) + ' to the pedal’s library', result: { sent: true, name: outcome.name } };
     },
 
-    async export_current_preset(a) {
+    async export_current_preset(a, ctx) {
+      // Honour connection + preset pinned BEFORE any await (never re-pin to a newer preset/connection).
+      const pinnedLink = ctx && ctx.pinnedLink !== undefined ? ctx.pinnedLink : U.ui.links;
+      const pinnedSound = (ctx && ctx.pinnedSound) || U.currentSound();
       await presetRead({ cab: true });
+      if (!state.connected || U.ui.links !== pinnedLink) refuseWith('The connection to the pedal changed before export started.');
+      if (!U.stillOn(pinnedSound)) refuseWith('The pedal switched to another preset before export started.');
       const exp = await U.exportCurrentPresetData({
         includeRaw: a.include_raw !== false,
         includeExpression: a.include_expression !== false,
         meta: a.meta || null,
+        pinnedLink,
+        pinnedSound,
       });
       if (!exp || !exp.ok) refuseWith((exp && exp.error) || 'Could not export the current preset.');
       const warnings = [
@@ -1013,11 +1020,22 @@
       const hasPreset = a.preset !== undefined;
       const hasId = a.library_id !== undefined;
       if (hasPreset === hasId) refuseWith(hasPreset ? 'Give either preset or library_id, not both.' : 'Give either preset or library_id.');
+
+      // Pin connection + preset identity BEFORE ANY async lookup (format load or library get) and never re-pin!
+      const pinnedLink = ctx && ctx.pinnedLink !== undefined ? ctx.pinnedLink : U.ui.links;
+      const pinnedSound = (ctx && ctx.pinnedSound) || U.currentSound();
+      const assertPinned = (phase) => {
+        if (!state.connected || U.ui.links !== pinnedLink) refuseWith('The connection to the pedal was lost ' + phase + ', so nothing was sent.');
+        if (!U.stillOn(pinnedSound) || presetMoved()) refuseWith('The pedal switched to another preset ' + phase + ', so nothing was sent.');
+      };
+
       const format = await U.ensurePresetFormat();
+      assertPinned('while loading preset format');
       let sourceObj = a.preset;
       if (hasId) {
         const lib = needNanoLibrary();
         const got = await lib.get({ library_id: a.library_id, include_raw: true });
+        assertPinned('while loading the preset from the local library');
         if (!got || !got.ok) refuseWith((got && got.error) || 'Could not read library preset ' + quote(a.library_id) + '.');
         sourceObj = got.preset;
       }
@@ -1035,6 +1053,8 @@
       const res = await U.runAgentImport({
         validated,
         options: { missingCapture, missingCab, applyExpression },
+        pinnedLink,
+        pinnedSound,
         confirm: async ({ plan, sound, pinnedLabel }) => {
           await opensDialog();
           const el = U.el;
@@ -1109,18 +1129,27 @@
       if (!res || !res.ok) {
         refuseWith((res && res.error) || (res && res.message) || 'Could not import preset.');
       }
+      // Never report applied:true when read-back verification was absent or failed completely!
+      if (!res.readBackOk) {
+        refuseWith('Could not verify the imported preset on the pedal (no fresh read-back reply). '
+          + res.applied.length + ' step(s) were sent and ' + res.failed.length + ' failed; read the current preset to check its state.');
+      }
 
       const skippedSlots = SLOTS.filter((s) => {
         const fx = res.plan && res.plan.effects && res.plan.effects[s];
         return Boolean(fx && (fx.action === 'skip-newer' || fx.unread));
       });
+      const verified = Boolean(res.verified);
+      const appliedAll = verified && res.failed.length === 0 && res.diffs.length === 0;
       return {
-        line: 'imported ' + quote(res.presetName) + ' onto preset ' + res.sound.n + ' as unsaved edits',
+        line: (appliedAll ? 'imported ' : 'partially imported ') + quote(res.presetName) + ' onto preset ' + res.sound.n + ' as unsaved edits',
         result: {
-          applied: true,
+          applied: appliedAll,
+          verified,
+          ...(appliedAll ? {} : { partial: res.applied.length > 0 }),
           number: res.sound.n,
           name: res.presetName,
-          unsaved: true,
+          unsaved: Boolean(res.applied.length > 0),
           skipped_slots: skippedSlots,
           skipped: res.skipped || [],
           failed: res.failed || [],
@@ -1195,7 +1224,7 @@
       };
     },
 
-    async save_preset_to_library(a) {
+    async save_preset_to_library(a, ctx) {
       const fromCurrent = a.from_current === true;
       const hasPreset = a.preset !== undefined;
       if (fromCurrent && hasPreset) refuseWith('Give either from_current: true or preset, not both.');
@@ -1205,8 +1234,12 @@
       let presetDoc = a.preset;
       const extraWarnings = [];
       if (fromCurrent) {
+        const pinnedLink = ctx && ctx.pinnedLink !== undefined ? ctx.pinnedLink : U.ui.links;
+        const pinnedSound = (ctx && ctx.pinnedSound) || U.currentSound();
         await presetRead({ cab: true });
-        const exp = await U.exportCurrentPresetData({ includeRaw: true, includeExpression: true });
+        if (!state.connected || U.ui.links !== pinnedLink) refuseWith('The connection to the pedal changed before export started.');
+        if (!U.stillOn(pinnedSound)) refuseWith('The pedal switched to another preset before export started.');
+        const exp = await U.exportCurrentPresetData({ includeRaw: true, includeExpression: true, pinnedLink, pinnedSound });
         if (!exp || !exp.ok) refuseWith((exp && exp.error) || 'Could not export the current preset.');
         presetDoc = exp.data;
         for (const n of exp.notices || []) extraWarnings.push(n);
@@ -1282,14 +1315,15 @@
   // queues calls too: it announces each one (onArrived) as it comes in. A preset change of the assistant's own, in a call
   // before this one, is what it meant: `ownMove` is the token after the last of those.
   let ownMove = 0;
-  const arrivals = new Map();   // the shell's number of a call → the token when it came in
+  const arrivals = new Map();   // the shell's number of a call → { token, link } when it came in
   function run(tool, args, client) {
     const at = NanoLive.presetToken();
-    const job = chain.then(() => runOne(tool, args, client, at));
+    const atLink = U.ui.links;
+    const job = chain.then(() => runOne(tool, args, client, at, atLink));
     chain = job.catch(() => {});
     return job;
   }
-  async function runOne(tool, argsIn, client, at) {
+  async function runOne(tool, argsIn, client, at, atLink = U.ui.links) {
     await contractReady();
     const args = argsIn && typeof argsIn === 'object' && !Array.isArray(argsIn) ? argsIn : {};
     const refuse = (msg) => { say('refused ' + tool + ': ' + msg); return { ok: false, error: msg }; };
@@ -1300,16 +1334,24 @@
     const pedalNeeded = needsPedal(tool, args);
     if (pedalNeeded && !state.connected) return refuse(C.errors.notConnected);
     if (pedalNeeded && (def.kind === 'live' || def.kind === 'confirm') && busyNow()) return refuse(C.errors.busy);
-    const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }) };
+    const pinnedLink = atLink !== undefined ? atLink : U.ui.links;
+    const pinnedSound = pedalNeeded ? U.currentSound() : null;
+    const ctx = { client, asked: msg('askedBy', { client: client || C.clients.fallback }), pinnedLink, pinnedSound };
     const disarm = def.kind === 'confirm' ? armDeadline() : () => {};
     try {
-      if (pedalNeeded) await pedalRead();
+      if (pedalNeeded) {
+        if (U.ui.links !== pinnedLink) refuseWith('The connection to the pedal changed before the call started.');
+        await pedalRead();
+        if (U.ui.links !== pinnedLink) refuseWith('The connection to the pedal changed while waiting for the pedal.');
+      }
       if (EDITS.has(tool)) {
         boundTo = at === null ? null : Math.max(at, ownMove);
         await presetRead({ cab: tool === 'set_cab_mic' || tool === 'import_preset' });   // the mic comes with the cab's level
         if (tool === 'set_cab_tone' || args.cab_tone) await cabRead();
+        if (U.ui.links !== pinnedLink) refusePartly('The connection to the pedal changed after this was asked.', [], []);
         if (presetMoved()) refusePartly(MOVED, [], []);
-        boundTo = NanoLive.presetToken();
+        if (boundTo === null) boundTo = NanoLive.presetToken();
+        ctx.pinnedSound = U.currentSound();
       }
       const r = await TOOLS[tool](args, ctx);
       if (OWN_MOVES.has(tool) && (r.result.preset || r.result).number === state.selectedPreset) ownMove = NanoLive.presetToken() || 0;
@@ -1322,12 +1364,12 @@
     } finally { disarm(); boundTo = null; }
   }
   let current = null;   // the call being run: { id }
-  if (bridge && bridge.onArrived) bridge.onArrived((n) => arrivals.set(n, NanoLive.presetToken()));
+  if (bridge && bridge.onArrived) bridge.onArrived((n) => arrivals.set(n, { token: NanoLive.presetToken(), link: U.ui.links }));
   if (bridge) bridge.onCall((call) => {
     const c = call && typeof call === 'object' ? call : {};
-    const at = arrivals.has(c.arrival) ? arrivals.get(c.arrival) : NanoLive.presetToken();
+    const arrival = arrivals.has(c.arrival) ? arrivals.get(c.arrival) : { token: NanoLive.presetToken(), link: U.ui.links };
     for (const n of arrivals.keys()) if (n <= c.arrival) arrivals.delete(n);   // calls come in order
-    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null, at); });
+    const job = chain.then(() => { current = { id: Number(c.id) }; return runOne(String(c.tool || ''), c.args, c.client ? String(c.client) : null, arrival.token, arrival.link); });
     chain = job.catch(() => {}).then(() => { current = null; });
     job.then((answer) => bridge.reply(c.id, answer));
   });

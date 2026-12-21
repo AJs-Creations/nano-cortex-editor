@@ -7218,7 +7218,8 @@
 
   // Headless export helper for MCP (export_current_preset / save_preset_to_library from_current):
   // reuses exact ownership, pinned-target, settled-state, and zero off-FX read guards without any native file dialog.
-  async function exportCurrentPresetData({ includeRaw = true, includeExpression = true, meta = null } = {}) {
+  // Honours caller-pinned { pinnedLink, pinnedSound } captured before any async work (never re-pins to a newer preset).
+  async function exportCurrentPresetData({ includeRaw = true, includeExpression = true, meta = null, pinnedLink, pinnedSound } = {}) {
     const busyWhy = presetIOBusyReason();
     if (busyWhy) return { ok: false, error: busyWhy, busy: true };
     if (!state.connected) return { ok: false, error: 'The editor is not connected to a Nano Cortex.' };
@@ -7227,7 +7228,10 @@
       return { ok: false, error: 'Wait a moment while edits finish syncing to the pedal before exporting.' };
     }
 
-    const link = ui.links, sound = currentSound();
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
+    const sound = pinnedSound || currentSound();
+    if (link !== ui.links) return { ok: false, error: 'The connection to the pedal changed before export started.' };
+    if (!stillOn(sound)) return { ok: false, error: 'The pedal switched presets before export started.' };
     const pinnedName = storedName(sound.n), pinnedEmpty = presetEmpty(sound.n);
     ui.presetIOBusy = true;
     renderHead();
@@ -7291,26 +7295,29 @@
     }
   }
 
-  // Headless import runner for MCP `import_preset`: claims ui.presetIOBusy synchronously, pins link+sound, stops
-  // any audition, runs the caller's confirmation callback, re-verifies pinned target, applies live edits only
-  // (applyCabMic is ALWAYS false), and reads back fresh state.
-  async function runAgentImport({ validated, options = {}, confirm }) {
+  // Headless import runner for MCP `import_preset`: claims ui.presetIOBusy synchronously, enforces caller-pinned
+  // link+sound captured BEFORE any async lookup (never re-pins to a newer preset/connection), stops any audition,
+  // runs the caller's confirmation callback, re-verifies pinned target, applies live edits only (applyCabMic is
+  // ALWAYS false), and reads back fresh state.
+  async function runAgentImport({ validated, options = {}, confirm, pinnedLink, pinnedSound }) {
     const busyWhy = presetIOBusyReason();
     if (busyWhy) return { ok: false, error: busyWhy, busy: true };
     if (!state.connected) return { ok: false, error: 'The editor is not connected to a Nano Cortex.' };
     if (ui.presetUnknown || NanoLive.presetToken() === null) return { ok: false, error: pedalUnread() || presetUnread() };
 
-    const link = ui.links, sound = currentSound();
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
+    const sound = pinnedSound || currentSound();
+    const checkPinned = (phase) => {
+      if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+      if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+      return '';
+    };
+    { const err = checkPinned('before import started'); if (err) return { ok: false, error: err }; }
+
     const pinnedLabel = presetName(sound.n);
     ui.presetIOBusy = true;
     renderHead();
     try {
-      const checkPinned = (phase) => {
-        if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
-        if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
-        return '';
-      };
-
       const unread = await refuseStart();
       if (unread) return { ok: false, error: unread };
       { const err = checkPinned('while waiting for the pedal'); if (err) return { ok: false, error: err }; }
