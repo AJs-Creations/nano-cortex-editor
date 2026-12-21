@@ -4434,6 +4434,34 @@
   $('linkNoticeConnect').addEventListener('click', () => void connectAgain());
 
   // ------------------------------------------------------------------ rendering
+  const renderListeners = [];
+  function setViewTab(tab, { notifyShell = true } = {}) {
+    const next = tab === 'library' ? 'library' : 'editor';
+    const prev = ui.viewTab || 'editor';
+    ui.viewTab = next;
+    const appEl = $('app');
+    const libView = $('libraryView');
+    const libBtn = $('libraryBtn');
+    if (appEl) appEl.classList.toggle('view-library', next === 'library');
+    if (libView) libView.hidden = next !== 'library';
+    if (libBtn) {
+      libBtn.classList.toggle('on', next === 'library');
+      libBtn.setAttribute('aria-pressed', String(next === 'library'));
+    }
+    if (notifyShell && shellBridge && shellBridge.showTab) shellBridge.showTab(next);
+    if (prev !== next) {
+      window.dispatchEvent(new CustomEvent('nano-view-tab', { detail: { tab: next } }));
+    }
+    renderHead();
+    for (const fn of renderListeners) { try { fn(); } catch { /* ignore */ } }
+  }
+  if ($('libraryBtn')) {
+    $('libraryBtn').addEventListener('click', () => setViewTab(ui.viewTab === 'library' ? 'editor' : 'library'));
+  }
+  if (shellBridge && shellBridge.onViewTab) {
+    shellBridge.onViewTab((tab) => setViewTab(tab, { notifyShell: false }));
+  }
+
   function renderAll() {
     const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
     notifyCabIRState();
@@ -4449,6 +4477,7 @@
     renderVeil();
     renderStatus();
     checkFirmware();
+    for (const fn of renderListeners) { try { fn(); } catch { /* ignore */ } }
     if (fk) {
       const again = document.querySelector('[data-fk="' + CSS.escape(fk) + '"]');
       if (again && again !== document.activeElement) again.focus({ preventScroll: true });
@@ -7580,6 +7609,258 @@
     }
   }
 
+  function canSendToPedal() {
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) return { ok: false, reason: busyWhy };
+    if (!state.connected) return { ok: false, reason: 'Connect your Nano Cortex to send presets to the pedal.' };
+    if (ui.presetUnknown || NanoLive.presetToken() === null) return { ok: false, reason: pedalUnread() || presetUnread() };
+    if (!NanoLive.presetSettled()) return { ok: false, reason: presetUnread() };
+    return { ok: true, reason: '' };
+  }
+
+  async function confirmAndApplyValidatedPreset({ validated, format, link, sound, pinnedLabel, checkPinned, switchToEditorOnApply = false, expressionDefaultOn = true, allowPersistentCabMic = true }) {
+    if (!state.library.loaded) await ensureLibrary();
+    { const err = checkPinned('before import started'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+    const plan = NanoPresetIO.planImport({
+      preset: validated.preset,
+      pedal: buildPedalSnapshot(),
+      effects: format.effects,
+      formatWarnings: validated.warnings || [],
+    });
+
+    // Confirmation summary before writing a single byte (shared by file Import, Library Send to Pedal, and MCP import_preset)
+    let capChoiceEl = null, cabChoiceEl = null, applyMicEl = null, applyExpEl = null;
+    const bodyNodes = [
+      el('p', {
+        text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. Nothing is saved on the pedal until you click Save or Save as'
+          + (allowPersistentCabMic && plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
+      }),
+    ];
+    if (isDirtyNow()) {
+      bodyNodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
+    }
+
+    // Loudness jump notices (same thresholds as MCP import_preset)
+    const loudNotices = window.NanoLibraryCore ? NanoLibraryCore.computeLoudnessNotices({
+      plan,
+      currentAmpLevelRaw: state.amp && state.amp.level,
+      currentCaptureVolumeDb: state.captureVolumeDb || 0,
+      currentCabLevelDb: state.cabIR && state.cabIR.levelDb,
+      cabLevelKnown: cabTone.known('level'),
+    }) : [];
+    if (loudNotices.length) {
+      bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-loudness' } },
+        el('h4', { text: 'Loudness change' }),
+        el('ul', { class: 'preset-io-list warn' }, ...loudNotices.map((m) => el('li', { text: m })))));
+    }
+
+    if (plan.capture.action === 'missing') {
+      capChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-capture-choice' }, 'aria-label': 'Missing capture handling' },
+        el('option', { value: 'keep', text: 'Keep current capture' }),
+        el('option', { value: 'bypass', text: 'Switch capture off' }));
+      const capCloudUuid = window.NanoLibraryCore ? NanoLibraryCore.normalizedCloudUuid(plan.capture.cloudId) : null;
+      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-capture' } },
+        el('p', { text: plan.capture.message }),
+        capChoiceEl,
+        capCloudUuid && openCloudCapture ? el('button', {
+          type: 'button',
+          class: 'btn ghost small',
+          dataset: { fk: 'import-missing-capture-cloud' },
+          style: 'margin-top:8px',
+          onclick: () => { Promise.resolve(openCloudCapture(capCloudUuid)).catch(() => {}); },
+        }, 'Open Capture on Cortex Cloud') : null));
+    }
+    if (plan.cab.action === 'missing') {
+      cabChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-cab-choice' }, 'aria-label': 'Missing cab handling' },
+        el('option', { value: 'keep', text: 'Keep current cab / IR' }),
+        el('option', { value: 'bypass', text: 'Switch cab / IR off' }));
+      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
+        el('p', { text: plan.cab.message }), cabChoiceEl));
+    }
+    if (allowPersistentCabMic && plan.cab.micChange) {
+      const mc = plan.cab.micChange;
+      applyMicEl = el('input', { type: 'checkbox', dataset: { fk: 'import-apply-cab-mic' } });
+      bodyNodes.push(el('label', { class: 'preset-io-opt' },
+        applyMicEl,
+        el('span', { text: 'Also update persistent cab slot ' + mc.slot + ' (“' + mc.cabName + '”) microphone to ' + mc.mic + ', position ' + mc.position + ' (changes slot ' + mc.slot + ' for every preset using it)' })));
+    }
+    if (!expressionDefaultOn && plan.expression && plan.expression.action === 'apply') {
+      applyExpEl = el('input', { type: 'checkbox', checked: false, dataset: { fk: 'import-apply-expression' } });
+      bodyNodes.push(el('label', { class: 'preset-io-opt' },
+        applyExpEl,
+        el('span', { text: 'Also apply expression pedal assignments as live edits (off by default)' })));
+    }
+    const allNotes = [
+      ...(!allowPersistentCabMic && plan.cab.micChange
+        ? ['Shared cab slot ' + plan.cab.micChange.slot + ' microphone will NOT be changed by Send to Pedal (change it in the Cab / IR inspector if wanted).']
+        : []),
+      ...plan.warnings,
+      ...plan.skipped,
+    ];
+    if (allNotes.length) {
+      bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
+        el('h4', { text: 'Notes & warnings' }),
+        el('ul', { class: 'preset-io-list warn' }, ...allNotes.map((w) => el('li', { text: w })))));
+    }
+
+    const choice = await modal({
+      title: 'Import “' + plan.preset.name + '”?',
+      wide: true,
+      content: el('div', { dataset: { fk: 'preset-import-modal' } }, ...bodyNodes),
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Import as live edits', primary: true }],
+    });
+    if (choice !== 'ok') return { canceled: true };
+
+    const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
+    const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
+    const applyCabMic = allowPersistentCabMic ? Boolean(applyMicEl && applyMicEl.checked) : false;
+    const applyExpression = applyExpEl ? Boolean(applyExpEl.checked) : Boolean(expressionDefaultOn);
+
+    { const err = checkPinned('while the dialog was open'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+    ui.lastAction = 'Importing “' + plan.preset.name + '”…';
+    render();
+    const result = await NanoPresetIO.applyImportPlan({
+      plan,
+      options: { missingCapture, missingCab, applyCabMic, applyExpression },
+      env: buildImportEnv(link, sound),
+    });
+
+    if (!result.ok) {
+      log('Import stopped (' + result.aborted + '): ' + result.message);
+      const hasPersistent = Array.isArray(result.persistentChanges) && result.persistentChanges.length > 0;
+      const abortTail = hasPersistent
+        ? 'The preset itself was not saved, but a persistent cab-slot change went out before stopping: ' + result.persistentChanges.join('; ') + '.'
+        : 'Nothing was saved.';
+      const content = el('div', { dataset: { fk: 'import-aborted' } },
+        el('p', { text: result.message }),
+        el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. ' + abortTail }));
+      await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return result;
+    }
+
+    log('Imported preset “' + result.presetName + '” as unsaved live edits (' + result.applied.length + ' steps'
+      + (result.skipped.length ? ', ' + result.skipped.length + ' skipped' : '')
+      + (result.failed.length ? ', ' + result.failed.length + ' failed' : '')
+      + (result.diffs.length ? ', ' + result.diffs.length + ' read-back diff(s)' : '') + ')');
+
+    if (switchToEditorOnApply) setViewTab('editor');
+
+    if (result.skipped.length || result.failed.length || result.diffs.length) {
+      const sections = [
+        el('p', { text: '“' + result.presetName + '” was applied to Preset ' + sound.n + ' as unsaved live edits. Choose Save, Save as, or Discard when ready.' }),
+      ];
+      if (result.skipped.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Skipped' }),
+          el('ul', { class: 'preset-io-list warn' }, ...result.skipped.map((s) => el('li', { text: s })))));
+      }
+      if (result.failed.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Could not apply' }),
+          el('ul', { class: 'preset-io-list err' }, ...result.failed.map((s) => el('li', { text: s })))));
+      }
+      if (result.diffs.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Differed on read-back' }),
+          el('ul', { class: 'preset-io-list warn' }, ...result.diffs.map((s) => el('li', { text: s })))));
+      }
+      await modal({
+        title: 'Imported “' + result.presetName + '” with notes',
+        wide: true,
+        content: el('div', { dataset: { fk: 'import-report' } }, ...sections),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+    } else {
+      toast('Imported “' + result.presetName + '” as unsaved edits. Save, Save as, or Discard when ready.');
+    }
+    return result;
+  }
+
+  async function sendLibraryPresetToPedal(presetDocOrOpts, optsArg = {}) {
+    // Synchronously check busy/connection and claim ownership + pin link/sound BEFORE ANY await (including library lookup)!
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
+
+    const loadPreset = presetDocOrOpts && typeof presetDocOrOpts.loadPreset === 'function' ? presetDocOrOpts.loadPreset : null;
+    const pinnedLink = presetDocOrOpts && presetDocOrOpts.pinnedLink !== undefined ? presetDocOrOpts.pinnedLink : ui.links;
+    const pinnedSound = (presetDocOrOpts && presetDocOrOpts.pinnedSound) || currentSound();
+    const link = pinnedLink, sound = pinnedSound;
+    const pinnedLabel = presetName(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const checkPinned = (phase) => {
+        if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+        if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+        return '';
+      };
+
+      let presetDoc = loadPreset ? null : presetDocOrOpts;
+      let warnings = (optsArg && Array.isArray(optsArg.warnings)) ? optsArg.warnings : [];
+      if (loadPreset) {
+        const loaded = await loadPreset();
+        { const err = checkPinned('while loading the preset from the library'); if (err) { toast(err); return { ok: false, error: err }; } }
+        if (!loaded || !loaded.ok || !loaded.preset) {
+          const why = (loaded && loaded.error) || 'Could not load preset from library.';
+          toast(why);
+          return { ok: false, error: why };
+        }
+        presetDoc = loaded.preset;
+        warnings = Array.isArray(loaded.warnings) ? loaded.warnings : [];
+      }
+
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      { const err = checkPinned('while waiting for the pedal'); if (err) { toast(err); return { ok: false, error: err }; } }
+      if (!NanoLive.presetSettled()) {
+        const why = presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+      if (!(await stopAnyAudition('sending a library preset'))) return { ok: false, error: 'audition active' };
+      { const err = checkPinned('while stopping the preview'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Could not send preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+      { const err = checkPinned('while loading preset format'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      const validated = NanoPresetIO.validatePresetFile(JSON.stringify(presetDoc), format.checker);
+      if (!validated.ok) {
+        const shown = validated.errors.slice(0, 12);
+        const content = el('div', { dataset: { fk: 'import-errors' } },
+          el('p', { text: 'This library preset is not valid, so nothing was sent to the pedal:' }),
+          el('ul', { class: 'preset-io-list err' }, ...shown.map((e) => el('li', { text: (e.path ? e.path + ': ' : '') + e.message }))));
+        await modal({ title: 'Cannot send preset', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, errors: validated.errors };
+      }
+      if (warnings.length && !validated.warnings.length) validated.warnings = warnings;
+
+      return await confirmAndApplyValidatedPreset({
+        validated,
+        format,
+        link,
+        sound,
+        pinnedLabel,
+        checkPinned,
+        switchToEditorOnApply: true,
+        expressionDefaultOn: false,
+        allowPersistentCabMic: false,
+      });
+    } finally {
+      state.fileBusy = false;
+      ui.presetIOBusy = false;
+      ui.lastAction = '';
+      render();
+    }
+  }
+
   async function doImportPreset() {
     // Synchronously check busy/connection and claim import ownership + pin target BEFORE the first await!
     const busyWhy = presetIOBusyReason();
@@ -7640,124 +7921,15 @@
         return { ok: false, errors: validated.errors };
       }
 
-      if (!state.library.loaded) await ensureLibrary();
-      { const err = checkPinned('before import started'); if (err) { toast(err); return { ok: false, error: err }; } }
-
-      const plan = NanoPresetIO.planImport({
-        preset: validated.preset,
-        pedal: buildPedalSnapshot(),
-        effects: format.effects,
-        formatWarnings: validated.warnings,
+      return await confirmAndApplyValidatedPreset({
+        validated,
+        format,
+        link,
+        sound,
+        pinnedLabel,
+        checkPinned,
+        switchToEditorOnApply: false,
       });
-
-      // Confirmation summary before writing a single byte (FORMAT.md §Checks step 5)
-      let capChoiceEl = null, cabChoiceEl = null, applyMicEl = null;
-      const bodyNodes = [
-        el('p', {
-          text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. The preset itself is not saved until you choose Save or Save as'
-            + (plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
-        }),
-      ];
-      if (isDirtyNow()) {
-        bodyNodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
-      }
-      if (plan.capture.action === 'missing') {
-        capChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-capture-choice' }, 'aria-label': 'Missing capture handling' },
-          el('option', { value: 'keep', text: 'Keep current capture' }),
-          el('option', { value: 'bypass', text: 'Switch capture off' }));
-        bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-capture' } },
-          el('p', { text: plan.capture.message }), capChoiceEl));
-      }
-      if (plan.cab.action === 'missing') {
-        cabChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-cab-choice' }, 'aria-label': 'Missing cab handling' },
-          el('option', { value: 'keep', text: 'Keep current cab / IR' }),
-          el('option', { value: 'bypass', text: 'Switch cab / IR off' }));
-        bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
-          el('p', { text: plan.cab.message }), cabChoiceEl));
-      }
-      if (plan.cab.micChange) {
-        const mc = plan.cab.micChange;
-        applyMicEl = el('input', { type: 'checkbox', dataset: { fk: 'import-apply-cab-mic' } });
-        bodyNodes.push(el('label', { class: 'preset-io-opt' },
-          applyMicEl,
-          el('span', { text: 'Also update persistent cab slot ' + mc.slot + ' (“' + mc.cabName + '”) microphone to ' + mc.mic + ', position ' + mc.position + ' (changes slot ' + mc.slot + ' for every preset using it)' })));
-      }
-      const allNotes = [...plan.warnings, ...plan.skipped];
-      if (allNotes.length) {
-        bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
-          el('h4', { text: 'Notes & warnings' }),
-          el('ul', { class: 'preset-io-list warn' }, ...allNotes.map((w) => el('li', { text: w })))));
-      }
-
-      const choice = await modal({
-        title: 'Import “' + plan.preset.name + '”?',
-        wide: true,
-        content: el('div', { dataset: { fk: 'preset-import-modal' } }, ...bodyNodes),
-        buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Import as live edits', primary: true }],
-      });
-      if (choice !== 'ok') return { canceled: true };
-
-      const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
-      const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
-      const applyCabMic = Boolean(applyMicEl && applyMicEl.checked);
-
-      { const err = checkPinned('while the dialog was open'); if (err) { toast(err); return { ok: false, error: err }; } }
-
-      ui.lastAction = 'Importing “' + plan.preset.name + '”…';
-      render();
-      const result = await NanoPresetIO.applyImportPlan({
-        plan,
-        options: { missingCapture, missingCab, applyCabMic },
-        env: buildImportEnv(link, sound),
-      });
-
-      if (!result.ok) {
-        log('Import stopped (' + result.aborted + '): ' + result.message);
-        const hasPersistent = Array.isArray(result.persistentChanges) && result.persistentChanges.length > 0;
-        const abortTail = hasPersistent
-          ? 'The preset itself was not saved, but a persistent cab-slot change went out before stopping: ' + result.persistentChanges.join('; ') + '.'
-          : 'Nothing was saved.';
-        const content = el('div', { dataset: { fk: 'import-aborted' } },
-          el('p', { text: result.message }),
-          el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. ' + abortTail }));
-        await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-        return result;
-      }
-
-      log('Imported preset “' + result.presetName + '” as unsaved live edits (' + result.applied.length + ' steps'
-        + (result.skipped.length ? ', ' + result.skipped.length + ' skipped' : '')
-        + (result.failed.length ? ', ' + result.failed.length + ' failed' : '')
-        + (result.diffs.length ? ', ' + result.diffs.length + ' read-back diff(s)' : '') + ')');
-
-      if (result.skipped.length || result.failed.length || result.diffs.length) {
-        const sections = [
-          el('p', { text: '“' + result.presetName + '” was applied to Preset ' + sound.n + ' as unsaved live edits. Choose Save, Save as, or Discard when ready.' }),
-        ];
-        if (result.skipped.length) {
-          sections.push(el('div', { class: 'preset-io-section' },
-            el('h4', { text: 'Skipped' }),
-            el('ul', { class: 'preset-io-list warn' }, ...result.skipped.map((s) => el('li', { text: s })))));
-        }
-        if (result.failed.length) {
-          sections.push(el('div', { class: 'preset-io-section' },
-            el('h4', { text: 'Could not apply' }),
-            el('ul', { class: 'preset-io-list err' }, ...result.failed.map((s) => el('li', { text: s })))));
-        }
-        if (result.diffs.length) {
-          sections.push(el('div', { class: 'preset-io-section' },
-            el('h4', { text: 'Differed on read-back' }),
-            el('ul', { class: 'preset-io-list warn' }, ...result.diffs.map((s) => el('li', { text: s })))));
-        }
-        await modal({
-          title: 'Imported “' + result.presetName + '” with notes',
-          wide: true,
-          content: el('div', { dataset: { fk: 'import-report' } }, ...sections),
-          buttons: [{ id: 'ok', label: 'OK', primary: true }],
-        });
-      } else {
-        toast('Imported “' + result.presetName + '” as unsaved edits. Save, Save as, or Discard when ready.');
-      }
-      return result;
     } finally {
       state.fileBusy = false;
       ui.presetIOBusy = false;
@@ -9184,6 +9356,11 @@
     ensureLibrary, loadFromLibrary, scanUsage, startIRPreview, stopIRPreview, stopCapturePreview,
     receivePreview, receiveCapture,
     ensurePresetFormat, buildPedalSnapshot, exportCurrentPresetData, runAgentImport,
+    stageColor, setViewTab, getViewTab: () => ui.viewTab || 'editor', canSendToPedal, sendLibraryPresetToPedal,
+    openCloudCapture: (id) => (openCloudCapture ? openCloudCapture(id) : false),
+    hasCloudCaptureOpener: () => Boolean(openCloudCapture),
+    onRender: (fn) => { if (typeof fn === 'function') renderListeners.push(fn); },
+    doBackupPedal,
     modal, toast, render, el, keyLabel, openLink, linkEl, toggleSwitch, setRow, setNote,
     openSettings, addSettingsPage: (page) => { settingsPages.push(page); }, addGeneralRows: (fn) => { generalRows.push(fn); },
     log: (line) => log(line),

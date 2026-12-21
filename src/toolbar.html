@@ -34,6 +34,7 @@
 <body>
   <div class="tabs">
     <button id="t-editor" class="on">Editor</button>
+    <button id="t-library">Library</button>
     <button id="t-cloud">Cortex Cloud</button>
   </div>
 
@@ -67,8 +68,9 @@
     const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
     document.documentElement.style.setProperty('--on-accent', lum > 0.6 ? '#121212' : '#ffffff');
   });
-  $('t-editor').onclick = () => window.shell.showTab('editor');
-  $('t-cloud').onclick  = () => window.shell.showTab('cloud');
+  $('t-editor').onclick  = () => window.shell.showTab('editor');
+  $('t-library').onclick = () => window.shell.showTab('library');
+  $('t-cloud').onclick   = () => window.shell.showTab('cloud');
   $('e-reload').onclick = () => window.shell.reloadEditor();
   $('c-back').onclick   = () => window.shell.cloud('back');
   $('c-fwd').onclick    = () => window.shell.cloud('forward');
@@ -109,6 +111,7 @@
 
   window.shell.onTab((tab) => {
     $('t-editor').classList.toggle('on', tab === 'editor');
+    $('t-library').classList.toggle('on', tab === 'library');
     $('t-cloud').classList.toggle('on', tab === 'cloud');
     $('g-editor').classList.toggle('on', tab === 'editor');
     $('g-cloud').classList.toggle('on', tab === 'cloud');

@@ -753,6 +753,15 @@ async function run() {
       && defaultLibraryDir({ platform: 'linux', home: '/home/alice', env: { XDG_CONFIG_HOME: '/nonexistent-dir' } }) === path.join('/home/alice', 'Documents', 'Nano Cortex Library'));
 
     // Hard capture & WAV guards
+    const validMinimalWav = (() => {
+      const b = Buffer.alloc(48);
+      b.write('RIFF', 0, 'ascii'); b.writeUInt32LE(40, 4); b.write('WAVE', 8, 'ascii');
+      b.write('fmt ', 12, 'ascii'); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20);
+      b.writeUInt16LE(1, 22); b.writeUInt32LE(48000, 24); b.writeUInt32LE(96000, 28);
+      b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
+      b.write('data', 36, 'ascii'); b.writeUInt32LE(4, 40);
+      return b;
+    })();
     check('library filename & WAV header guards reject .cns/.nam/.bin/.aidata and non-WAVE files',
       !isAllowedLibraryFilename('preset', 'amp.cns')
       && !isAllowedLibraryFilename('preset', 'amp.nam')
@@ -762,7 +771,8 @@ async function run() {
       && isAllowedLibraryFilename('preset', 'blues-club-9f2c1a7b.nano-preset.json')
       && isAllowedLibraryFilename('ir', '0123456789abcdef0123456789abcdef.wav')
       && !isAllowedLibraryFilename('ir', 'model.cns')
-      && isValidRiffWave(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'latin1'))
+      && isValidRiffWave(validMinimalWav)
+      && !isValidRiffWave(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'latin1'))
       && !isValidRiffWave(Buffer.from('NOTAWAVE1234', 'latin1')));
 
     const baseDoc = JSON.parse(exp.json);
