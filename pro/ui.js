@@ -3829,7 +3829,7 @@
       if (d) {
         d.info = null; d.alive = null; d.settings = null; d.reading = false;
         d.settingsRequestedForConnection = false;
-        d.settingsSeq = 0; d.settingsAt = 0; d.reportedMuteOutput = null; d.reportedMuteOutputRaw = null;
+        d.settingsSeq = 0; d.settingsAt = 0; d.reportedMuteOutput = null; d.reportedMuteOutputRaw = null; d.muteConfirmActive = false;
         d.monitorPending = {}; d.monitorAcks.length = 0;
         clearTimeout(d.monitorReadTimer); d.monitorReadTimer = null;
       }
@@ -6288,7 +6288,7 @@
   const USB_DB = { min: -20, max: 0, step: 0.5 };
   const dev = { info: null, alive: null, settings: null, reading: false, redraw: null, capWait: null,
     monitorPending: {}, monitorAcks: [], monitorReadTimer: null, muteInputRevision: 0,
-    settingsRequestedForConnection: false, settingsSeq: 0, settingsAt: 0, reportedMuteOutput: null, reportedMuteOutputRaw: null };
+    settingsRequestedForConnection: false, settingsSeq: 0, settingsAt: 0, reportedMuteOutput: null, reportedMuteOutputRaw: null, muteConfirmActive: false };
   window.__dev = dev;
   // Tuner and Mute Input: the pedal still reports the input muted after the tuner closes, but its audio path needs a
   // fresh off → on edge to mute again (seen on a pedal, #14). So: note the mute when the tuner opens; when it closes,
@@ -6350,10 +6350,11 @@
     if (dev.redraw) dev.redraw();
   }
   function requestDeviceSettings() {
-    if (!state.connected) return;
-    writeC304('Read device settings', buildFrame([0x08, 0x03], DEV_MSG.SETTINGS_REQ));
+    if (!state.connected) return Promise.resolve(false);
+    return writeC304('Read device settings', buildFrame([0x08, 0x03], DEV_MSG.SETTINGS_REQ));
   }
   function requestMonitorRead() {
+    if (dev.muteConfirmActive) return;
     clearTimeout(dev.monitorReadTimer);
     dev.monitorReadTimer = setTimeout(() => {
       dev.monitorReadTimer = null;
@@ -7801,19 +7802,24 @@
   }
 
   // Requests a fresh type 65 -> type 66 read-back and returns the exact raw field 16 byte (0 or 1; non-0/1 rejected).
+  // Only accepts a type-66 reply that arrives strictly AFTER the type-65 request has been sent.
   async function readFreshMuteOutput({ timeoutMs = 3000, retries = 1 } = {}) {
     const link = ui.links;
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (!state.connected || ui.links !== link) {
         return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
       }
-      const beforeSeq = dev.settingsSeq;
-      requestDeviceSettings();
-      const got = await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > beforeSeq, timeoutMs);
+      const reqSent = await requestDeviceSettings();
       if (!state.connected || ui.links !== link) {
         return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
       }
-      if (got && dev.settingsSeq > beforeSeq) {
+      if (!reqSent) continue;
+      const afterReqSeq = dev.settingsSeq;
+      const got = await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > afterReqSeq, timeoutMs);
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      if (got && dev.settingsSeq > afterReqSeq) {
         return {
           ok: true,
           fresh: true,
@@ -7832,8 +7838,9 @@
   }
 
   // Writes Mute Guitar Output (type 67 field 13) and genuinely confirms a FRESH post-write read-back
-  // from type 66 field 16 === (want ? 1 : 0). Never accepts mid-write stale reports, cached UI state,
-  // or non-1 nonzero bytes, and never reports a stale pre-write OFF on dropped readbacks.
+  // from type 66 field 16 === (want ? 1 : 0). Strictly sends a post-write type-65 request and ONLY accepts
+  // a type-66 report arriving AFTER that post-write type-65 request is sent; resets prior attempt state
+  // before every retry so a dropped retry reply never falls back to a prior attempt's OFF report.
   async function setAndConfirmMuteOutput(want, { timeoutMs = 3000, retries = 1 } = {}) {
     want = Boolean(want);
     const wantRaw = want ? 1 : 0;
@@ -7842,84 +7849,110 @@
     let lastFreshRaw = null;
     let lastFreshBool = null;
 
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      if (!state.connected || ui.links !== link || !dev.settings) {
-        return {
-          ok: false,
-          confirmed: false,
-          fresh: false,
-          reportedMuteOutput: null,
-          reportedMuteOutputRaw: null,
-          error: 'Connection lost while setting Mute Guitar Output.',
-        };
-      }
-      const writeP = writeMonitorSetting('muteOutput', want);
-      const sent = writeP ? await writeP : false;
-      if (!state.connected || ui.links !== link) {
-        return {
-          ok: false,
-          confirmed: false,
-          fresh: false,
-          reportedMuteOutput: null,
-          reportedMuteOutputRaw: null,
-          error: 'Connection lost while setting Mute Guitar Output.',
-        };
-      }
-      if (!sent) continue;
+    dev.muteConfirmActive = true;
+    clearTimeout(dev.monitorReadTimer);
+    dev.monitorReadTimer = null;
+    try {
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        // Invalidate any readback from a previous attempt before sending a new write!
+        lastFreshReply = false;
+        lastFreshRaw = null;
+        lastFreshBool = null;
 
-      // Capture sequence strictly AFTER the write completes so any mid-write/pre-write report is ignored!
-      const afterWriteSeq = dev.settingsSeq;
-      const askTimer = setTimeout(() => {
-        if (state.connected && ui.links === link && dev.settingsSeq === afterWriteSeq) requestDeviceSettings();
-      }, 120);
-      const got = await waitUntil(
-        () => !state.connected || ui.links !== link || (dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw === wantRaw),
-        timeoutMs
-      );
-      clearTimeout(askTimer);
-      if (!state.connected || ui.links !== link) {
-        return {
-          ok: false,
-          confirmed: false,
-          fresh: false,
-          reportedMuteOutput: null,
-          reportedMuteOutputRaw: null,
-          error: 'Connection lost while confirming Mute Guitar Output.',
-        };
-      }
-      if (dev.settingsSeq > afterWriteSeq) {
-        lastFreshReply = true;
-        lastFreshRaw = dev.reportedMuteOutputRaw;
-        lastFreshBool = dev.reportedMuteOutput;
-      }
-      if (got && dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw === wantRaw) {
-        return {
-          ok: true,
-          confirmed: true,
-          fresh: true,
-          reportedMuteOutput: dev.reportedMuteOutput,
-          reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
-        };
-      }
-      if (dev.settingsSeq > afterWriteSeq && dev.reportedMuteOutputRaw !== wantRaw) {
-        const seq2 = dev.settingsSeq;
-        requestDeviceSettings();
-        await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > seq2, Math.min(800, timeoutMs));
-        if (state.connected && ui.links === link && dev.settingsSeq > seq2) {
+        if (!state.connected || ui.links !== link || !dev.settings) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while setting Mute Guitar Output.',
+          };
+        }
+        const writeP = writeMonitorSetting('muteOutput', want);
+        const sent = writeP ? await writeP : false;
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while setting Mute Guitar Output.',
+          };
+        }
+        if (!sent) continue;
+
+        // Explicitly send the post-write type-65 request and capture afterReqSeq AFTER it is sent,
+        // so any delayed pre-write type-66 arriving before type-65 goes out is strictly ignored!
+        clearTimeout(dev.monitorReadTimer);
+        dev.monitorReadTimer = null;
+        const reqSent = await requestDeviceSettings();
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while confirming Mute Guitar Output.',
+          };
+        }
+        if (!reqSent) continue;
+
+        const afterReqSeq = dev.settingsSeq;
+        const got = await waitUntil(
+          () => !state.connected || ui.links !== link || (dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw === wantRaw),
+          timeoutMs
+        );
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while confirming Mute Guitar Output.',
+          };
+        }
+        if (dev.settingsSeq > afterReqSeq) {
           lastFreshReply = true;
           lastFreshRaw = dev.reportedMuteOutputRaw;
           lastFreshBool = dev.reportedMuteOutput;
-          if (dev.reportedMuteOutputRaw === wantRaw) {
-            return {
-              ok: true,
-              confirmed: true,
-              fresh: true,
-              reportedMuteOutput: dev.reportedMuteOutput,
-              reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
-            };
+        }
+        if (got && dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw === wantRaw) {
+          return {
+            ok: true,
+            confirmed: true,
+            fresh: true,
+            reportedMuteOutput: dev.reportedMuteOutput,
+            reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+          };
+        }
+        if (dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw !== wantRaw) {
+          const reqSent2 = await requestDeviceSettings();
+          if (state.connected && ui.links === link && reqSent2) {
+            const seq2 = dev.settingsSeq;
+            await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > seq2, Math.min(800, timeoutMs));
+            if (state.connected && ui.links === link && dev.settingsSeq > seq2) {
+              lastFreshReply = true;
+              lastFreshRaw = dev.reportedMuteOutputRaw;
+              lastFreshBool = dev.reportedMuteOutput;
+              if (dev.reportedMuteOutputRaw === wantRaw) {
+                return {
+                  ok: true,
+                  confirmed: true,
+                  fresh: true,
+                  reportedMuteOutput: dev.reportedMuteOutput,
+                  reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+                };
+              }
+            }
           }
         }
       }
+    } finally {
+      dev.muteConfirmActive = false;
     }
     delete dev.monitorPending.muteOutput;
     if (dev.settings && typeof dev.reportedMuteOutput === 'boolean') {

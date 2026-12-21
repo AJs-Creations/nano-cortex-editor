@@ -390,18 +390,24 @@ async function run() {
       check('backupGet detects sha256 tampering', !tampered.ok && /sha256/i.test(tampered.error || ''), tampered);
 
       // Crash-recovery fallback when interrupted-backup.json is missing but manifest has inProgress:true
-      const cCrash = await lib.backupCreate({
-        startedAt: '2026-12-21T10:20:00Z',
-        manifest: { state: 'in_progress', inProgress: true, originPreset: 5, originalMuteOutput: false, muteWasForcedOn: true, muteConfirmed: true },
-      });
-      const crashFound = await lib.backupInterrupted();
-      check('backupInterrupted detects leftover inProgress manifest even if marker file is missing',
-        crashFound.ok && crashFound.interrupted && crashFound.interrupted.backupId === cCrash.backupId && crashFound.interrupted.originPreset === 5,
-        crashFound);
-      await lib.backupClearInterrupted({ backupId: cCrash.backupId, muteRestored: true });
-      const afterClear = await lib.backupInterrupted();
-      check('backupClearInterrupted clears recovery state cleanly',
-        afterClear.ok && afterClear.interrupted === null, afterClear);
+      const tmpCrash = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-crash-'));
+      try {
+        const libCrash = createPresetLibrary({ dir: tmpCrash, formatDir });
+        const cCrash = await libCrash.backupCreate({
+          startedAt: '2026-12-21T10:20:00Z',
+          manifest: { state: 'in_progress', inProgress: true, originPreset: 5, originalMuteOutput: false, muteWasForcedOn: true, muteConfirmed: true },
+        });
+        const crashFound = await libCrash.backupInterrupted();
+        check('backupInterrupted detects leftover inProgress manifest even if marker file is missing',
+          crashFound.ok && crashFound.interrupted && crashFound.interrupted.backupId === cCrash.backupId && crashFound.interrupted.originPreset === 5,
+          crashFound);
+        await libCrash.backupClearInterrupted({ backupId: cCrash.backupId, muteRestored: true });
+        const afterClear = await libCrash.backupInterrupted();
+        check('backupClearInterrupted clears recovery state cleanly',
+          afterClear.ok && afterClear.interrupted === null, afterClear);
+      } finally {
+        fs.rmSync(tmpCrash, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -733,6 +739,39 @@ async function run() {
       check('Finding 6c (P1): backup operations coordinate under shared persistent .index.lock flock',
         held.ok && blockedRes && !blockedRes.ok && /lock/i.test(blockedRes.error || ''),
         { heldOk: held.ok, blockedRes });
+
+      // 14d (Round-2 Finding 3a): parseable invalid existing manifest (e.g. {}) MUST fail closed, NOT default to in_progress!
+      const cInvalid = await lib.backupCreate({ startedAt: '2026-12-21T11:06:00Z', manifest: { state: 'in_progress', inProgress: true } });
+      fs.writeFileSync(path.join(tmp, 'backups', cInvalid.backupId, MANIFEST_FILENAME), '{}\n', 'utf8');
+      const overwriteInvalid = await lib.backupSave({
+        backupId: cInvalid.backupId,
+        backup: emptyBackup,
+        manifest: { state: 'complete', inProgress: false },
+      });
+      const jsonWrittenOnInvalid = fs.existsSync(path.join(tmp, 'backups', cInvalid.backupId, BACKUP_FILENAME));
+      check('Round-2 Finding 3a (P1): parseable invalid existing manifest ({}) fails closed and refuses overwrite',
+        !overwriteInvalid.ok && /invalid|corrupt/i.test(overwriteInvalid.error || '') && !jsonWrittenOnInvalid,
+        { overwriteInvalid, jsonWrittenOnInvalid });
+
+      // 14e (Round-2 Finding 3b): backup-only save (without manifest arg) updates manifest backupSha256 atomically so backupGet succeeds!
+      const cBackupOnly = await lib.backupCreate({ startedAt: '2026-12-21T11:07:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 2 } });
+      const firstSave = await lib.backupSave({
+        backupId: cBackupOnly.backupId,
+        backup: emptyBackup,
+        manifest: { state: 'in_progress', inProgress: true, originPreset: 2 },
+      });
+      const updatedBackup = structuredClone(emptyBackup);
+      updatedBackup.origin.exportedAt = '2026-12-21T11:07:30Z';
+      const backupOnlySave = await lib.backupSave({
+        backupId: cBackupOnly.backupId,
+        backup: updatedBackup,
+      });
+      const afterBackupOnly = await lib.backupGet({ backupId: cBackupOnly.backupId });
+      check('Round-2 Finding 3b (P1): backup-only save keeps manifest backupSha256 consistent so backupGet passes integrity check',
+        firstSave.ok && backupOnlySave.ok && backupOnlySave.sha256 !== firstSave.sha256
+        && afterBackupOnly.ok && afterBackupOnly.manifest.backupSha256 === backupOnlySave.sha256
+        && afterBackupOnly.backup.origin.exportedAt === '2026-12-21T11:07:30Z',
+        { firstSha: firstSave.sha256, secondSha: backupOnlySave.sha256, afterBackupOnly });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

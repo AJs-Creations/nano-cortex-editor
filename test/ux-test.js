@@ -7940,6 +7940,114 @@ async function run() {
         && !txDrop.some((t) => /Preset change/.test(t))
         && dropBannerHidden === false && dropMarkerExists === true,
         JSON.stringify({ wireMuteCheck, dropRes, dropBannerHidden, dropMarkerExists }));
+
+      // B3c. Astra Round-2 timing regressions (P0 delayed pre-write type-66 ON before post-write type-65;
+      //      P1 retry ON applies with dropped replies after attempt-1 OFF MUST NOT clear recovery marker!)
+      const round2Timing = await js(`(async () => {
+        // 1. P0: delayed pre-write type-66 ON arrives AFTER write completion, BEFORE post-write type-65 finishes sending.
+        //    Post-write type-65 replies are dropped: setAndConfirmMuteOutput MUST ignore the delayed pre-write ON!
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.dropDeviceSettings = true;
+        const origWrite = state.c304.writeValueWithResponse;
+        let injectedBeforeReq = false;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (!injectedBeforeReq && /Read device settings/.test(last)) {
+            injectedBeforeReq = true;
+            // Delayed pre-write type-66 ON arriving between write completion and post-write type-65 being sent!
+            const delayedPreWriteOn = buildFrame([0x08, 0x01, 0x18, 0x01, 0x80, 0x01, 0x01], 66);
+            window.handleTypedMessage(delayedPreWriteOn);
+          }
+          return origWrite(bytes);
+        };
+        let delayedOnRes;
+        try {
+          delayedOnRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 0 });
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.dropDeviceSettings = false;
+        }
+
+        // 2. P1: Attempt 1 gets fresh OFF readback; Attempt 2 (retry) APPLIES Mute ON, but all Attempt-2 replies drop!
+        //    setAndConfirmMuteOutput MUST invalidate Attempt-1's OFF and return fresh:false, reportedMuteOutput:null!
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        await new Promise((r) => setTimeout(r, 40));
+        __demo.hooks.ignoreMuteOutput = true;   // Attempt 1 write ignored -> post-write type-66 reports OFF!
+        let writeCount = 0;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            writeCount++;
+            if (writeCount === 2) {
+              // Attempt 2 actually turns Mute ON on the pedal, but its type-66 replies drop!
+              __demo.hooks.ignoreMuteOutput = false;
+              __demo.hooks.dropDeviceSettings = true;
+            }
+          }
+          return origWrite(bytes);
+        };
+        let retryDropRes, retryPedalMute;
+        try {
+          retryDropRes = await __backup.setAndConfirmMuteOutput(true, { timeoutMs: 250, retries: 1 });
+          retryPedalMute = __devDemo.store.muteOutput;
+        } finally {
+          state.c304.writeValueWithResponse = origWrite;
+          __demo.hooks.ignoreMuteOutput = false;
+          __demo.hooks.dropDeviceSettings = false;
+          __devDemo.store.muteOutput = false;
+          __devDemo.emitSettings();
+        }
+        return { injectedBeforeReq, delayedOnRes, writeCount, retryDropRes, retryPedalMute };
+      })()`);
+      await settle();
+
+      // Verify full doBackupPedal with Attempt-1 OFF -> Attempt-2 ON + dropped replies KEEPS recovery banner/marker!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false;
+        __devDemo.emitSettings();
+        __demo.hooks.ignoreMuteOutput = true;
+        window.__r2OrigWrite = state.c304.writeValueWithResponse;
+        window.__r2Writes = 0;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const last = (__ui.logs.at(-1) || { text: '' }).text;
+          if (/Mute Outputs 1L\\/2R ON/.test(last)) {
+            window.__r2Writes++;
+            if (window.__r2Writes === 2) {
+              __demo.hooks.ignoreMuteOutput = false;
+              __demo.hooks.dropDeviceSettings = true;
+            }
+          }
+          return window.__r2OrigWrite(bytes);
+        };
+      })()`);
+      await settle();
+      const pRetryDrop = js('__backup.start()');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 8000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")');
+      const r2BackupRes = await pRetryDrop;
+      const r2BannerHidden = await js('document.getElementById("backupRecoveryNotice").hidden');
+      const r2MarkerExists = fs.existsSync(path.join(agentT.libraryDir, 'backups', 'interrupted-backup.json'));
+      const r2PedalMuted = await js('__devDemo.store.muteOutput');
+      await js('if (window.__r2OrigWrite) { state.c304.writeValueWithResponse = window.__r2OrigWrite; delete window.__r2OrigWrite; } delete window.__r2Writes; __demo.hooks.ignoreMuteOutput = false; __demo.hooks.dropDeviceSettings = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await click('[data-fk="backup-recovery-dismiss"]');
+      await waitFor('document.getElementById("backupRecoveryNotice").hidden === true', 4000);
+
+      check('Astra Round-2 timing regressions: delayed pre-write type-66 ON before type-65 ignored; retry ON with dropped replies keeps recovery banner',
+        round2Timing.injectedBeforeReq === true
+        && round2Timing.delayedOnRes.confirmed === false && round2Timing.delayedOnRes.fresh === false
+        && round2Timing.writeCount === 2 && round2Timing.retryPedalMute === true
+        && round2Timing.retryDropRes.confirmed === false && round2Timing.retryDropRes.fresh === false
+        && round2Timing.retryDropRes.reportedMuteOutput === null
+        && r2BackupRes && !r2BackupRes.ok && r2BackupRes.code === 'mute_unconfirmed' && r2BackupRes.switchedAny === false
+        && r2PedalMuted === true && r2BannerHidden === false && r2MarkerExists === true,
+        JSON.stringify({ round2Timing, r2BackupRes, r2PedalMuted, r2BannerHidden, r2MarkerExists }));
     }
 
     // B4. Full happy-path muted 64-preset backup:

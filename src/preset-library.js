@@ -169,10 +169,23 @@ function sanitizePresetSlotNum(v) {
   return Number.isInteger(n) && n >= 1 && n <= 64 ? n : null;
 }
 
+const VALID_MANIFEST_STATES = new Set(['in_progress', 'complete', 'partial', 'cancelled', 'interrupted', 'failed']);
+
+// Strict validation for an existing manifest.json read from disk: never default missing fields to in_progress!
+function isValidExistingManifestShape(parsed, expectedBackupId) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (parsed.schemaVersion !== MANIFEST_SCHEMA_VERSION) return false;
+  if (parsed.backupId !== expectedBackupId) return false;
+  if (typeof parsed.state !== 'string' || !VALID_MANIFEST_STATES.has(parsed.state)) return false;
+  if (typeof parsed.inProgress !== 'boolean') return false;
+  if (parsed.state === 'in_progress' && parsed.inProgress !== true) return false;
+  if (parsed.state !== 'in_progress' && parsed.inProgress !== false) return false;
+  return true;
+}
+
 function sanitizeManifest(raw, backupId) {
   const m = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const validStates = new Set(['in_progress', 'complete', 'partial', 'cancelled', 'interrupted', 'failed']);
-  const state = validStates.has(m.state) ? m.state : 'in_progress';
+  const state = VALID_MANIFEST_STATES.has(m.state) ? m.state : 'in_progress';
   const c = m.counts && typeof m.counts === 'object' ? m.counts : {};
   const nonNegInt = (x) => (Number.isInteger(x) && x >= 0 ? x : 0);
   const bypassedUnreadSlots = Array.isArray(m.bypassedUnreadSlots)
@@ -195,7 +208,7 @@ function sanitizeManifest(raw, backupId) {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     backupId,
     state,
-    inProgress: Boolean(m.inProgress),
+    inProgress: state === 'in_progress' ? true : Boolean(m.inProgress),
     interrupted: Boolean(m.interrupted),
     incomplete: Boolean(m.incomplete),
     startedAt: sanitizeIso(m.startedAt, nowIso),
@@ -943,11 +956,16 @@ function createPresetLibrary({
       if (existingManifestPresent) {
         const mRd = await readBoundedRegularFile(manifestPath, MAX_MANIFEST_BYTES);
         if (!mRd.ok) return { ok: false, error: 'Could not read existing backup manifest.json: ' + mRd.error };
+        let parsedExisting;
         try {
-          existingManifest = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId);
+          parsedExisting = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes));
         } catch {
           return { ok: false, error: 'Existing backup manifest.json is corrupt; refusing to overwrite.' };
         }
+        if (!isValidExistingManifestShape(parsedExisting, backupId)) {
+          return { ok: false, error: 'Existing backup manifest.json is invalid; refusing to overwrite.' };
+        }
+        existingManifest = sanitizeManifest(parsedExisting, backupId);
         if (isFinalizedManifest(existingManifest)) {
           return { ok: false, finalized: true, error: 'Backup folder “' + backupId + '” is already finalized and cannot be overwritten.' };
         }
@@ -1007,6 +1025,16 @@ function createPresetLibrary({
         if (sha256) merged.backupSha256 = sha256;
         else if (!merged.backupSha256 && existingManifest && existingManifest.backupSha256) merged.backupSha256 = existingManifest.backupSha256;
         savedManifest = sanitizeManifest(merged, backupId);
+        manifestBuf = Buffer.from(JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
+        if (manifestBuf.length > MAX_MANIFEST_BYTES) {
+          return { ok: false, error: 'Backup manifest exceeds size limit.' };
+        }
+      } else if (backupBuf !== null) {
+        // Backup-only save: keep manifest.json's backupSha256 strictly consistent with backup.nano-backup.json!
+        const baseManifest = existingManifest
+          ? { ...existingManifest, backupSha256: sha256 }
+          : { state: 'in_progress', inProgress: true, backupSha256: sha256 };
+        savedManifest = sanitizeManifest(baseManifest, backupId);
         manifestBuf = Buffer.from(JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
         if (manifestBuf.length > MAX_MANIFEST_BYTES) {
           return { ok: false, error: 'Backup manifest exceeds size limit.' };
@@ -1201,7 +1229,9 @@ function createPresetLibrary({
               const prev = sanitizeManifest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(mRd.bytes)), backupId);
               const next = sanitizeManifest({
                 ...prev,
+                state: prev.state === 'in_progress' ? 'interrupted' : prev.state,
                 inProgress: false,
+                interrupted: prev.state === 'in_progress' ? true : prev.interrupted,
                 muteRestored: arg.muteRestored ? true : prev.muteRestored,
                 recoveryDismissed: arg.dismissed ? true : prev.recoveryDismissed,
               }, backupId);
