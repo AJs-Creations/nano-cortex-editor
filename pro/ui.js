@@ -145,8 +145,10 @@
     presetIOBusy: false,
     backupBusy: false,
     restoreBusy: false,
+    restoreRecoveryBusy: false,
     interruptedBackup: null,
     activeRestoreJournal: null,
+    restoreJournalError: '',
     presetUnknown: false,   // a preset moved: which number the loaded one has is unknown until the state was read
     lastAction: '',
     logs: [],
@@ -8120,7 +8122,7 @@
             error: 'Connection lost while setting Mute Guitar Output.',
           };
         }
-        const writeP = writeMonitorSetting('muteOutput', want, { fromRestore: true });
+        const writeP = writeMonitorSetting('muteOutput', want, { fromRestore: Boolean(fromRestore) });
         const sent = writeP ? await writeP : false;
         if (!state.connected || ui.links !== link) {
           return {
@@ -8237,13 +8239,15 @@
     if (textEl) textEl.textContent = baseText + extra;
     if (restoreBtn) {
       const hasKnownOriginalMute = typeof marker.originalMuteOutput === 'boolean';
-      const canRestore = Boolean(state.connected && dev.settings && !ui.backupBusy && !ui.restoreBusy && hasKnownOriginalMute);
+      const canRestore = Boolean(state.connected && dev.settings && !ui.backupBusy && !ui.restoreBusy && !ui.restoreRecoveryBusy && hasKnownOriginalMute);
       restoreBtn.hidden = false;
       restoreBtn.disabled = !canRestore;
       restoreBtn.textContent = !hasKnownOriginalMute
         ? 'Check Mute in Settings'
         : state.connected ? 'Restore Mute Output' : 'Reconnect to Restore Mute';
     }
+    const dismissBtn = $('backupRecoveryDismiss');
+    if (dismissBtn) dismissBtn.disabled = Boolean(ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy);
     notice.hidden = false;
   }
 
@@ -8266,19 +8270,32 @@
   if ($('backupRecoveryRestore')) {
     $('backupRecoveryRestore').addEventListener('click', async () => {
       const marker = ui.interruptedBackup;
-      if (!marker || typeof marker.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.backupBusy || ui.restoreBusy) return;
+      if (!marker || typeof marker.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy) return;
+      // R4 P0: Share exclusive recovery busy lock AND pin ui.links synchronously BEFORE first await;
+      // NEVER pass fromRestore: true from backup recovery!
+      const pinnedLink = ui.links;
+      ui.restoreRecoveryBusy = true;
+      renderBackupRecoveryBanner();
+      renderRestoreRecoveryBanner();
       const btn = $('backupRecoveryRestore');
       btn.disabled = true;
       btn.textContent = 'Restoring…';
       try {
         const wantMute = marker.originalMuteOutput === true;
         const res = await setAndConfirmMuteOutput(wantMute, {
+          fromRestore: false,
+          link: pinnedLink,
           timeoutMs: backupTiming.muteTimeoutMs !== undefined ? backupTiming.muteTimeoutMs : 3000,
           retries: 1,
+          guard: () => {
+            if (!state.connected || ui.links !== pinnedLink || ui.backupBusy || ui.restoreBusy) {
+              return 'Pedal disconnected, reconnected, or busy before restoring backup Mute.';
+            }
+            return '';
+          },
         });
         if (!res.ok || !res.confirmed) {
-          toast('Could not confirm Mute Guitar Output ' + (wantMute ? 'ON' : 'OFF') + '. Check Settings → Device.');
-          renderBackupRecoveryBanner();
+          toast((res && res.aborted && res.error) || ('Could not confirm Mute Guitar Output ' + (wantMute ? 'ON' : 'OFF') + '. Check Settings → Device.'));
           return;
         }
         const storage = getBackupStorage();
@@ -8286,29 +8303,41 @@
           await storage.clearInterrupted({ backupId: marker.backupId, muteRestored: true });
         }
         ui.interruptedBackup = null;
-        renderBackupRecoveryBanner();
         toast('Mute Guitar Output restored to ' + (wantMute ? 'ON' : 'OFF') + '.');
       } catch (err) {
         toast('Could not restore Mute Guitar Output: ' + (err && err.message ? err.message : err));
+      } finally {
+        ui.restoreRecoveryBusy = false;
         renderBackupRecoveryBanner();
+        renderRestoreRecoveryBanner();
       }
     });
   }
 
   if ($('backupRecoveryDismiss')) {
     $('backupRecoveryDismiss').addEventListener('click', async () => {
+      if (ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy) return;
       const marker = ui.interruptedBackup;
       const storage = getBackupStorage();
-      if (marker && storage && storage.clearInterrupted) {
-        await storage.clearInterrupted({ backupId: marker.backupId, dismissed: true }).catch(() => {});
-      }
-      ui.interruptedBackup = null;
+      ui.restoreRecoveryBusy = true;
       renderBackupRecoveryBanner();
+      renderRestoreRecoveryBanner();
+      try {
+        if (marker && storage && storage.clearInterrupted) {
+          await storage.clearInterrupted({ backupId: marker.backupId, dismissed: true }).catch(() => {});
+        }
+        ui.interruptedBackup = null;
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderBackupRecoveryBanner();
+        renderRestoreRecoveryBanner();
+      }
     });
   }
 
   function backupBusyReason() {
     if (ui.restoreBusy) return 'A pedal restore is already in progress.';
+    if (ui.restoreRecoveryBusy) return 'A restore or backup recovery action is already in progress.';
     if (ui.backupBusy) return 'A pedal backup is already in progress.';
     if (ui.presetIOBusy || state.fileBusy) return 'A preset export or import is already in progress.';
     if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || ui.cabIRLoadActive) {
@@ -8752,30 +8781,35 @@
     const notice = $('restoreRecoveryNotice');
     if (!notice) return;
     const j = ui.activeRestoreJournal;
-    if (!j) {
+    const jErr = ui.restoreJournalError || '';
+    if (!j && !jErr) {
       notice.hidden = true;
       return;
     }
     const textEl = notice.querySelector('.txt');
     const resumeBtn = $('restoreRecoveryResume');
     const stopBtn = $('restoreRecoveryStop');
-    const doneCount = Object.keys(j.completedSlots || {}).length;
-    const totalCount = Array.isArray(j.targetSlots) ? j.targetSlots.length : 0;
-    const remCount = Array.isArray(j.pendingSlots) ? j.pendingSlots.length : 0;
-    const pausedSlot = j.currentSlot || (Array.isArray(j.pendingSlots) && j.pendingSlots[0]) || null;
+    const doneCount = j ? Object.keys(j.completedSlots || {}).length : 0;
+    const totalCount = j && Array.isArray(j.targetSlots) ? j.targetSlots.length : 0;
+    const remCount = j && Array.isArray(j.pendingSlots) ? j.pendingSlots.length : 0;
+    const pausedSlot = j && (j.currentSlot || (Array.isArray(j.pendingSlots) && j.pendingSlots[0]) || null);
 
     if (textEl) {
-      if (remCount > 0) {
-        textEl.textContent = 'Restore paused'
-          + (pausedSlot ? ' at Preset ' + pausedSlot : '')
-          + ' (' + doneCount + ' of ' + totalCount + ' done). Mute Guitar Output may still be ON. Reconnect and choose Resume Remaining or Restore Mute & Stop.';
+      if (!j && jErr) {
+        textEl.textContent = jErr + ' Mute Guitar Output may still be ON. Check Settings → Device before playing.';
       } else {
-        textEl.textContent = 'Restore finished (' + doneCount + ' of ' + totalCount + '), but Mute Guitar Output may still be ON. Check/restore Mute before playing.';
+        const base = remCount > 0
+          ? ('Restore paused'
+            + (pausedSlot ? ' at Preset ' + pausedSlot : '')
+            + ' (' + doneCount + ' of ' + totalCount + ' done). Mute Guitar Output may still be ON. Reconnect and choose Resume Remaining or Restore Mute & Stop.')
+          : ('Restore finished (' + doneCount + ' of ' + totalCount + '), but Mute Guitar Output may still be ON. Check/restore Mute before playing.');
+        textEl.textContent = jErr ? (base + ' (' + jErr + ')') : base;
       }
     }
     if (resumeBtn) {
       const canResume = Boolean(
-        remCount > 0
+        j
+        && remCount > 0
         && state.connected
         && !ui.restoreBusy
         && !ui.restoreRecoveryBusy
@@ -8783,14 +8817,14 @@
         && NanoLive.positionsKnown()
         && !ui.presetUnknown
       );
-      resumeBtn.hidden = remCount <= 0;
+      resumeBtn.hidden = !j || remCount <= 0;
       resumeBtn.disabled = !canResume;
       resumeBtn.textContent = state.connected
         ? ('Resume Remaining (' + remCount + ')')
         : ('Reconnect to Resume (' + remCount + ')');
     }
     if (stopBtn) {
-      const hasKnownOriginalMute = typeof j.originalMuteOutput === 'boolean';
+      const hasKnownOriginalMute = Boolean(j && typeof j.originalMuteOutput === 'boolean');
       const canStop = Boolean(state.connected && dev.settings && !ui.restoreBusy && !ui.restoreRecoveryBusy && !ui.backupBusy && hasKnownOriginalMute);
       stopBtn.hidden = false;
       stopBtn.disabled = !canStop;
@@ -8806,7 +8840,7 @@
     notice.hidden = false;
   }
 
-  async function refreshRestoreRecoveryBanner() {
+  async function refreshRestoreRecoveryBanner({ preserveOnError = false } = {}) {
     const storage = getRestoreStorage();
     if (!storage || typeof storage.journalGet !== 'function') {
       renderRestoreRecoveryBanner();
@@ -8814,9 +8848,20 @@
     }
     try {
       const res = await storage.journalGet({});
-      ui.activeRestoreJournal = res && res.ok && res.journal ? res.journal : null;
-    } catch {
-      // Keep existing banner on transient error.
+      // R4 P1: NEVER drop the recovery banner when journalGet returns ok:false or journalInvalid:true!
+      if (!res || !res.ok || res.journalInvalid) {
+        ui.restoreJournalError = (res && res.error)
+          || ui.restoreJournalError
+          || 'Could not read or validate restore-journal.json on disk.';
+      } else if (res.journal) {
+        ui.activeRestoreJournal = res.journal;
+        if (!preserveOnError) ui.restoreJournalError = '';
+      } else if (!preserveOnError) {
+        ui.activeRestoreJournal = null;
+        ui.restoreJournalError = '';
+      }
+    } catch (err) {
+      ui.restoreJournalError = (err && err.message) || ui.restoreJournalError || 'Could not read restore-journal.json on disk.';
     }
     renderRestoreRecoveryBanner();
     return ui.activeRestoreJournal;
@@ -8843,6 +8888,7 @@
       const pinnedLink = ui.links;
       ui.restoreRecoveryBusy = true;
       renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
       const btn = $('restoreRecoveryStop');
       btn.disabled = true;
       btn.textContent = 'Verifying…';
@@ -8891,20 +8937,25 @@
         }
         if (storage.journalClear) {
           const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
-          // P1 (4): Surface ALL journal clear errors honestly and keep banner visible if clearing fails!
+          // P1 (4) + R4 P1: Surface ALL journal clear errors honestly and keep banner visible even if journalGet fails/invalid!
           if (!clr || !clr.ok) {
-            toast((clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.');
-            await refreshRestoreRecoveryBanner();
+            const errText = (clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.';
+            ui.activeRestoreJournal = ui.activeRestoreJournal || j;
+            ui.restoreJournalError = errText;
+            toast(errText);
+            await refreshRestoreRecoveryBanner({ preserveOnError: true });
             return;
           }
         }
         ui.activeRestoreJournal = null;
+        ui.restoreJournalError = '';
         toast('Mute Guitar Output restored to ' + (wantMute ? 'ON' : 'OFF') + ' and restore stopped.');
       } catch (err) {
         toast('Could not restore Mute Guitar Output: ' + (err && err.message ? err.message : err));
       } finally {
         ui.restoreRecoveryBusy = false;
         renderRestoreRecoveryBanner();
+        renderBackupRecoveryBanner();
       }
     });
   }
@@ -8916,20 +8967,26 @@
       const storage = getRestoreStorage();
       ui.restoreRecoveryBusy = true;
       renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
       try {
         if (j && storage && storage.journalClear) {
           const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
-          // P1 (4): Surface ALL journal clear errors honestly and keep banner visible if clearing fails!
+          // P1 (4) + R4 P1: Surface ALL journal clear errors honestly and keep banner visible even if journalGet fails/invalid!
           if (!clr || !clr.ok) {
-            toast((clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.');
-            await refreshRestoreRecoveryBanner();
+            const errText = (clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.';
+            ui.activeRestoreJournal = ui.activeRestoreJournal || j;
+            ui.restoreJournalError = errText;
+            toast(errText);
+            await refreshRestoreRecoveryBanner({ preserveOnError: true });
             return;
           }
         }
         ui.activeRestoreJournal = null;
+        ui.restoreJournalError = '';
       } finally {
         ui.restoreRecoveryBusy = false;
         renderRestoreRecoveryBanner();
+        renderBackupRecoveryBanner();
       }
     });
   }
@@ -9908,6 +9965,7 @@
     const pinnedLink = ui.links;
     ui.restoreRecoveryBusy = true;
     renderRestoreRecoveryBanner();
+    renderBackupRecoveryBanner();
     try {
       const pf = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv({ ignoreRecoveryBusy: true }));
       if (!pf.ok) {
@@ -9959,6 +10017,7 @@
     } finally {
       ui.restoreRecoveryBusy = false;
       renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
     }
   }
 
