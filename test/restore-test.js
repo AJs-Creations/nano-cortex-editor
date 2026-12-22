@@ -1270,6 +1270,51 @@ async function run() {
         && !resMuteJFail.ok && /disk error/i.test(resMuteJFail.journalError || '') && /disk error/i.test(resMuteJFail.error || ''),
         { resClrFail: { ok: resClrFail.ok, state: resClrFail.state, journalCleared: resClrFail.journalCleared, error: resClrFail.error }, resMuteJFail: { error: resMuteJFail.error, journalError: resMuteJFail.journalError } });
     }
+
+    // 21. Astra R3 P1 (3): Failed capture slot 17-25 persists in restore-journal.json across resume and forces PARTIAL (never DONE)!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')], [2, makeBackupPreset('Slot 2')]]));
+      doc.pedal.captureSlots.push({ slot: 25, source: 'factory', name: 'Lead Cap 25', hash: null, cloudId: null, author: 'Neural DSP' });
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      const env1 = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: false });
+      env1.getCaptureSlotName = (slot) => (slot === 25 ? 'Other Cap' : 'Plexi 1959 SLP');
+      env1.restoreCaptureSlot = async (cs) => (cs.slot === 25 ? { ok: false, error: 'Capture 25 missing' } : { ok: true });
+      const origSave1 = env1.savePresetSlot.bind(env1);
+      env1.savePresetSlot = async (n, name) => {
+        const r = await origSave1(n, name);
+        if (n === 1) env1.connected = false; // disconnect after slot 1!
+        return r;
+      };
+      const res1 = await B.runRestore({
+        validatedBackup: validated,
+        env: env1,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1, 2], restoreSlots: true },
+      });
+      const jPaused = (await lib.restoreJournalGet()).journal;
+
+      const env2 = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: true });
+      const res2 = await B.runRestore({
+        validatedBackup: validated,
+        env: env2,
+        presetIO: IO,
+        effects,
+        options: { allowUnexpectedChanges: true },
+        resumeJournal: jPaused,
+      });
+      const jAfter = (await lib.restoreJournalGet()).journal;
+      if (jAfter) await lib.restoreJournalClear({ backupId: jAfter.backupId, runToken: jAfter.runToken });
+
+      check('Astra R3 P1 (3): failed capture slot 25 persists in restore-journal.json across resume and forces PARTIAL (never DONE)',
+        res1.state === B.RESTORE_STATES.PAUSED_DISCONNECTED
+        && jPaused && Array.isArray(jPaused.slotResults) && jPaused.slotResults.some((r) => r.kind === 'capture' && r.slot === 25 && !r.ok)
+        && !res2.ok && res2.state === B.RESTORE_STATES.PARTIAL && res2.slotResults.some((r) => r.kind === 'capture' && r.slot === 25 && !r.ok),
+        { jSlotResults: jPaused && jPaused.slotResults, res2State: res2.state, res2Ok: res2.ok, res2Slots: res2.slotResults });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -2147,10 +2147,14 @@
             // 2. Plan & apply via shared PresetApplyPlan (ZERO type-137 reads/writes for bypassed FX; expression OFF by default!)
             const snap = env.buildPedalSnapshot();
             const plan = presetIO.planImport({ preset: targetPreset, pedal: snap, effects });
+            const cabSlotFailed = Boolean(
+              plan && plan.cab && Number.isInteger(plan.cab.slot)
+              && slotResults.some((r) => r.kind === 'cab' && !r.ok && r.slot === plan.cab.slot)
+            );
             const applyOpts = {
               missingCapture: capChoice === 'disable' ? 'bypass' : 'keep',
               missingCab: cabChoice === 'disable' ? 'bypass' : 'keep',
-              applyCabMic: Boolean(restoreSlots),
+              applyCabMic: Boolean(restoreSlots && !cabSlotFailed),
               applyExpression: Boolean(applyExpression),
             };
             const applyRes = await env.applyPresetPlan({ slotNum, plan, options: applyOpts });

@@ -9288,17 +9288,55 @@ async function run() {
       const j8b = (await agentT.library.restoreJournalGet()).journal;
       if (j8b) await agentT.library.restoreJournalClear({ backupId: j8b.backupId, runToken: j8b.runToken });
 
-      // (c) P0-3: non-unanimous raw replies [5, 2] during origin verification fail closed (ZERO Mute OFF writes)!
-      // Reset demo cleanly after D8b's mid-apply abort so NanoLive.edits is clean before D8c starts!
+      // (c) R3 P0-2 + Test (6): Exercise ACTUAL raw protobuf state replies through parseBufferedCurrentState():
+      //     (c1) conflicting raw reply (preset 5) followed by origin (preset 2) fails closed (ZERO Mute OFF writes);
+      //     (c2) >64 raw replies (evicting buffer entries) ALSO fails closed (ZERO Mute OFF writes)!
       await js('__demo.start(); 0');
       await waitFor(BOOTED);
       await settle();
-      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); __demo.hooks.originRawReplies = [5, 2]; 0');
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.onOriginVerifyRawInject = () => {
+          // Real raw protobuf field 13 = presetIndex: preset 5 (4), then preset 2 (1)
+          state.stateBytes = [0x68, 0x04];
+          window.parseBufferedCurrentState();
+          state.stateBytes = [0x68, 0x01];
+          window.parseBufferedCurrentState();
+          state.stateBytes = [];
+          state.selectedPreset = 2;
+        };
+      })()`);
       const d8cRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
       const d8cMuteStillOn = await js('__devDemo.store.muteOutput === true');
-      await js('delete __demo.hooks.originRawReplies; 0');
+      await js('delete __demo.hooks.onOriginVerifyRawInject; 0');
       const j8c = (await agentT.library.restoreJournalGet()).journal;
       if (j8c) await agentT.library.restoreJournalClear({ backupId: j8c.backupId, runToken: j8c.runToken });
+
+      // (c2) >64 raw replies during origin verify -> buffer eviction MUST fail closed!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.onOriginVerifyRawInject = () => {
+          // First reply conflicts (preset 5), then 65 replies for preset 2 evict the conflicting entry from the 64-slot ring!
+          state.stateBytes = [0x68, 0x04];
+          window.parseBufferedCurrentState();
+          for (let k = 0; k < 65; k++) {
+            state.stateBytes = [0x68, 0x01];
+            window.parseBufferedCurrentState();
+          }
+          state.stateBytes = [];
+          state.selectedPreset = 2;
+        };
+      })()`);
+      const d8c2Res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8c2MuteStillOn = await js('__devDemo.store.muteOutput === true');
+      await js('delete __demo.hooks.onOriginVerifyRawInject; 0');
+      const j8c2 = (await agentT.library.restoreJournalGet()).journal;
+      if (j8c2) await agentT.library.restoreJournalClear({ backupId: j8c2.backupId, runToken: j8c2.runToken });
 
       // (d) P0-4: replacing journal on disk DURING Restore Mute & Stop attempt-1 timeout blocks retry-2 OFF write!
       const gotBk8 = await agentT.library.backupGet({ backupId: seededBk.backupId });
@@ -9361,13 +9399,116 @@ async function run() {
       const j8e = (await agentT.library.restoreJournalGet()).journal;
       if (j8e) await agentT.library.restoreJournalClear({ backupId: j8e.backupId, runToken: j8e.runToken });
 
-      check('Phase D8 (Astra R2 P0-1/2/3/4 & P1-5): post-metadata reload guard preserves dirty, live closure stops writes on mid-step mute drop, non-unanimous origin fails closed, per-attempt Stop verify blocks stale retry, failed cab mic write returns PARTIAL',
+      // (f) R3 P0-1 & P1-4:
+      //     (f1) Stop claims exclusive recovery lock synchronously (Resume blocked during journalVerify) AND pins ui.links
+      //          so a reconnect during journalVerify sends ZERO Mute OFF writes!
+      //     (f2) Dismiss & Stop keep banner visible when journalClear returns { ok: false }!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      const tokF = 'r_f1f1f1f1f2f2f2f2f3f3f3f3';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokF,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryStop").disabled && document.getElementById("restoreRecoveryStop").getBoundingClientRect().width > 0', 4000);
+      await sleep(80);
+      // Wrap storage with delayed journalVerify to test synchronous overlap lock + link bump during verify!
+      const d8f1 = await js(`(async () => {
+        const real = __restore.getStorage();
+        let releaseVerify = null;
+        let verifyStarted = false;
+        let offWrites = 0;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) offWrites++;
+          return origWrite(bytes);
+        };
+        __restore.setStorage({
+          ...real,
+          journalVerify: (arg) => new Promise((resolve) => {
+            verifyStarted = true;
+            releaseVerify = () => real.journalVerify(arg).then(resolve);
+          }),
+        });
+        document.getElementById('restoreRecoveryStop').click();
+        await new Promise((r) => setTimeout(r, 30));
+        const resumeDisabledWhileVerifying = document.getElementById('restoreRecoveryResume').disabled === true;
+        const resumeOverlapRes = await __restore.resume(window.__ui.activeRestoreJournal, { skipReportModal: true });
+        // Simulate pedal reconnect during journalVerify!
+        window.__ui.links += 1;
+        if (releaseVerify) releaseVerify();
+        await new Promise((r) => setTimeout(r, 150));
+        state.c304.writeValueWithResponse = origWrite;
+        __restore.setStorage(null);
+        return { verifyStarted, resumeDisabledWhileVerifying, overlapCode: resumeOverlapRes && resumeOverlapRes.code, offWrites, muteStillOn: __devDemo.store.muteOutput === true };
+      })()`);
+
+      // (f2) journalClear failure on Dismiss MUST keep banner visible and activeRestoreJournal intact!
+      const d8f2 = await js(`(async () => {
+        const real = __restore.getStorage();
+        __restore.setStorage({
+          ...real,
+          journalClear: async () => ({ ok: false, error: 'Simulated EACCES clearing restore journal' }),
+        });
+        document.getElementById('restoreRecoveryDismiss').click();
+        await new Promise((r) => setTimeout(r, 150));
+        const bannerStillVisible = document.getElementById('restoreRecoveryNotice').hidden === false;
+        const journalStillActive = Boolean(window.__ui.activeRestoreJournal && window.__ui.activeRestoreJournal.runToken === ${JSON.stringify(tokF)});
+        __restore.setStorage(null);
+        return { bannerStillVisible, journalStillActive };
+      })()`);
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokF });
+
+      // (g) R3 P1-5: metadata read failure before persistent cab mic write aborts cleanly with ZERO Cab mic/position writes!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        window.__d8gMicWrites = 0;
+        window.__d8gFeLists = 0;
+        window.__d8gOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          const lastLog = (window.__ui.logs.at(-1) || { text: '' }).text;
+          if (lastLog.startsWith('TX Cab mic/position')) window.__d8gMicWrites++;
+          if (type === 1 && u8.length === 8 && u8[3] === 0x03) {
+            window.__d8gFeLists++;
+            // 1st fe-list = preflight; 2nd fe-list = restoreCabSlot's freshMeta right before persistent mic write!
+            if (window.__d8gFeLists === 2) throw new Error('simulated metadata failure before mic write');
+          }
+          return window.__d8gOrigWrite(bytes);
+        };
+      })()`);
+      const d8gRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2], restoreSlots: true }, { skipReportModal: true })`);
+      const d8gCheck = await js(`(() => {
+        const micWrites = window.__d8gMicWrites || 0;
+        if (window.__d8gOrigWrite) { state.c304.writeValueWithResponse = window.__d8gOrigWrite; delete window.__d8gOrigWrite; }
+        delete window.__d8gMicWrites; delete window.__d8gFeLists;
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({});
+        return { micWrites };
+      })()`);
+      const j8g = (await agentT.library.restoreJournalGet()).journal;
+      if (j8g) await agentT.library.restoreJournalClear({ backupId: j8g.backupId, runToken: j8g.runToken });
+
+      check('Phase D8 (Astra R2+R3): post-metadata reload guard, live closure mute drop, real raw reply conflict & >64 eviction fail-closed, per-attempt Stop verify + overlap/link-pin + clear-error banner, failed/mismatched cab mic returns PARTIAL with zero writes',
         d8aRes && !d8aRes.ok && d8aCheck.postSaveSwitches === 0 && d8aCheck.dirtyPreserved === true
         && d8bRes && !d8bRes.ok && d8bRes.pauseState === 'mute_lost' && d8bCheck.dropped === true && d8bCheck.writesAfterDrop === 0
         && d8cRes && d8cRes.originVerified === false && d8cRes.muteRestored === false && d8cMuteStillOn === true
+        && d8c2Res && d8c2Res.originVerified === false && d8c2Res.muteRestored === false && d8c2MuteStillOn === true
         && d8dCheck.offWrites === 1 && j8dKept && j8dKept.runToken === tokB
-        && d8eRes && !d8eRes.ok && d8eRes.state === 'PARTIAL' && Array.isArray(d8eRes.slotResults) && d8eRes.slotResults.some((r) => r.kind === 'cab' && !r.ok),
-        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { code: d8cRes && d8cRes.code, originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, code: d8eRes.code, error: d8eRes.error, slotResults: d8eRes.slotResults } }));
+        && d8eRes && !d8eRes.ok && d8eRes.state === 'PARTIAL' && Array.isArray(d8eRes.slotResults) && d8eRes.slotResults.some((r) => r.kind === 'cab' && !r.ok)
+        && d8f1.verifyStarted && d8f1.resumeDisabledWhileVerifying && d8f1.overlapCode === 'busy' && d8f1.offWrites === 0 && d8f1.muteStillOn
+        && d8f2.bannerStillVisible && d8f2.journalStillActive
+        && d8gRes && !d8gRes.ok && d8gRes.state === 'PARTIAL' && d8gCheck.micWrites === 0 && Array.isArray(d8gRes.slotResults) && d8gRes.slotResults.some((r) => r.kind === 'cab' && !r.ok && /metadata/i.test(r.error || '')),
+        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8c2: { originVerified: d8c2Res && d8c2Res.originVerified, d8c2MuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, slotResults: d8eRes.slotResults }, d8f1, d8f2, d8g: { ...d8gCheck, state: d8gRes && d8gRes.state, slots: d8gRes && d8gRes.slotResults } }));
     }
   }
 

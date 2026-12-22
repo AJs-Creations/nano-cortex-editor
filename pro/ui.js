@@ -3828,6 +3828,7 @@
       state.pendingCabAssignment = null;
       state.presetDirty = false; beginExpressionBoundary();
       rawStateReplies.length = 0;
+      evictedRawStateMaxSeq = 0;
       NanoLive.reset();
       ui.presetUnknown = false;
       const d = window.__dev;
@@ -4002,6 +4003,7 @@
   };
   let lastRawStateSeq = 0;
   let lastRawStateReply = null;
+  let evictedRawStateMaxSeq = 0;
   const rawStateReplies = [];
   const MAX_RAW_STATE_REPLIES = 64;
   function parseStrictCabIRParts(fullName) {
@@ -4058,7 +4060,10 @@
         };
         lastRawStateReply = rawReply;
         rawStateReplies.push(rawReply);
-        if (rawStateReplies.length > MAX_RAW_STATE_REPLIES) rawStateReplies.splice(0, rawStateReplies.length - MAX_RAW_STATE_REPLIES);
+        if (rawStateReplies.length > MAX_RAW_STATE_REPLIES) {
+          const evicted = rawStateReplies.splice(0, rawStateReplies.length - MAX_RAW_STATE_REPLIES);
+          if (evicted.length) evictedRawStateMaxSeq = Math.max(evictedRawStateMaxSeq, evicted[evicted.length - 1].seq);
+        }
       }
     } catch { /* the core parse below logs malformed dumps */ }
     let r;
@@ -8070,10 +8075,10 @@
   // from type 66 field 16 === (want ? 1 : 0). Strictly sends a post-write type-65 request and ONLY accepts
   // a type-66 report arriving AFTER that post-write type-65 request is sent; resets prior attempt state
   // before every retry so a dropped retry reply never falls back to a prior attempt's OFF report.
-  async function setAndConfirmMuteOutput(want, { timeoutMs = 3000, retries = 1, fromRestore = false, guard = null } = {}) {
+  async function setAndConfirmMuteOutput(want, { timeoutMs = 3000, retries = 1, fromRestore = false, guard = null, link: pinnedLink } = {}) {
     want = Boolean(want);
     const wantRaw = want ? 1 : 0;
-    const link = ui.links;
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
     let lastFreshReply = false;
     let lastFreshRaw = null;
     let lastFreshBool = null;
@@ -8773,6 +8778,7 @@
         remCount > 0
         && state.connected
         && !ui.restoreBusy
+        && !ui.restoreRecoveryBusy
         && !ui.backupBusy
         && NanoLive.positionsKnown()
         && !ui.presetUnknown
@@ -8785,7 +8791,7 @@
     }
     if (stopBtn) {
       const hasKnownOriginalMute = typeof j.originalMuteOutput === 'boolean';
-      const canStop = Boolean(state.connected && dev.settings && !ui.restoreBusy && !ui.backupBusy && hasKnownOriginalMute);
+      const canStop = Boolean(state.connected && dev.settings && !ui.restoreBusy && !ui.restoreRecoveryBusy && !ui.backupBusy && hasKnownOriginalMute);
       stopBtn.hidden = false;
       stopBtn.disabled = !canStop;
       stopBtn.textContent = !hasKnownOriginalMute
@@ -8795,6 +8801,8 @@
         ? 'Original Mute Guitar Output state was not recorded; check Settings → Device manually (no automatic mute write will be sent).'
         : 'Confirm restoring Mute Guitar Output and stop the paused restore.';
     }
+    const dismissBtn = $('restoreRecoveryDismiss');
+    if (dismissBtn) dismissBtn.disabled = Boolean(ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy);
     notice.hidden = false;
   }
 
@@ -8817,7 +8825,7 @@
   if ($('restoreRecoveryResume')) {
     $('restoreRecoveryResume').addEventListener('click', () => {
       const j = ui.activeRestoreJournal;
-      if (!j || !state.connected || ui.restoreBusy || ui.backupBusy) return;
+      if (!j || !state.connected || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
       void doResumeRestore(j);
     });
   }
@@ -8825,12 +8833,16 @@
   if ($('restoreRecoveryStop')) {
     $('restoreRecoveryStop').addEventListener('click', async () => {
       const j = ui.activeRestoreJournal;
-      if (!j || typeof j.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.restoreBusy || ui.backupBusy) return;
+      if (!j || typeof j.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
       const storage = getRestoreStorage();
       if (!storage || typeof storage.journalVerify !== 'function') {
         toast('Cannot verify restore journal identity before restoring Mute.');
         return;
       }
+      // P0 (1): Claim exclusive recovery lock AND pin connection generation synchronously BEFORE first await!
+      const pinnedLink = ui.links;
+      ui.restoreRecoveryBusy = true;
+      renderRestoreRecoveryBanner();
       const btn = $('restoreRecoveryStop');
       btn.disabled = true;
       btn.textContent = 'Verifying…';
@@ -8838,6 +8850,11 @@
         // P0 (4): Validate active journal identity (backupId + runToken) AND known boolean originalMuteOutput
         // inside .index.lock BEFORE EVERY Mute OFF attempt AND retry!
         const ver0 = await storage.journalVerify({ backupId: j.backupId, runToken: j.runToken });
+        if (!state.connected || ui.links !== pinnedLink) {
+          toast('Pedal disconnected or reconnected before restoring Mute; no Mute write was sent.');
+          await refreshRestoreRecoveryBanner();
+          return;
+        }
         if (!ver0 || !ver0.ok || !ver0.journal || typeof ver0.journal.originalMuteOutput !== 'boolean') {
           toast((ver0 && ver0.error) || 'Restore journal changed on disk; no Mute write was sent.');
           await refreshRestoreRecoveryBanner();
@@ -8847,11 +8864,17 @@
         const wantMute = ver0.journal.originalMuteOutput === true;
         const res = await setAndConfirmMuteOutput(wantMute, {
           fromRestore: true,
+          link: pinnedLink,
           timeoutMs: restoreTiming.muteTimeoutMs !== undefined ? restoreTiming.muteTimeoutMs : 3000,
           retries: 1,
           guard: async () => {
-            if (!state.connected || ui.restoreBusy || ui.backupBusy) return 'Pedal disconnected or busy before restoring Mute.';
+            if (!state.connected || ui.links !== pinnedLink || ui.restoreBusy || ui.backupBusy) {
+              return 'Pedal disconnected, reconnected, or busy before restoring Mute.';
+            }
             const ver = await storage.journalVerify({ backupId: j.backupId, runToken: j.runToken });
+            if (!state.connected || ui.links !== pinnedLink) {
+              return 'Pedal disconnected or reconnected while verifying restore journal.';
+            }
             if (!ver || !ver.ok || !ver.journal || typeof ver.journal.originalMuteOutput !== 'boolean') {
               return (ver && ver.error) || 'Restore journal changed on disk before Mute retry; aborted.';
             }
@@ -8867,18 +8890,20 @@
           return;
         }
         if (storage.journalClear) {
-          const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken });
-          if (clr && clr.mismatch) {
-            toast(clr.error || 'A newer restore journal exists and was preserved.');
+          const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+          // P1 (4): Surface ALL journal clear errors honestly and keep banner visible if clearing fails!
+          if (!clr || !clr.ok) {
+            toast((clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.');
             await refreshRestoreRecoveryBanner();
             return;
           }
         }
         ui.activeRestoreJournal = null;
-        renderRestoreRecoveryBanner();
         toast('Mute Guitar Output restored to ' + (wantMute ? 'ON' : 'OFF') + ' and restore stopped.');
       } catch (err) {
         toast('Could not restore Mute Guitar Output: ' + (err && err.message ? err.message : err));
+      } finally {
+        ui.restoreRecoveryBusy = false;
         renderRestoreRecoveryBanner();
       }
     });
@@ -8886,23 +8911,32 @@
 
   if ($('restoreRecoveryDismiss')) {
     $('restoreRecoveryDismiss').addEventListener('click', async () => {
+      if (ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
       const j = ui.activeRestoreJournal;
       const storage = getRestoreStorage();
-      if (j && storage && storage.journalClear) {
-        const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch(() => null);
-        if (clr && clr.mismatch) {
-          toast(clr.error || 'A newer restore journal exists and was preserved.');
-          await refreshRestoreRecoveryBanner();
-          return;
-        }
-      }
-      ui.activeRestoreJournal = null;
+      ui.restoreRecoveryBusy = true;
       renderRestoreRecoveryBanner();
+      try {
+        if (j && storage && storage.journalClear) {
+          const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+          // P1 (4): Surface ALL journal clear errors honestly and keep banner visible if clearing fails!
+          if (!clr || !clr.ok) {
+            toast((clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.');
+            await refreshRestoreRecoveryBanner();
+            return;
+          }
+        }
+        ui.activeRestoreJournal = null;
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderRestoreRecoveryBanner();
+      }
     });
   }
 
-  function restoreBusyReason() {
+  function restoreBusyReason({ ignoreRecoveryBusy = false } = {}) {
     if (ui.restoreBusy) return 'A pedal restore is already in progress.';
+    if (!ignoreRecoveryBusy && ui.restoreRecoveryBusy) return 'A restore recovery action is already in progress.';
     if (ui.backupBusy) return 'A pedal backup is already in progress.';
     if (ui.presetIOBusy || state.fileBusy) return 'A preset export or import is already in progress.';
     if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || ui.cabIRLoadActive) {
@@ -8914,11 +8948,11 @@
     return '';
   }
 
-  function buildRestorePreflightEnv() {
+  function buildRestorePreflightEnv(opts = {}) {
     return {
       isConnected: () => Boolean(state.connected),
-      isBusy: () => Boolean(restoreBusyReason()),
-      busyReason: () => restoreBusyReason(),
+      isBusy: () => Boolean(restoreBusyReason(opts)),
+      busyReason: () => restoreBusyReason(opts),
       isListReady: () => Boolean(state.protocol.metadataLoaded && NanoLive.positionsKnown() && !ui.presetUnknown && NanoLive.presetToken() !== null),
       listUnknownReason: () => pedalUnread() || 'The preset list and positions are not known yet. Wait a moment or click Refresh.',
       isDirty: () => Boolean(isDirtyNow()),
@@ -9504,7 +9538,8 @@
         }
         return { ok: false, error: 'Preset ' + n + ' did not respond in time.' };
       },
-      // P0 (3): Fresh unanimous origin verification across ALL observed raw state replies during the wait!
+      // P0 (3) + R3 P0 (2): Fresh unanimous origin verification across ALL observed raw state replies
+      // with monotonic eviction detection so >64 replies NEVER silently drop a conflict!
       async verifyFreshOriginState(originPreset, { timeoutMs = 5000 } = {}) {
         const sg = checkSwitchSafety();
         if (!sg.ok) return { ok: false, reason: sg.code };
@@ -9524,10 +9559,32 @@
         if (!okState || !here() || NanoLive.stateReads <= beforeReads) {
           return { ok: false, reason: 'state_unconfirmed' };
         }
+        // Check actual raw state reply history (with eviction detection!) whenever real pedal OR any raw state
+        // replies were parsed during the wait window!
+        const checkRawWindow = (requireAtLeastOne) => {
+          if (evictedRawStateMaxSeq > beforeRawSeq) {
+            return { ok: false, reason: 'origin_conflict_evicted' };
+          }
+          const expectedCount = lastRawStateSeq - beforeRawSeq;
+          const observed = rawStateReplies.filter((r) => r.seq > beforeRawSeq);
+          if (observed.length !== expectedCount) {
+            return { ok: false, reason: 'origin_conflict_evicted' };
+          }
+          if (expectedCount === 0) {
+            return requireAtLeastOne ? { ok: false, reason: 'origin_changed' } : { ok: true };
+          }
+          const unanimous = observed.every((r) => r.at >= readStartedAt && r.preset === originPreset);
+          return { ok: unanimous, reason: unanimous ? '' : 'origin_conflict' };
+        };
         if (ui.demo) {
           if (demo.hooks && demo.hooks.originVerifyPresetMismatch) {
             return { ok: false, reason: 'origin_changed' };
           }
+          if (demo.hooks && typeof demo.hooks.onOriginVerifyRawInject === 'function') {
+            try { demo.hooks.onOriginVerifyRawInject(originPreset); } catch { /* ignore */ }
+          }
+          const rawCheck = checkRawWindow(false);
+          if (!rawCheck.ok) return rawCheck;
           if (demo.hooks && Array.isArray(demo.hooks.originRawReplies)) {
             const observed = demo.hooks.originRawReplies;
             if (!observed.length || !observed.every((p) => p === originPreset)) {
@@ -9538,13 +9595,10 @@
           if (ok) originVerifiedRawSeq = lastRawStateSeq;
           return { ok, reason: ok ? '' : 'origin_changed' };
         }
-        // Real pedal: ALL observed raw wire state replies arriving after beforeRawSeq must be >= readStartedAt
-        // AND unanimously report originPreset (fail closed on any conflicting/null reply)!
-        const observed = rawStateReplies.filter((r) => r.seq > beforeRawSeq);
-        const rawUnanimous = observed.length > 0 && observed.every((r) => r.at >= readStartedAt && r.preset === originPreset);
-        const ok = Boolean(rawUnanimous && Number(state.selectedPreset) === originPreset && NanoLive.presetSettled() && !isDirtyNow() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted);
+        const rawCheck = checkRawWindow(true);
+        const ok = Boolean(rawCheck.ok && Number(state.selectedPreset) === originPreset && NanoLive.presetSettled() && !isDirtyNow() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted);
         if (ok) originVerifiedRawSeq = lastRawStateSeq;
-        return { ok, reason: ok ? '' : (observed.length ? 'origin_conflict' : 'origin_changed') };
+        return { ok, reason: ok ? '' : (rawCheck.reason || 'origin_changed') };
       },
       checkOriginStillUnanimous(originPreset) {
         if (!here()) return 'Pedal disconnected before restoring Mute OFF.';
@@ -9557,7 +9611,14 @@
           return 'Pedal preset state is not settled before restoring Mute OFF.';
         }
         if (originVerifiedRawSeq !== null) {
+          if (evictedRawStateMaxSeq > originVerifiedRawSeq) {
+            return 'Raw preset state reply buffer overflowed (evicted replies) before restoring Mute OFF.';
+          }
+          const expectedCount = lastRawStateSeq - originVerifiedRawSeq;
           const subsequent = rawStateReplies.filter((r) => r.seq > originVerifiedRawSeq);
+          if (subsequent.length !== expectedCount) {
+            return 'Raw preset state reply buffer evicted replies before restoring Mute OFF.';
+          }
           if (subsequent.some((r) => r.preset !== originPreset)) {
             return 'Conflicting raw preset state reply arrived before restoring Mute OFF.';
           }
@@ -9712,12 +9773,17 @@
         }
         if (!slot) return { ok: false, error: 'Could not load capture “' + cs.name + '” into slot ' + cs.slot + '.' };
         if (ui.demo) state.captureNames.set(cs.slot, hit.name);
-        await readFreshMetadataListOnly({ timeoutMs: 8000 });
-        return { ok: sameName(state.captureNames.get(cs.slot), hit.name) };
+        const listAfterCap = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+        if (!listAfterCap || !listAfterCap.ok) {
+          return { ok: false, error: (listAfterCap && listAfterCap.error) || ('Could not confirm capture slot ' + cs.slot + ' metadata after load.') };
+        }
+        const capMatches = sameName(state.captureNames.get(cs.slot), hit.name);
+        return { ok: capMatches, error: capMatches ? null : ('Capture slot ' + cs.slot + ' did not confirm “' + hit.name + '”.') };
       },
       async restoreCabSlot(bs) {
         const sg = checkSwitchSafety();
         if (!sg.ok) return { ok: false, aborted: true, code: sg.code, error: sg.error };
+        let verifiedListOk = false;
         const curName = String(state.irNames.get(bs.slot) || '').trim();
         if (!sameName(curName, bs.name)) {
           const all = [
@@ -9732,9 +9798,24 @@
           }
           if (!slot) return { ok: false, error: 'Could not load cab “' + bs.name + '” into slot ' + bs.slot + '.' };
           if (ui.demo) state.irNames.set(bs.slot, hit.name);
-          await readFreshMetadataListOnly({ timeoutMs: 8000 });
+          const listAfterLoad = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+          if (!listAfterLoad || !listAfterLoad.ok) {
+            return { ok: false, error: (listAfterLoad && listAfterLoad.error) || ('Could not confirm cab slot ' + bs.slot + ' metadata after load; skipped mic write.') };
+          }
+          verifiedListOk = true;
         }
         if (bs.source === 'factory' && bs.mic && Number.isInteger(bs.position)) {
+          // R3 P1 (5): Require fresh metadata confirmation AND exact expected cab name in slot BEFORE any persistent mic write!
+          if (!verifiedListOk) {
+            const freshMeta = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+            if (!freshMeta || !freshMeta.ok) {
+              return { ok: false, error: (freshMeta && freshMeta.error) || ('Could not confirm cab slot ' + bs.slot + ' metadata before persistent mic write.') };
+            }
+          }
+          const confirmedCabName = String(state.irNames.get(bs.slot) || '').trim();
+          if (!sameName(confirmedCabName, bs.name)) {
+            return { ok: false, error: 'Cab slot ' + bs.slot + ' holds “' + (confirmedCabName || 'none') + '” instead of “' + bs.name + '”; aborted persistent mic write.' };
+          }
           // P1 (5): Check live mute + return/confirmation on BOTH cab slot select AND mic/position write!
           const sgMic = checkSwitchSafety();
           if (!sgMic.ok) return { ok: false, aborted: true, code: sgMic.code, error: sgMic.error };
@@ -9747,13 +9828,18 @@
           if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
             return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab mic restore aborted before mic write.' };
           }
+          const activeSlotName = String((activeIRSlot() && state.irNames.get(activeIRSlot())) || state.currentIR.shortName || '').trim();
+          if (!sameName(activeSlotName, bs.name)) {
+            return { ok: false, error: 'Active cab after slot select is “' + (activeSlotName || 'none') + '” instead of “' + bs.name + '”; aborted persistent mic write.' };
+          }
           const micOk = await runTrackedWrite(() => setCabIRMicPosition(bs.mic, bs.position));
           if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
             return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab mic restore aborted due to mute loss, cancel, or disconnect.' };
           }
           if (!micOk) return { ok: false, error: 'Failed to write mic “' + bs.mic + '” position ' + bs.position + ' to cab slot ' + bs.slot + '.' };
         }
-        return { ok: sameName(state.irNames.get(bs.slot), bs.name) };
+        const cabMatches = sameName(state.irNames.get(bs.slot), bs.name);
+        return { ok: cabMatches, error: cabMatches ? null : ('Cab slot ' + bs.slot + ' did not confirm “' + bs.name + '”.') };
       },
     };
 
@@ -9810,55 +9896,70 @@
 
   async function doResumeRestore(journal, { skipReportModal = false } = {}) {
     if (!window.NanoBackupRestore || !window.NanoPresetFormat || !window.NanoPresetIO) return { ok: false, error: 'Restore support is not loaded.' };
+    if (ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) {
+      return { ok: false, code: 'busy', error: 'A restore or recovery action is already in progress.', blocked: true };
+    }
     const storage = getRestoreStorage();
     if (!storage) return { ok: false, error: 'Restore storage requires the desktop app.' };
     const j = journal || ui.activeRestoreJournal;
     if (!j || !j.backupId) return { ok: false, error: 'No paused restore journal found.' };
 
-    const pf = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv());
-    if (!pf.ok) {
-      await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: pf.message })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, code: pf.code, error: pf.message, blocked: true };
-    }
-
-    let format;
-    try { format = await ensurePresetFormat(); } catch (err) {
-      await modal({ title: 'Cannot resume restore', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, error: err.message };
-    }
-
-    const got = await storage.backupGet({ backupId: j.backupId });
-    const validated = got && got.ok
-      ? NanoBackupRestore.validateBackupForRestore({ ...got, checker: format.checker })
-      : { ok: false, code: 'backup_load_failed', error: (got && got.error) || 'Could not load backup.' };
-    if (!validated.ok) {
-      await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: validated.error })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
-      return { ok: false, code: validated.code, error: validated.error, blocked: true };
-    }
-
-    let res = await runRestoreEngine({ validatedBackup: validated, resumeJournal: j, storage, skipReportModal });
-    if (res && res.code === 'unexpected_pedal_change' && Array.isArray(res.changedSlots) && res.changedSlots.length) {
-      const choice = await modal({
-        title: 'Pedal Changed While Restore Was Paused',
-        wide: true,
-        content: el('div', { dataset: { fk: 'restore-unexpected-change-modal' } },
-          el('p', { text: 'The following remaining preset slots changed on the pedal since restore paused:' }),
-          el('ul', { class: 'preset-io-list warn' },
-            ...res.changedSlots.map((c) => el('li', { text: 'Preset ' + c.slot + ': was ' + c.expected + ', now ' + c.actual }))),
-          el('p', { class: 'note', text: 'Continue overwriting these slots from the backup, or cancel?' })),
-        buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Resume Anyway', primary: true }],
-      });
-      if (choice === 'ok') {
-        res = await runRestoreEngine({
-          validatedBackup: validated,
-          options: { allowUnexpectedChanges: true },
-          resumeJournal: j,
-          storage,
-          skipReportModal,
-        });
+    // P0 (1): Claim exclusive recovery lock AND pin connection generation synchronously BEFORE first await!
+    const pinnedLink = ui.links;
+    ui.restoreRecoveryBusy = true;
+    renderRestoreRecoveryBanner();
+    try {
+      const pf = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv({ ignoreRecoveryBusy: true }));
+      if (!pf.ok) {
+        await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: pf.message })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, code: pf.code, error: pf.message, blocked: true };
       }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Cannot resume restore', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+
+      const got = await storage.backupGet({ backupId: j.backupId });
+      if (!state.connected || ui.links !== pinnedLink) {
+        return { ok: false, code: 'disconnected', error: 'Pedal disconnected or reconnected while preparing resume.', blocked: true };
+      }
+      const validated = got && got.ok
+        ? NanoBackupRestore.validateBackupForRestore({ ...got, checker: format.checker })
+        : { ok: false, code: 'backup_load_failed', error: (got && got.error) || 'Could not load backup.' };
+      if (!validated.ok) {
+        await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: validated.error })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, code: validated.code, error: validated.error, blocked: true };
+      }
+
+      let res = await runRestoreEngine({ validatedBackup: validated, resumeJournal: j, storage, skipReportModal });
+      if (res && res.code === 'unexpected_pedal_change' && Array.isArray(res.changedSlots) && res.changedSlots.length) {
+        const choice = await modal({
+          title: 'Pedal Changed While Restore Was Paused',
+          wide: true,
+          content: el('div', { dataset: { fk: 'restore-unexpected-change-modal' } },
+            el('p', { text: 'The following remaining preset slots changed on the pedal since restore paused:' }),
+            el('ul', { class: 'preset-io-list warn' },
+              ...res.changedSlots.map((c) => el('li', { text: 'Preset ' + c.slot + ': was ' + c.expected + ', now ' + c.actual }))),
+            el('p', { class: 'note', text: 'Continue overwriting these slots from the backup, or cancel?' })),
+          buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Resume Anyway', primary: true }],
+        });
+        if (choice === 'ok' && state.connected && ui.links === pinnedLink) {
+          res = await runRestoreEngine({
+            validatedBackup: validated,
+            options: { allowUnexpectedChanges: true },
+            resumeJournal: j,
+            storage,
+            skipReportModal,
+          });
+        }
+      }
+      return res;
+    } finally {
+      ui.restoreRecoveryBusy = false;
+      renderRestoreRecoveryBanner();
     }
-    return res;
   }
 
   async function doRestoreFromBackup(backupIdArg = null, { skipReportModal = false } = {}) {

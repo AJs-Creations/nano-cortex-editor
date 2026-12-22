@@ -225,8 +225,12 @@ function isValidRestoreJournalShape(parsed, expectedBackupId) {
     if (!Number.isInteger(parsed.currentSlot) || !targetSet.has(parsed.currentSlot)) return false;
   }
   if (parsed.slotResults !== undefined) {
-    if (!Array.isArray(parsed.slotResults) || parsed.slotResults.length > 32) return false;
-    if (!parsed.slotResults.every((r) => r && typeof r === 'object' && !Array.isArray(r) && typeof r.ok === 'boolean')) return false;
+    if (!Array.isArray(parsed.slotResults) || parsed.slotResults.length > 48) return false;
+    if (!parsed.slotResults.every((r) => {
+      if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.ok !== 'boolean') return false;
+      const maxSlot = r.kind === 'capture' ? 25 : (r.kind === 'cab' ? 16 : 0);
+      return maxSlot > 0 && Number.isInteger(r.slot) && r.slot >= 1 && r.slot <= maxSlot;
+    })) return false;
   }
   if (parsed.footswitchResults !== undefined) {
     if (!Array.isArray(parsed.footswitchResults) || parsed.footswitchResults.length > 16) return false;
@@ -277,11 +281,12 @@ function sanitizeExpectedPresetNames(raw) {
 function sanitizeSlotResults(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
-  for (const r of raw.slice(0, 32)) {
+  for (const r of raw.slice(0, 48)) {
     if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.ok !== 'boolean') continue;
     const kind = r.kind === 'capture' || r.kind === 'cab' ? r.kind : null;
     const slot = Number(r.slot);
-    if (!kind || !Number.isInteger(slot) || slot < 1 || slot > 16) continue;
+    const maxSlot = kind === 'capture' ? 25 : 16;
+    if (!kind || !Number.isInteger(slot) || slot < 1 || slot > maxSlot) continue;
     out.push({
       kind,
       slot,
