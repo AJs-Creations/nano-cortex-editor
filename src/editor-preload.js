@@ -104,5 +104,12 @@ contextBridge.exposeInMainWorld('nanoLibrary', {
   backupGet: (args) => ipcRenderer.invoke('preset-library', 'backup-get', args && typeof args === 'object' ? args : {}),
   backupInterrupted: () => ipcRenderer.invoke('preset-library', 'backup-interrupted', {}),
   backupClearInterrupted: (args) => ipcRenderer.invoke('preset-library', 'backup-clear-interrupted', args && typeof args === 'object' ? args : {}),
+  restoreJournalGet: (args) => ipcRenderer.invoke('preset-library', 'restore-journal-get', args && typeof args === 'object' ? args : {}),
+  restoreJournalWrite: (args) => ipcRenderer.invoke('preset-library', 'restore-journal-write', args && typeof args === 'object' ? args : {}),
+  restoreJournalClear: (args) => ipcRenderer.invoke('preset-library', 'restore-journal-clear', args && typeof args === 'object' ? args : {}),
+  restoreJournalVerify: (args) => ipcRenderer.invoke('preset-library', 'restore-journal-verify', args && typeof args === 'object' ? args : {}),
+  irFindLocal: (args) => ipcRenderer.invoke('preset-library', 'ir-find-local', args && typeof args === 'object' ? args : {}),
+  irReadVerified: (args) => ipcRenderer.invoke('preset-library', 'ir-read-verified', args && typeof args === 'object' ? args : {}),
+  exportRestoreReport: (args) => ipcRenderer.invoke('preset-library', 'export-restore-report', args && typeof args === 'object' ? args : {}),
 });
 // </nanoLibrary>

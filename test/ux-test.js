@@ -285,6 +285,13 @@ function setUpAgent() {
       const targetPath = path.join(subDir, 'backup-' + cleanArg.backupId + '.nano-backup.json');
       return agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
     }
+    if (cleanOp === 'export-restore-report') {
+      const subDir = path.join(agentT.libraryExportsDir, 'rr-' + Date.now());
+      fs.mkdirSync(subDir, { recursive: true });
+      const targetPath = path.join(subDir, 'restore-report-' + (cleanArg.backupId || 'restore') + '.txt');
+      const res = await agentT.library.exportRestoreReportToPath({ text: String(cleanArg.text || ''), targetPath });
+      return res && res.ok ? { ...res, targetPath } : res;
+    }
     const r = await agentT.library.handle(cleanOp, cleanArg);
     if (cleanOp === 'get' && agentT.onLibraryGet) {
       const fn = agentT.onLibraryGet;
@@ -369,8 +376,8 @@ async function run() {
   const menuFor = (devTools, isMac = true) => menuLabels(menuTemplate({ isMac, appName: 'Nano Cortex Editor', devTools, editorFlavor: 'pro', links: LINKS, a: new Proxy({}, { get: () => () => {} }) }));
   for (const mac of [true, false]) {
     const off = menuFor(false, mac), on = menuFor(true, mac);
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Library') && off.includes('Export Preset…') && off.includes('Import Preset…') && off.includes('Back Up Pedal…'), off.join(','));
-    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…') && on.includes('Back Up Pedal…'), on.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools off): no Classic Editor, Reload Current or Developer Tools; Help → Show Log File', !off.includes('Classic Editor') && !off.includes('Reload Current') && !off.includes('Developer Tools') && off.includes('Show Log File') && off.includes('Library') && off.includes('Export Preset…') && off.includes('Import Preset…') && off.includes('Back Up Pedal…') && off.includes('Restore from Backup…'), off.join(','));
+    check('menu (' + (mac ? 'macOS' : 'Windows and Linux') + ', dev tools on): Classic Editor, Reload Current and Developer Tools are back; Show Log File stays', on.includes('Classic Editor') && on.includes('Reload Current') && on.includes('Developer Tools') && on.includes('Show Log File') && on.includes('Export Preset…') && on.includes('Import Preset…') && on.includes('Back Up Pedal…') && on.includes('Restore from Backup…'), on.join(','));
   }
   // the log file on disk (src/activity-log.js, written by main for everyone): batched, capped at 2 MB, one old file
   {
@@ -8600,9 +8607,1075 @@ async function run() {
       && sentType3SaveWireFrame === false,
       JSON.stringify({ sendModal: { title: sendModal.title, hasLoudness: sendModal.hasLoudness, hasCabMicCheckbox: sendModal.hasCabMicCheckbox, body: sendModal.body.slice(0, 300) }, afterSend, sentType3SaveWireFrame }));
 
-    // Discard unsaved live edits cleanly before exit
+    // Discard unsaved live edits cleanly before Phase D
     await js('__nanoAgentUI.discardNow()');
     await settle();
+  }
+
+  // ---------------------------------------------------------------- Phase D: Full & Selected-Preset Restore
+  {
+    console.log('\n--- Phase D: Full & Selected-Preset Restore ---');
+    await js('for (const k of Object.keys(__demo.hooks)) delete __demo.hooks[k]; __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+    await js('selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); state.presetDirty = false; 0');
+    await settle();
+
+    // Seed a clean, verified backup containing presets 1 (unlinked cabSlotHint:null), 2, 3 (empty -> should delete used slot 3!), 4, 5
+    const basePreset = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'examples', 'blues-club.nano-preset.json'), 'utf8')).preset;
+    const fxTableD = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'format', 'effects.json'), 'utf8'));
+    const IO_D = require('../pro/preset-io');
+    const fxRaw = (modelName, paramName, val) => {
+      const def = fxTableD.effects.find((e) => e.name === modelName);
+      const spec = def.params.find((q) => q.name === paramName);
+      return IO_D.paramValueToRaw(spec, val);
+    };
+    const mkRestPreset = (name, extra = {}) => {
+      const p = structuredClone(basePreset);
+      p.name = name;
+      p.tempo = { value: extra.tempo || 112, unit: 'BPM' };
+      p.gate = { on: true, reduction: { value: 30, unit: '%', raw: 138 } };
+      p.amp = {
+        gain: { value: 5.5, raw: extra.gainRaw || 140 },
+        bass: { value: 5.0, raw: 128 },
+        mid: { value: 5.2, raw: 133 },
+        treble: { value: 6.0, raw: 153 },
+        level: { value: 5.0, raw: 128 },
+      };
+      p.capture = {
+        on: true, source: 'factory', name: 'Silver Jubilee Ch1', hash: null, cloudId: null, author: 'Neural DSP',
+        slotHint: 1, fromLibrary: false, volume: { value: 0, unit: 'dB', raw: 128 },
+      };
+      p.cab = {
+        on: true, source: 'factory', name: '412 V30', cloudId: null,
+        slotHint: extra.cabSlotHint !== undefined ? extra.cabSlotHint : 1,
+        fromLibrary: false, mic: 'Dynamic 57', position: 3,
+        level: { value: 0, unit: 'dB', raw: IO_D.cabLevelDbToRaw(0) },
+        highPass: { value: 80, unit: 'Hz', raw: IO_D.cabFilterHzToRaw(80, 20, 800) },
+        lowPass: { value: 9000, unit: 'Hz', raw: IO_D.cabFilterHzToRaw(9000, 1000, 20000) },
+      };
+      p.effects = {
+        pre1: { model: 'Green 808', id: 27, on: true, params: { Overdrive: { value: 4.0, raw: fxRaw('Green 808', 'Overdrive', 4.0) }, Tone: { value: 6.0, raw: fxRaw('Green 808', 'Tone', 6.0) }, Level: { value: 50, unit: '%', raw: fxRaw('Green 808', 'Level', 50) } } },
+        pre2: null,
+        // Bypassed FX: must NEVER trigger type-137 reads!
+        post1: { model: 'Chorus 229T', id: 7023, on: false, unread: true },
+        post2: null,
+        post3: { model: 'Hall', id: 8003, on: true, params: { Mix: { value: 25, unit: '%', raw: fxRaw('Hall', 'Mix', 25) }, Decay: { value: 2.5, unit: 's', raw: fxRaw('Hall', 'Decay', 2.5) }, 'Pre Delay': { value: 20, unit: 'ms', raw: fxRaw('Hall', 'Pre Delay', 20) }, 'High Pass': { value: 410, unit: 'Hz', raw: fxRaw('Hall', 'High Pass', 410) }, 'Low Pass': { value: 6400, unit: 'Hz', raw: fxRaw('Hall', 'Low Pass', 6400) } } },
+      };
+      return p;
+    };
+    const restoreBackupDoc = {
+      format: 'nano-backup',
+      formatVersion: '1.0-draft.1',
+      origin: { app: 'Nano Cortex Editor', appVersion: '1.3.1', firmware: '2.3.0', exportedAt: '2026-12-21T17:15:00Z' },
+      complete: true,
+      pedal: {
+        footswitches: { IA: 1, IB: 2, IIA: 4, IIB: 5 },
+        captureSlots: [{ slot: 1, source: 'factory', name: 'Silver Jubilee Ch1', hash: null, cloudId: null, author: 'Neural DSP' }],
+        cabSlots: [{ slot: 1, source: 'factory', name: '412 V30', cloudId: null, mic: 'Dynamic 57', position: 3 }],
+      },
+      presets: Array.from({ length: 64 }, (_, i) => {
+        const n = i + 1;
+        if (n === 1) return { number: 1, status: 'ok', preset: mkRestPreset('Restored One', { cabSlotHint: null, gainRaw: 145 }) };
+        if (n === 2) return { number: 2, status: 'ok', preset: mkRestPreset('Restored Two', { gainRaw: 160 }) };
+        if (n === 3) return { number: 3, status: 'empty', preset: null };
+        if (n === 4) return { number: 4, status: 'ok', preset: mkRestPreset('Restored Four', { gainRaw: 150 }) };
+        if (n === 5) return { number: 5, status: 'ok', preset: mkRestPreset('Restored Five', { gainRaw: 155 }) };
+        return { number: n, status: 'empty', preset: null };
+      }),
+    };
+    const seededBk = await agentT.library.importBackup({ backup: restoreBackupDoc, mode: 'add-backup' });
+
+    // D1. Pre-flight blocks invalid-digest / in_progress null-digest, dirty, and unreadable Mute
+    {
+      // Create an in_progress backup with null digest on disk
+      const badBk = await agentT.library.backupCreate({ startedAt: '2026-12-21T17:20:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 2 } });
+      fs.writeFileSync(path.join(agentT.libraryDir, 'backups', badBk.backupId, 'backup.nano-backup.json'), JSON.stringify(restoreBackupDoc, null, 2) + '\n', 'utf8');
+
+      // Open Library -> Pedal Backups -> verify Restore button exists and is disabled for unverified backup!
+      await click('[data-fk="library-tab-btn"]');
+      await waitFor('!document.getElementById("libraryView").hidden', 4000);
+      await click('[data-fk="lib-view-backups"]');
+      await waitFor('!!document.querySelector(\'[data-fk="lib-backup-row"][data-backup-id="' + badBk.backupId + '"]\')', 5000);
+      await click('[data-fk="lib-backup-row"][data-backup-id="' + badBk.backupId + '"]');
+      await waitFor('!!document.querySelector(\'[data-fk="lib-backup-restore"]\')', 4000);
+      const badRestoreBtnDisabled = await js('document.querySelector(\'[data-fk="lib-backup-restore"]\')?.disabled === true');
+
+      // Direct invocation on in_progress null-digest backup MUST fail closed with blocked modal!
+      const badPromise = js(`__restore.start(${JSON.stringify(badBk.backupId)})`);
+      await waitFor('!!document.querySelector(\'[data-fk="restore-blocked-modal"]\')', 4000);
+      await click('.modal-bg .modal .row button.primary');
+      const badRes = await badPromise;
+
+      // Dirty preset MUST be blocked!
+      await js('state.presetDirty = true; 0');
+      const dirtyPromise = js(`__restore.start(${JSON.stringify(seededBk.backupId)})`);
+      await waitFor('!!document.querySelector(\'[data-fk="restore-blocked-modal"]\')', 4000);
+      await click('.modal-bg .modal .row button.primary');
+      const dirtyRes = await dirtyPromise;
+      await js('state.presetDirty = false; 0');
+
+      // Unreadable fresh Mute (dropDeviceSettings) AND nonzero raw !== 1 (muteRawValue = 2) MUST abort with ZERO switches/writes!
+      await js('__demo.hooks.dropDeviceSettings = true; 0');
+      const unreadMuteRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1] })`);
+      await js('__demo.hooks.dropDeviceSettings = false; __demo.hooks.muteRawValue = 2; 0');
+      const badRawMuteRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1] })`);
+      await js('delete __demo.hooks.muteRawValue; 0');
+
+      check('Phase D1: pre-flight blocks in_progress null-digest, dirty, unreadable Mute, and non-1 Mute raw with zero writes',
+        badRestoreBtnDisabled === true
+        && badRes && badRes.blocked === true && badRes.code === 'backup_in_progress'
+        && dirtyRes && dirtyRes.blocked === true && dirtyRes.code === 'dirty'
+        && unreadMuteRes && !unreadMuteRes.ok && unreadMuteRes.code === 'mute_unreadable'
+        && badRawMuteRes && !badRawMuteRes.ok && badRawMuteRes.code === 'mute_unreadable',
+        JSON.stringify({ badRestoreBtnDisabled, badRes, dirtyRes, unreadMuteRes, badRawMuteRes }));
+    }
+
+    // D2. Pre-flight Review Modal (cab-relink warning, shared-slot OFF, expression OFF, safety checkbox gating Full Restore, Selected mode)
+    //     + Preset 1 omitted field-3 type-112 save confirm + cabSlot -1->1 warning + empty slot 3 delete + mismatch retry once + zero bypassed type-137 + delayed pre-write type-66 ignored!
+    {
+      await click('[data-fk="lib-backup-row"][data-backup-id="' + seededBk.backupId + '"]');
+      await waitFor('document.querySelector(\'[data-fk="lib-backup-restore"]\')?.disabled === false', 4000);
+
+      await js(`(() => {
+        __demo.fx.bad.length = 0;
+        __demo.hooks.saveReplyType112Preset1OmitField3 = true;
+        __demo.hooks.simulateCabRelink = 1;
+        __demo.hooks.restoreMismatchOnce = { slot: 2, field: 'amp.gain', delta: 14 };
+        __demo.hooks.delayedPreWriteMute66 = 'on';
+      })()`);
+
+      // P2 (10) + R2 P2 (7): Capture unified TX + RX wire timeline to verify exact RX/TX ordering & counts!
+      await js(`(() => {
+        window.__phaseD2Wire = [];
+        window.__phaseD2OrigWrite = state.c304.writeValueWithResponse;
+        window.__phaseD2OrigC305 = window.onC305;
+        window.__phaseD2OrigTyped = window.handleTypedMessage;
+        const frameTypeOf = (u8) => (u8 && u8.length >= 6 && (u8[1] & 0xC0) === 0xC0
+          ? (u8[u8.length - 4] | (u8[u8.length - 3] << 8) | (u8[u8.length - 2] << 16) | (u8[u8.length - 1] << 24))
+          : -1);
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = frameTypeOf(u8);
+          let detail = '';
+          if (type === 67 && u8.includes(0x68)) detail = u8[u8.indexOf(0x68) + 1] === 1 ? 'mute-on' : 'mute-off';
+          else if (type === 1 && u8.length === 8 && u8[3] === 0x03) detail = 'fe-list';
+          else if (type === 29) detail = 'switch';
+          window.__phaseD2Wire.push({ dir: 'tx', type, detail });
+          return window.__phaseD2OrigWrite(bytes);
+        };
+        window.onC305 = function (event, ...rest) {
+          try {
+            const v = event && event.target && event.target.value;
+            const d = v && v.buffer ? new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength || v.buffer.byteLength) : null;
+            const type = frameTypeOf(d);
+            if (type === 4 || type === 112) window.__phaseD2Wire.push({ dir: 'rx', type, detail: 'save-ack' });
+            else if (type === 51) window.__phaseD2Wire.push({ dir: 'rx', type, detail: 'delete-ack' });
+          } catch { /* ignore */ }
+          return window.__phaseD2OrigC305.call(this, event, ...rest);
+        };
+        window.handleTypedMessage = function (frame, ...rest) {
+          try {
+            const u8 = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
+            const type = frameTypeOf(u8);
+            if (type === 66) {
+              const fields = parseProtoFields(u8.slice(2, u8.length - 4));
+              const rawMute = fields[16] && fields[16][0] ? fields[16][0].value : 0;
+              window.__phaseD2Wire.push({ dir: 'rx', type: 66, detail: rawMute === 1 ? 'mute-66-on' : (rawMute === 0 ? 'mute-66-off' : 'mute-66-bad') });
+            }
+          } catch { /* ignore */ }
+          return window.__phaseD2OrigTyped.call(this, frame, ...rest);
+        };
+      })()`);
+
+      // Click Restore… button in Library Backups view
+      await click('[data-fk="lib-backup-restore"]');
+      await waitFor('!!document.querySelector(\'[data-fk="restore-review-modal"]\')', 5000);
+      const modalChecks = await js(`(() => ({
+        hasRelinkWarn: /cabSlot -1/i.test(document.querySelector('[data-fk="restore-cab-relink-warning"]')?.textContent || ''),
+        slotsOff: document.querySelector('[data-fk="restore-slots-opt"]')?.checked === false,
+        expOff: document.querySelector('[data-fk="restore-expression-opt"]')?.checked === false,
+        hasBackupFirstBtn: !!document.querySelector('[data-fk="restore-backup-first-btn"]'),
+        fullStartDisabledBeforeAck: document.querySelector('[data-fk="restore-start-btn"]')?.disabled === true,
+      }))()`);
+
+      // Switch to Selected Presets Only, pick slots 1, 2, 3 (3 is empty in backup -> deletes used slot 3 on pedal!)
+      // Re-query each checkbox by data-fk because each click triggers renderReview() and replaces the DOM nodes!
+      await click('[data-fk="restore-mode-selected"]');
+      await waitFor('!!document.querySelector(\'[data-fk="restore-slot-picker"]\')', 3000);
+      await js(`(() => {
+        const wantSet = new Set([1, 2, 3]);
+        for (let n = 1; n <= 64; n++) {
+          const cb = document.querySelector('[data-fk="restore-slot-cb-' + n + '"]');
+          if (cb && cb.checked !== wantSet.has(n)) cb.click();
+        }
+      })()`);
+      // P1 (5): Selected mode MUST STILL require explicit overwrite acknowledgement checkbox!
+      const selectedDisabledBeforeAck = await js('document.querySelector(\'[data-fk="restore-start-btn"]\')?.disabled === true && !!document.querySelector(\'[data-fk="restore-safety-confirm"]\')');
+      await click('[data-fk="restore-safety-confirm"]');
+      await waitFor('document.querySelector(\'[data-fk="restore-start-btn"]\')?.disabled === false', 3000);
+
+      // Run restore!
+      await click('[data-fk="restore-start-btn"]');
+      await waitFor('!!document.querySelector(\'[data-fk="restore-report-modal"]\')', 20000);
+
+      const reportInfo = await js(`(() => {
+        const wire = (window.__phaseD2Wire || []).slice();
+        if (window.__phaseD2OrigWrite) { state.c304.writeValueWithResponse = window.__phaseD2OrigWrite; delete window.__phaseD2OrigWrite; }
+        if (window.__phaseD2OrigC305) { window.onC305 = window.__phaseD2OrigC305; delete window.__phaseD2OrigC305; }
+        if (window.__phaseD2OrigTyped) { window.handleTypedMessage = window.__phaseD2OrigTyped; delete window.__phaseD2OrigTyped; }
+        delete window.__phaseD2Wire;
+        return {
+          state: document.querySelector('[data-fk="restore-report-modal"]')?.dataset.state,
+          slot1Status: document.querySelector('[data-fk="restore-report-slot-1"]')?.dataset.status,
+          text: document.querySelector('[data-fk="restore-report-modal"]')?.textContent || '',
+          badFx: __demo.fx.bad.slice(),
+          slot3Empty: state.emptyPresets.has(3),
+          preset1Name: state.presetNames.get(1),
+          preset2Name: state.presetNames.get(2),
+          curPreset: state.selectedPreset,
+          muteOff: __devDemo.store.muteOutput === false,
+          wire,
+        };
+      })()`);
+
+      // Test Export Report (.txt)… button
+      await click('[data-fk="restore-export-report-btn"]');
+      await sleep(150);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")', 4000);
+
+      const exportedReports = fs.readdirSync(agentT.libraryExportsDir).filter((d) => d.startsWith('rr-'));
+      const jAfterD2 = await agentT.library.restoreJournalGet();
+      await js('delete __demo.hooks.saveReplyType112Preset1OmitField3; delete __demo.hooks.simulateCabRelink; delete __demo.hooks.restoreMismatchOnce; delete __demo.hooks.delayedPreWriteMute66; 0');
+
+      const w = reportInfo.wire || [];
+      const idxList = w.findIndex((x) => x.dir === 'tx' && x.detail === 'fe-list');
+      const idxLib = w.findIndex((x) => x.dir === 'tx' && x.type === 76);
+      const idxMuteOn = w.findIndex((x) => x.dir === 'tx' && x.detail === 'mute-on');
+      const idxPostOn65 = w.findIndex((x, i) => i > idxMuteOn && x.dir === 'tx' && x.type === 65);
+      const idxRxMuteOn = w.findIndex((x, i) => i > idxPostOn65 && x.dir === 'rx' && x.detail === 'mute-66-on');
+      const idxFirstSwitch = w.findIndex((x) => x.dir === 'tx' && x.detail === 'switch');
+      const idxFirstSave = w.findIndex((x) => x.dir === 'tx' && x.type === 3);
+      const idxLastSave = w.map((x, i) => (x.dir === 'tx' && x.type === 3 ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+      const idxLastSaveAck = w.map((x, i) => (x.dir === 'rx' && x.detail === 'save-ack' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+      const idxDelete50 = w.findIndex((x) => x.dir === 'tx' && x.type === 50);
+      const idxDeleteAck = w.findIndex((x, i) => i > idxDelete50 && x.dir === 'rx' && x.detail === 'delete-ack');
+      const idxMuteOff = w.findIndex((x) => x.dir === 'tx' && x.detail === 'mute-off');
+      const idxPostOff65 = w.findIndex((x, i) => i > idxMuteOff && x.dir === 'tx' && x.type === 65);
+      const idxRxMuteOff = w.findIndex((x, i) => i > idxPostOff65 && x.dir === 'rx' && x.detail === 'mute-66-off');
+      const muteOnWrites = w.filter((x) => x.dir === 'tx' && x.detail === 'mute-on').length;
+      const muteOffWrites = w.filter((x) => x.dir === 'tx' && x.detail === 'mute-off').length;
+      const save3Writes = w.filter((x) => x.dir === 'tx' && x.type === 3).length;
+      const saveAcks = w.filter((x) => x.dir === 'rx' && x.detail === 'save-ack').length;
+      const delete50Writes = w.filter((x) => x.dir === 'tx' && x.type === 50).length;
+      const deleteAcks = w.filter((x) => x.dir === 'rx' && x.detail === 'delete-ack').length;
+
+      check('Phase D2 + Astra P1-5 / P2-10 / R2 P2-7: selected-mode ack + exact RX/TX ordering & counts (type-66 ON before first switch; all save/delete acks before Mute OFF) + preset 1 omitted field-3 type-112 + cabSlot -1->1 warning + empty slot 3 delete + mismatch retry-once + zero bypassed type-137 + delayed pre-write type-66 ignored + report export + clean journal',
+        modalChecks.hasRelinkWarn && modalChecks.slotsOff && modalChecks.expOff && modalChecks.hasBackupFirstBtn && modalChecks.fullStartDisabledBeforeAck
+        && selectedDisabledBeforeAck === true
+        && idxList >= 0 && idxLib > idxList && idxMuteOn > idxLib && idxPostOn65 > idxMuteOn && idxRxMuteOn > idxPostOn65
+        && idxFirstSwitch > idxRxMuteOn && idxFirstSave > idxRxMuteOn && idxDelete50 > idxRxMuteOn
+        && idxLastSaveAck > idxLastSave && idxMuteOff > idxLastSaveAck
+        && idxDeleteAck > idxDelete50 && idxMuteOff > idxDeleteAck
+        && idxPostOff65 > idxMuteOff && idxRxMuteOff > idxPostOff65
+        && muteOnWrites === 1 && muteOffWrites === 1 && save3Writes === 3 && saveAcks === 3 && delete50Writes === 1 && deleteAcks === 1
+        && reportInfo.state === 'DONE'
+        && reportInfo.slot1Status === 'verified_with_warnings'
+        && reportInfo.badFx.length === 0
+        && reportInfo.slot3Empty === true
+        && reportInfo.preset1Name === 'Restored One'
+        && reportInfo.preset2Name === 'Restored Two'
+        && reportInfo.curPreset === 2
+        && reportInfo.muteOff === true
+        && exportedReports.length >= 1
+        && jAfterD2.journal === null,
+        JSON.stringify({ modalChecks, selectedDisabledBeforeAck, wireOrder: { idxList, idxLib, idxMuteOn, idxPostOn65, idxRxMuteOn, idxFirstSwitch, idxFirstSave, idxLastSave, idxLastSaveAck, idxDelete50, idxDeleteAck, idxMuteOff, idxPostOff65, idxRxMuteOff, muteOnWrites, muteOffWrites, save3Writes, saveAcks, delete50Writes, deleteAcks }, reportState: reportInfo.state, slot1Status: reportInfo.slot1Status, exportedReports, jAfterD2 }));
+    }
+
+    // D3. Persistent mismatch reports exact diff list after at most 1 retry
+    {
+      await js('__demo.hooks.restoreMismatchAlways = { slot: 2, field: "amp.gain", delta: 12 }; 0');
+      const misRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      await js('delete __demo.hooks.restoreMismatchAlways; 0');
+      const s2 = misRes && misRes.slotOutcomes && misRes.slotOutcomes.find((s) => s.number === 2);
+      check('Phase D3: persistent mismatch retries once then reports mismatch with exact field diff list',
+        misRes && misRes.state === 'PARTIAL' && s2 && s2.status === 'mismatch' && s2.retries === 1
+        && Array.isArray(s2.diffs) && s2.diffs.some((d) => /Amp gain raw/i.test(d)),
+        JSON.stringify({ state: misRes && misRes.state, s2 }));
+    }
+
+    // D4. Settings unmute blocked during restore & immediately aborts restore with ZERO Mute OFF writes!
+    {
+      await js(`(() => {
+        window.__phaseDMuteOffWrites = 0;
+        window.__phaseDOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          // type 67 = 0x43, field 13 tag = 0x68, value 0 = 0x00
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68)) {
+            const idx = u8.indexOf(0x68);
+            if (u8[idx + 1] === 0x00) window.__phaseDMuteOffWrites++;
+          }
+          return window.__phaseDOrigWrite(bytes);
+        };
+      })()`);
+      await js('__restore.setTiming({ demoStepDelayMs: 120, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); 0');
+      const abortRunPromise = js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1, 2, 4, 5] }, { skipReportModal: true })`);
+      await waitFor('__restore.isBusy() && __devDemo.store.muteOutput === true', 5000);
+      // Attempt to unmute from Settings while restore is actively running!
+      const unmuteBlockedRet = await js('__dev.settings && __nanoAgentUI.ui.restoreBusy ? __dev.writeMonitorSetting("muteOutput", false) : "not-ready"');
+      const abortRes = await abortRunPromise;
+      const muteOffCount = await js(`(() => {
+        const c = window.__phaseDMuteOffWrites || 0;
+        if (window.__phaseDOrigWrite) { state.c304.writeValueWithResponse = window.__phaseDOrigWrite; delete window.__phaseDOrigWrite; }
+        delete window.__phaseDMuteOffWrites;
+        return { muteOffWrites: c, muteStillOn: __devDemo.store.muteOutput === true };
+      })()`);
+      const jAfterAbort = await agentT.library.restoreJournalGet();
+      // Clear journal + reset mute cleanly for next subtest
+      if (jAfterAbort.journal) await agentT.library.restoreJournalClear({ backupId: jAfterAbort.journal.backupId, runToken: jAfterAbort.journal.runToken });
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+
+      check('Phase D4: Settings unmute attempt is blocked (ZERO Mute OFF writes), keeps Mute ON, aborts restore immediately, and preserves journal',
+        unmuteBlockedRet === false
+        && abortRes && abortRes.state === 'PAUSED_CANCELLED' && abortRes.pauseState === 'unmute_aborted'
+        && muteOffCount.muteOffWrites === 0 && muteOffCount.muteStillOn === true
+        && jAfterAbort.journal && jAfterAbort.journal.status === 'paused_cancelled',
+        JSON.stringify({ unmuteBlockedRet, abortState: abortRes && abortRes.state, pauseState: abortRes && abortRes.pauseState, muteOffCount, jStatus: jAfterAbort.journal && jAfterAbort.journal.status }));
+    }
+
+    // D5. Mid-restore disconnect -> journal persisted -> reconnect does NOT auto-unmute/auto-resume -> explicit Resume Remaining AND Restore Mute & Stop!
+    {
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js('__nanoAgentUI.setViewTab("editor"); __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 120, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); 0');
+      const discRunPromise = js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1, 2, 4, 5] }, { skipReportModal: true })`);
+      await waitFor('!!document.querySelector(\'[data-fk="restore-progress-count"]\') && /^([1-3]) \\//.test(document.querySelector(\'[data-fk="restore-progress-count"]\').textContent || "")', 8000);
+      await js('__demo.stop(); 0');
+      const discRes = await discRunPromise;
+      await waitFor('document.getElementById("restoreRecoveryNotice").hidden === false', 4000);
+
+      const discBanner = await js('({ hidden: document.getElementById("restoreRecoveryNotice").hidden, text: document.querySelector(\'[data-fk="restore-recovery-text"]\').textContent, resumeDisabled: document.getElementById("restoreRecoveryResume").disabled, stopDisabled: document.getElementById("restoreRecoveryStop").disabled })');
+      const jOnDisk = (await agentT.library.restoreJournalGet()).journal;
+
+      // Reconnect demo pedal (with Mute still ON as on physical hardware) -> MUST NOT auto-resume or auto-unmute!
+      await js('__devDemo.store.muteOutput = true; __demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js('__devDemo.emitSettings(); 0');
+      await waitFor('document.getElementById("restoreRecoveryResume").disabled === false && document.getElementById("restoreRecoveryStop").disabled === false', 5000);
+      const afterReconnect = await js('({ muteStillOn: __devDemo.store.muteOutput === true, busy: __restore.isBusy(), bannerVisible: !document.getElementById("restoreRecoveryNotice").hidden })');
+
+      // Explicit Resume Remaining!
+      await js('__restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); 0');
+      await click('[data-fk="restore-recovery-resume"]');
+      await waitFor('!!document.querySelector(\'[data-fk="restore-report-modal"]\')', 15000);
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('document.getElementById("restoreRecoveryNotice").hidden === true', 4000);
+      const afterResume = await js('({ muteOff: __devDemo.store.muteOutput === false, bannerHidden: document.getElementById("restoreRecoveryNotice").hidden, p5Name: state.presetNames.get(5) })');
+      const jAfterResume = (await agentT.library.restoreJournalGet()).journal;
+
+      check('Phase D5a: mid-restore disconnect persists journal; reconnect does NOT auto-unmute/auto-resume; explicit Resume Remaining finishes remaining slots, restores Mute OFF, and clears journal',
+        discRes && discRes.state === 'PAUSED_DISCONNECTED'
+        && discBanner.hidden === false && /Restore paused/i.test(discBanner.text) && discBanner.resumeDisabled === true && discBanner.stopDisabled === true
+        && jOnDisk && jOnDisk.status === 'paused_disconnected' && jOnDisk.pendingSlots.length > 0
+        && afterReconnect.muteStillOn === true && afterReconnect.busy === false && afterReconnect.bannerVisible === true
+        && afterResume.muteOff === true && afterResume.bannerHidden === true && afterResume.p5Name === 'Restored Five'
+        && jAfterResume === null,
+        JSON.stringify({ discState: discRes && discRes.state, discBanner, afterReconnect, afterResume, jAfterResume }));
+
+      // D5b. Explicit Restore Mute & Stop + Unknown originalMuteOutput (disabled & ZERO mute writes) + Stale runToken cannot clear newer journal!
+      const stopTok = 'r_222233334444555566667777';
+      const gotBk = await agentT.library.backupGet({ backupId: seededBk.backupId });
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: stopTok,
+        create: true,
+        journal: {
+          backupSha256: gotBk.manifest.backupSha256,
+          status: 'paused_disconnected',
+          mode: 'selected',
+          originPreset: 2,
+          originalMuteOutput: false,
+          muteWasForcedOn: true,
+          targetSlots: [1, 2],
+          pendingSlots: [2],
+          currentSlot: 2,
+          completedSlots: { 1: { status: 'verified', name: 'Restored One', warnings: [], diffs: [], error: null } },
+        },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+      await waitFor('document.getElementById("restoreRecoveryStop").disabled === false', 4000);
+      await click('[data-fk="restore-recovery-stop"]');
+      await waitFor('document.getElementById("restoreRecoveryNotice").hidden === true', 5000);
+      const afterStop = await js('({ muteOff: __devDemo.store.muteOutput === false, bannerHidden: document.getElementById("restoreRecoveryNotice").hidden })');
+      const jAfterStop = (await agentT.library.restoreJournalGet()).journal;
+
+      // Unknown originalMuteOutput: null -> Restore Mute & Stop button MUST be disabled (ZERO mute writes)!
+      const unkTok = 'r_333344445555666677778888';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: unkTok,
+        create: true,
+        journal: {
+          backupSha256: gotBk.manifest.backupSha256,
+          status: 'paused_disconnected',
+          mode: 'selected',
+          originPreset: 2,
+          originalMuteOutput: null,
+          muteWasForcedOn: true,
+          targetSlots: [1, 2],
+          pendingSlots: [2],
+          currentSlot: 2,
+          completedSlots: {},
+        },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+      await waitFor('document.getElementById("restoreRecoveryNotice").hidden === false', 4000);
+      const unkBanner = await js('({ stopDisabled: document.getElementById("restoreRecoveryStop").disabled, stopText: document.getElementById("restoreRecoveryStop").textContent, muteStillOn: __devDemo.store.muteOutput === true })');
+
+      // Stale banner identity protection: replace journal on disk with a newer runToken while banner still holds unkTok,
+      // then click Dismiss -> newer journal MUST be preserved!
+      const newerTok = 'r_999988887777666655554444';
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: unkTok });
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: newerTok,
+        create: true,
+        journal: {
+          backupSha256: gotBk.manifest.backupSha256,
+          status: 'paused_disconnected',
+          mode: 'selected',
+          originPreset: 2,
+          originalMuteOutput: false,
+          muteWasForcedOn: true,
+          targetSlots: [4, 5],
+          pendingSlots: [5],
+          currentSlot: 5,
+          completedSlots: {},
+        },
+      });
+      await click('[data-fk="restore-recovery-dismiss"]');
+      await sleep(200);
+      const jPreserved = (await agentT.library.restoreJournalGet()).journal;
+      // Clean up newer journal
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: newerTok });
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+
+      check('Phase D5b: Restore Mute & Stop restores OFF and clears journal; unknown originalMuteOutput disables Stop (ZERO writes); stale banner cannot clear newer journal',
+        afterStop.muteOff === true && afterStop.bannerHidden === true && jAfterStop === null
+        && unkBanner.stopDisabled === true && /Check Mute in Settings/i.test(unkBanner.stopText) && unkBanner.muteStillOn === true
+        && jPreserved && jPreserved.runToken === newerTok,
+        JSON.stringify({ afterStop, jAfterStop, unkBanner, jPreserved: jPreserved && jPreserved.runToken }));
+    }
+
+    // D6 + Astra P0-4 / P2-10: Zero wire-level OFF writes on deleted/empty origin AND on stale Stop banner!
+    {
+      // Make preset 3 active and used on demo, then restore slots [1, 3] where 3 is empty in backup -> origin 3 is deleted -> ZERO wire-level Mute OFF writes!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        window.__phaseD6MuteOffWrites = 0;
+        window.__phaseD6OrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) {
+            window.__phaseD6MuteOffWrites++;
+          }
+          return window.__phaseD6OrigWrite(bytes);
+        };
+      })()`);
+      await js('selectPreset(3).then(() => __demo.load(3)); NanoLive.presetKnown(); state.presetDirty = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      const delOrigRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1, 3] }, { skipReportModal: true })`);
+      const d6Wire = await js(`(() => {
+        const c = window.__phaseD6MuteOffWrites || 0;
+        if (window.__phaseD6OrigWrite) { state.c304.writeValueWithResponse = window.__phaseD6OrigWrite; delete window.__phaseD6OrigWrite; }
+        delete window.__phaseD6MuteOffWrites;
+        return { muteOffWireWrites: c, muteStillOn: __devDemo.store.muteOutput === true };
+      })()`);
+      const jDelOrig = (await agentT.library.restoreJournalGet()).journal;
+      if (jDelOrig) await agentT.library.restoreJournalClear({ backupId: jDelOrig.backupId, runToken: jDelOrig.runToken });
+
+      // Astra P0 (4): Stale "Restore Mute & Stop" banner MUST validate journal identity BEFORE sending ANY Mute OFF wire frame!
+      const gotBk6 = await agentT.library.backupGet({ backupId: seededBk.backupId });
+      const staleTok = 'r_101010101010101010101010';
+      const freshTok = 'r_202020202020202020202020';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: staleTok,
+        create: true,
+        journal: { backupSha256: gotBk6.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+      await waitFor('document.getElementById("restoreRecoveryStop").disabled === false', 4000);
+      // Replace journal on disk with freshTok while UI banner still holds staleTok!
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: staleTok });
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: freshTok,
+        create: true,
+        journal: { backupSha256: gotBk6.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [4, 5], pendingSlots: [5] },
+      });
+      await js(`(() => {
+        window.__staleStopOffWrites = 0;
+        window.__staleStopOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) {
+            window.__staleStopOffWrites++;
+          }
+          return window.__staleStopOrigWrite(bytes);
+        };
+      })()`);
+      await click('[data-fk="restore-recovery-stop"]');
+      await sleep(250);
+      const staleStopCheck = await js(`(() => {
+        const c = window.__staleStopOffWrites || 0;
+        if (window.__staleStopOrigWrite) { state.c304.writeValueWithResponse = window.__staleStopOrigWrite; delete window.__staleStopOrigWrite; }
+        delete window.__staleStopOffWrites;
+        return { muteOffWireWrites: c, muteStillOn: __devDemo.store.muteOutput === true };
+      })()`);
+      const jFreshKept = (await agentT.library.restoreJournalGet()).journal;
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: freshTok });
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({}); 0');
+
+      check('Phase D6 + Astra P0-4 / P2-10: deleted/empty origin & stale Stop banner send EXACTLY ZERO Mute OFF wire frames and preserve journal',
+        delOrigRes && delOrigRes.originSkippedEmpty === true && delOrigRes.originVerified === false && delOrigRes.muteRestored === false
+        && d6Wire.muteOffWireWrites === 0 && d6Wire.muteStillOn === true
+        && jDelOrig && jDelOrig.status === 'mute_unrestored'
+        && staleStopCheck.muteOffWireWrites === 0 && staleStopCheck.muteStillOn === true
+        && jFreshKept && jFreshKept.runToken === freshTok,
+        JSON.stringify({ delOrigRes: delOrigRes && { state: delOrigRes.state, originSkippedEmpty: delOrigRes.originSkippedEmpty, muteRestored: delOrigRes.muteRestored }, d6Wire, jStatus: jDelOrig && jDelOrig.status, staleStopCheck, jFreshTok: jFreshKept && jFreshKept.runToken }));
+    }
+
+    // D7. Astra P0-1/2/3 & P1-7 live UX regressions:
+    //     (a) later unsolicited type-66 OFF clears latched mute & aborts mid-restore;
+    //     (b) switch retry aborts without clearing dirty edits;
+    //     (c) cleanup originVerifyPresetMismatch blocks Mute OFF wire writes;
+    //     (d) ambiguous save reply preserves state.presetDirty!
+    {
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 120, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); 0');
+
+      // (a) Unsolicited type-66 OFF during restore aborts before remaining slots!
+      const p01Promise = js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [1, 2, 4, 5] }, { skipReportModal: true })`);
+      await waitFor('__restore.isBusy() && __devDemo.store.muteOutput === true && window.__dev && window.__dev.restoreMuteConfirmedOn === true', 5000);
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      const p01Res = await p01Promise;
+      const j01 = (await agentT.library.restoreJournalGet()).journal;
+      if (j01) await agentT.library.restoreJournalClear({ backupId: j01.backupId, runToken: j01.runToken });
+
+      // (b) Switch retry aborts without clearing dirty edits!
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); 0');
+      await js('selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); state.presetDirty = false; __demo.hooks.failRestoreLoad = 4; __demo.hooks.onFailRestoreLoadAttempt = () => { state.presetDirty = true; }; 0');
+      const p02Res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [4] }, { skipReportModal: true })`);
+      const p02DirtyStillTrue = await js('state.presetDirty === true');
+      await js('delete __demo.hooks.failRestoreLoad; delete __demo.hooks.onFailRestoreLoadAttempt; state.presetDirty = false; 0');
+      const j02 = (await agentT.library.restoreJournalGet()).journal;
+      if (j02) await agentT.library.restoreJournalClear({ backupId: j02.backupId, runToken: j02.runToken });
+
+      // (c) Cleanup originVerifyPresetMismatch blocks Mute OFF wire writes!
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __demo.hooks.originVerifyPresetMismatch = true; 0');
+      const p03Res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const p03MuteStillOn = await js('__devDemo.store.muteOutput === true');
+      await js('delete __demo.hooks.originVerifyPresetMismatch; 0');
+      const j03 = (await agentT.library.restoreJournalGet()).journal;
+      if (j03) await agentT.library.restoreJournalClear({ backupId: j03.backupId, runToken: j03.runToken });
+
+      // (d) Ambiguous save reply (type-112 omitting field 3 for slot 2, no store) fails slot and preserves dirty state!
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __demo.hooks.saveReply = "ambiguous_no_store"; __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 1200, listTimeoutMs: 1200 }); 0');
+      const p17Res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const p17DirtyPreserved = await js('state.presetDirty === true');
+      await js('delete __demo.hooks.saveReply; state.presetDirty = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({}); 0');
+      const j17 = (await agentT.library.restoreJournalGet()).journal;
+      if (j17) await agentT.library.restoreJournalClear({ backupId: j17.backupId, runToken: j17.runToken });
+
+      // (e) P1-5: uploadLocalIr MUST run full preflight BEFORE any transfer write (refuse when dirty!)
+      await js('state.presetDirty = true; 0');
+      const irDirtyPromise = js(`__restore.uploadLocalIr({ name: 'Missing IR', localIr: { md5: '0123456789abcdef0123456789abcdef', filename: 'missing.wav', bytesLength: 1024 } })`);
+      await waitFor('!!document.querySelector(\'[data-fk="restore-blocked-modal"]\')', 4000);
+      const irBlockedCode = await js('document.querySelector(\'[data-fk="restore-blocked-modal"]\')?.dataset.code || ""');
+      await click('.modal-bg .modal .row button.primary');
+      await waitFor('!document.querySelector(".modal-bg")', 4000);
+      const irDirtyRes = await irDirtyPromise;
+      await js('state.presetDirty = false; 0');
+
+      check('Phase D7 (Astra P0-1/2/3 & P1-5/7): unsolicited OFF aborts mid-restore, dirty switch retry does not clear edits, origin mismatch keeps Mute ON, ambiguous save preserves dirty state, local IR upload enforces preflight',
+        p01Res && !p01Res.ok && p01Res.pauseState === 'mute_lost' && p01Res.completedCount < 4
+        && p02Res && !p02Res.ok && p02DirtyStillTrue === true
+        && p03Res && p03Res.originVerified === false && p03Res.muteRestored === false && p03MuteStillOn === true && j03 && j03.status === 'mute_unrestored'
+        && p17Res && !p17Res.ok && p17DirtyPreserved === true
+        && irDirtyRes === false && irBlockedCode === 'dirty',
+        JSON.stringify({ p01: p01Res && { pauseState: p01Res.pauseState, completedCount: p01Res.completedCount }, p02: { ok: p02Res && p02Res.ok, p02DirtyStillTrue }, p03: { originVerified: p03Res && p03Res.originVerified, p03MuteStillOn }, p17: { ok: p17Res && p17Res.ok, p17DirtyPreserved }, irDirtyRes, irBlockedCode }));
+    }
+
+    // D8. Astra Round-2 live UX regressions:
+    //     (a) P0-1: dirty edit arriving during reloadAndReadBackPreset's metadata await blocks selectPreset & preserves dirty!
+    //     (b) P0-2: live buildImportEnv closure stops subsequent writes immediately after mid-step Mute OFF!
+    //     (c) P0-3: non-unanimous raw origin replies [other, origin] fail closed with ZERO Mute OFF writes!
+    //     (d) P0-4: replacing journal during Restore Mute & Stop attempt-1 timeout blocks retry-2 Mute OFF write!
+    //     (e) P1-5: failed cab mic write during restoreSlots fails cab slot and returns PARTIAL (never DONE)!
+    {
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+
+      // (a) P0-1: inject dirty edit during post-save metadata read in reloadAndReadBackPreset -> selectPreset MUST NOT run!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        window.__d8aSaves = 0;
+        window.__d8aPostSaveSwitches = 0;
+        window.__d8aOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (type === 3) window.__d8aSaves++;
+          else if (type === 1 && u8.length === 8 && u8[3] === 0x03 && window.__d8aSaves >= 1) {
+            // Intervening dirty edit arrives DURING reloadAndReadBackPreset's metadata list read!
+            setTimeout(() => { state.presetDirty = true; }, 5);
+          } else if (type === 29 && window.__d8aSaves >= 1) {
+            window.__d8aPostSaveSwitches++;
+          }
+          return window.__d8aOrigWrite(bytes);
+        };
+      })()`);
+      const d8aRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8aCheck = await js(`(() => {
+        const sw = window.__d8aPostSaveSwitches || 0;
+        if (window.__d8aOrigWrite) { state.c304.writeValueWithResponse = window.__d8aOrigWrite; delete window.__d8aOrigWrite; }
+        delete window.__d8aSaves; delete window.__d8aPostSaveSwitches;
+        const dirty = state.presetDirty === true;
+        state.presetDirty = false;
+        return { postSaveSwitches: sw, dirtyPreserved: dirty };
+      })()`);
+      const j8a = (await agentT.library.restoreJournalGet()).journal;
+      if (j8a) await agentT.library.restoreJournalClear({ backupId: j8a.backupId, runToken: j8a.runToken });
+
+      // (b) P0-2: mid-step Mute OFF on first amp write stops ALL subsequent apply writes on live buildImportEnv closure!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        window.__d8bMutedDropped = false;
+        window.__d8bWritesAfterDrop = 0;
+        window.__d8bOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (window.__d8bMutedDropped) {
+            // No amp (26), cab (94), FX (136/99/31), or save (3) writes may go out after mute dropped!
+            if ([26, 94, 136, 99, 31, 3].includes(type)) window.__d8bWritesAfterDrop++;
+          } else if (type === 26) {
+            // Drop Mute to OFF right on the first amp write inside applyPresetPlan!
+            window.__d8bMutedDropped = true;
+            __devDemo.store.muteOutput = false;
+            __devDemo.emitSettings();
+          }
+          return window.__d8bOrigWrite(bytes);
+        };
+      })()`);
+      const d8bRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8bCheck = await js(`(() => {
+        const afterDrop = window.__d8bWritesAfterDrop || 0;
+        const dropped = Boolean(window.__d8bMutedDropped);
+        if (window.__d8bOrigWrite) { state.c304.writeValueWithResponse = window.__d8bOrigWrite; delete window.__d8bOrigWrite; }
+        delete window.__d8bMutedDropped; delete window.__d8bWritesAfterDrop;
+        state.presetDirty = false;
+        return { dropped, writesAfterDrop: afterDrop };
+      })()`);
+      const j8b = (await agentT.library.restoreJournalGet()).journal;
+      if (j8b) await agentT.library.restoreJournalClear({ backupId: j8b.backupId, runToken: j8b.runToken });
+
+      // (c) R3 P0-2 + Test (6): Exercise ACTUAL raw protobuf state replies through parseBufferedCurrentState():
+      //     (c1) conflicting raw reply (preset 5) followed by origin (preset 2) fails closed (ZERO Mute OFF writes);
+      //     (c2) >64 raw replies (evicting buffer entries) ALSO fails closed (ZERO Mute OFF writes)!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.onOriginVerifyRawInject = () => {
+          // Real raw protobuf field 13 = presetIndex: preset 5 (4), then preset 2 (1)
+          state.stateBytes = [0x68, 0x04];
+          window.parseBufferedCurrentState();
+          state.stateBytes = [0x68, 0x01];
+          window.parseBufferedCurrentState();
+          state.stateBytes = [];
+          state.selectedPreset = 2;
+        };
+      })()`);
+      const d8cRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8cMuteStillOn = await js('__devDemo.store.muteOutput === true');
+      await js('delete __demo.hooks.onOriginVerifyRawInject; 0');
+      const j8c = (await agentT.library.restoreJournalGet()).journal;
+      if (j8c) await agentT.library.restoreJournalClear({ backupId: j8c.backupId, runToken: j8c.runToken });
+
+      // (c2) >64 raw replies during origin verify -> buffer eviction MUST fail closed!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.onOriginVerifyRawInject = () => {
+          // First reply conflicts (preset 5), then 65 replies for preset 2 evict the conflicting entry from the 64-slot ring!
+          state.stateBytes = [0x68, 0x04];
+          window.parseBufferedCurrentState();
+          for (let k = 0; k < 65; k++) {
+            state.stateBytes = [0x68, 0x01];
+            window.parseBufferedCurrentState();
+          }
+          state.stateBytes = [];
+          state.selectedPreset = 2;
+        };
+      })()`);
+      const d8c2Res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8c2MuteStillOn = await js('__devDemo.store.muteOutput === true');
+      await js('delete __demo.hooks.onOriginVerifyRawInject; 0');
+      const j8c2 = (await agentT.library.restoreJournalGet()).journal;
+      if (j8c2) await agentT.library.restoreJournalClear({ backupId: j8c2.backupId, runToken: j8c2.runToken });
+
+      // (d) P0-4: replacing journal on disk DURING Restore Mute & Stop attempt-1 timeout blocks retry-2 OFF write!
+      const gotBk8 = await agentT.library.backupGet({ backupId: seededBk.backupId });
+      const tokA = 'r_aaaa1111bbbb2222cccc3333';
+      const tokB = 'r_dddd4444eeee5555ffff6666';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokA,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.setTiming({ muteTimeoutMs: 350 }); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryStop").disabled && document.getElementById("restoreRecoveryStop").getBoundingClientRect().width > 0', 4000);
+      await sleep(80);
+      // Drop settings replies so attempt 1 times out, count OFF writes, and swap journal during attempt-1 wait!
+      await js(`(() => {
+        window.__d8dOffWrites = 0;
+        window.__d8dOrigWrite = state.c304.writeValueWithResponse;
+        __demo.hooks.dropDeviceSettings = true;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) {
+            window.__d8dOffWrites++;
+          }
+          return window.__d8dOrigWrite(bytes);
+        };
+      })()`);
+      await click('[data-fk="restore-recovery-stop"]');
+      await waitFor('window.__d8dOffWrites >= 1', 3000);
+      // Swap journal on disk to tokB BEFORE attempt 1 finishes timing out (350ms)!
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokA });
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokB,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [4, 5], pendingSlots: [5] },
+      });
+      await sleep(700);
+      const d8dCheck = await js(`(() => {
+        const c = window.__d8dOffWrites || 0;
+        delete __demo.hooks.dropDeviceSettings;
+        if (window.__d8dOrigWrite) { state.c304.writeValueWithResponse = window.__d8dOrigWrite; delete window.__d8dOrigWrite; }
+        delete window.__d8dOffWrites;
+        return { offWrites: c };
+      })()`);
+      const j8dKept = (await agentT.library.restoreJournalGet()).journal;
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokB });
+
+      // (e) P1-5: failed cab mic write during restoreSlots marks cab slot failed and returns PARTIAL (never DONE)!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.refuseWrite = 'Cab mic/position';
+      })()`);
+      const d8eRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2], restoreSlots: true }, { skipReportModal: true })`);
+      await js('delete __demo.hooks.refuseWrite; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({}); 0');
+      const j8e = (await agentT.library.restoreJournalGet()).journal;
+      if (j8e) await agentT.library.restoreJournalClear({ backupId: j8e.backupId, runToken: j8e.runToken });
+
+      // (f) R3 P0-1 & P1-4:
+      //     (f1) Stop claims exclusive recovery lock synchronously (Resume blocked during journalVerify) AND pins ui.links
+      //          so a reconnect during journalVerify sends ZERO Mute OFF writes!
+      //     (f2) Dismiss & Stop keep banner visible when journalClear returns { ok: false }!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      const tokF = 'r_f1f1f1f1f2f2f2f2f3f3f3f3';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokF,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryStop").disabled && document.getElementById("restoreRecoveryStop").getBoundingClientRect().width > 0', 4000);
+      await sleep(80);
+      // Wrap storage with delayed journalVerify to test synchronous overlap lock + link bump during verify!
+      const d8f1 = await js(`(async () => {
+        const real = __restore.getStorage();
+        let releaseVerify = null;
+        let verifyStarted = false;
+        let offWrites = 0;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) offWrites++;
+          return origWrite(bytes);
+        };
+        __restore.setStorage({
+          ...real,
+          journalVerify: (arg) => new Promise((resolve) => {
+            verifyStarted = true;
+            releaseVerify = () => real.journalVerify(arg).then(resolve);
+          }),
+        });
+        document.getElementById('restoreRecoveryStop').click();
+        await new Promise((r) => setTimeout(r, 30));
+        const resumeDisabledWhileVerifying = document.getElementById('restoreRecoveryResume').disabled === true;
+        const resumeOverlapRes = await __restore.resume(window.__ui.activeRestoreJournal, { skipReportModal: true });
+        // Simulate pedal reconnect during journalVerify!
+        window.__ui.links += 1;
+        if (releaseVerify) releaseVerify();
+        await new Promise((r) => setTimeout(r, 150));
+        state.c304.writeValueWithResponse = origWrite;
+        __restore.setStorage(null);
+        return { verifyStarted, resumeDisabledWhileVerifying, overlapCode: resumeOverlapRes && resumeOverlapRes.code, offWrites, muteStillOn: __devDemo.store.muteOutput === true };
+      })()`);
+
+      // (f2) R4 P1 + R5 Test tighten: BOTH Stop AND Dismiss under simultaneous journalClear failure + journalGet failure/journalInvalid
+      //      MUST explicitly invoke BOTH journalClear AND journalGet AND keep the recovery banner visible & activeRestoreJournal intact!
+      const d8f2 = await js(`(async () => {
+        const real = __restore.getStorage();
+        // (f2a) Stop: Mute OFF confirms, journalClear fails, follow-up journalGet returns ok:false -> banner stays visible!
+        __devDemo.store.muteOutput = true; __devDemo.emitSettings();
+        await __restore.refreshRecoveryBanner();
+        let stopClearCalls = 0, stopGetCalls = 0;
+        let stopGetDone; const stopGetP = new Promise((r) => { stopGetDone = r; });
+        __restore.setStorage({
+          ...real,
+          journalClear: async () => { stopClearCalls++; return { ok: false, error: 'Simulated EACCES on Stop clear' }; },
+          journalGet: async () => { stopGetCalls++; stopGetDone(); return { ok: false, error: 'Simulated EIO on Stop follow-up journalGet' }; },
+        });
+        document.getElementById('restoreRecoveryStop').click();
+        await Promise.race([stopGetP, new Promise((r) => setTimeout(r, 2000))]);
+        await new Promise((r) => setTimeout(r, 80));
+        const stopBannerVisible = document.getElementById('restoreRecoveryNotice').hidden === false;
+        const stopJournalActive = Boolean(window.__ui.activeRestoreJournal && window.__ui.activeRestoreJournal.runToken === ${JSON.stringify(tokF)});
+
+        // (f2b) Dismiss: journalClear fails, follow-up journalGet returns journalInvalid:true -> banner stays visible!
+        let dismissClearCalls = 0, dismissGetCalls = 0;
+        let dismissGetDone; const dismissGetP = new Promise((r) => { dismissGetDone = r; });
+        __restore.setStorage({
+          ...real,
+          journalClear: async () => { dismissClearCalls++; return { ok: false, error: 'Simulated EACCES on Dismiss clear' }; },
+          journalGet: async () => { dismissGetCalls++; dismissGetDone(); return { ok: true, journal: null, journalInvalid: true, error: 'Corrupt restore-journal.json' }; },
+        });
+        document.getElementById('restoreRecoveryDismiss').click();
+        await Promise.race([dismissGetP, new Promise((r) => setTimeout(r, 2000))]);
+        await new Promise((r) => setTimeout(r, 80));
+        const dismissBannerVisible = document.getElementById('restoreRecoveryNotice').hidden === false;
+        const dismissJournalActive = Boolean(window.__ui.activeRestoreJournal && window.__ui.activeRestoreJournal.runToken === ${JSON.stringify(tokF)});
+        __restore.setStorage(null);
+        window.__ui.restoreJournalError = '';
+        window.__ui.restoreJournalStale = false;
+        return { stopClearCalls, stopGetCalls, stopBannerVisible, stopJournalActive, dismissClearCalls, dismissGetCalls, dismissBannerVisible, dismissJournalActive };
+      })()`);
+
+      // (f3) R4 P0: Interrupted-backup recovery shares exclusive busy lock with restore Resume/Stop AND never passes fromRestore:true!
+      const d8f3 = await js(`(async () => {
+        window.__ui.interruptedBackup = { backupId: '2026-12-21-000001', originalMuteOutput: false, originPreset: 2 };
+        __devDemo.store.muteOutput = true; __devDemo.emitSettings();
+        __demo.hooks.dropDeviceSettings = true;
+        __restore.setTiming({ muteTimeoutMs: 300 });
+        __backup.setTiming({ muteTimeoutMs: 300 });
+        await __restore.refreshRecoveryBanner();
+        // Trigger backupRecoveryRestore -> claims shared restoreRecoveryBusy synchronously -> Resume MUST be blocked!
+        document.getElementById('backupRecoveryRestore').click();
+        await new Promise((r) => setTimeout(r, 30));
+        const resumeDisabledDuringBackupRec = document.getElementById('restoreRecoveryResume').disabled === true;
+        const resumeWhileBackupRec = await __restore.resume(window.__ui.activeRestoreJournal, { skipReportModal: true });
+        await new Promise((r) => setTimeout(r, 750));
+        delete __demo.hooks.dropDeviceSettings;
+        // Also verify backupRecoveryRestore does NOT bypass writeMonitorSetting's restoreBusy guard (fromRestore:false)!
+        window.__ui.interruptedBackup = { backupId: '2026-12-21-000001', originalMuteOutput: false, originPreset: 2 };
+        __devDemo.store.muteOutput = true; __devDemo.emitSettings();
+        let offDuringRestore = 0;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) offDuringRestore++;
+          return origWrite(bytes);
+        };
+        window.__ui.restoreBusy = true;
+        document.getElementById('backupRecoveryRestore').click();
+        await __backup.setAndConfirmMuteOutput(false, { fromRestore: false, timeoutMs: 200, retries: 0 });
+        await new Promise((r) => setTimeout(r, 80));
+        window.__ui.restoreBusy = false;
+        window.__ui.interruptedBackup = null;
+        __devDemo.emitSettings();
+        state.c304.writeValueWithResponse = origWrite;
+        __backup.setTiming({});
+        return { resumeDisabledDuringBackupRec, overlapCode: resumeWhileBackupRec && resumeWhileBackupRec.code, offDuringRestore };
+      })()`);
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokF });
+
+      // (g) R3+R4 P1-5: Mismatched cab name returned by fresh metadata BEFORE persistent cab mic write
+      //     aborts cleanly with ZERO raw type-94 (0x5E, field 0x1A) mic wire frames!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        window.__d8gType94MicFrames = 0;
+        window.__d8gFeLists = 0;
+        window.__d8gOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          // Direct raw wire-frame check: persistent cab mic write is type 94 (0x5E) with protobuf tag 0x1A at u8[2]!
+          if (type === 94 && u8[2] === 0x1A) window.__d8gType94MicFrames++;
+          if (type === 1 && u8.length === 8 && u8[3] === 0x03) {
+            window.__d8gFeLists++;
+            // 1st fe-list = preflight (slot 1 is '412 V30'); 2nd fe-list = restoreCabSlot's freshMeta -> pedal now reports 'Wrong Cab'!
+            if (window.__d8gFeLists === 2) state.irNames.set(1, 'Wrong Cab');
+            else if (window.__d8gFeLists > 2) state.irNames.set(1, '412 V30');
+          } else if (type === 26 || type === 3) {
+            state.irNames.set(1, '412 V30');
+          }
+          return window.__d8gOrigWrite(bytes);
+        };
+      })()`);
+      const d8gRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2], restoreSlots: true }, { skipReportModal: true })`);
+      const d8gCheck = await js(`(() => {
+        const type94MicFrames = window.__d8gType94MicFrames || 0;
+        if (window.__d8gOrigWrite) { state.c304.writeValueWithResponse = window.__d8gOrigWrite; delete window.__d8gOrigWrite; }
+        delete window.__d8gType94MicFrames; delete window.__d8gFeLists;
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({});
+        return { type94MicFrames };
+      })()`);
+      const j8g = (await agentT.library.restoreJournalGet()).journal;
+      if (j8g) await agentT.library.restoreJournalClear({ backupId: j8g.backupId, runToken: j8g.runToken });
+
+      // (h) R5 P1: Repeated pause + failed refresh MUST disable Resume (while keeping banner visible),
+      //     refuse stale snapshot with ZERO replayed writes when journalGet fails, and once journalGet recovers,
+      //     load the FRESH disk journal (pending [4, 5], NEVER replaying already-completed slot 2)!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      const tokH = 'r_a1a1a1a1b2b2b2b2c3c3c3c3';
+      // Seed pre-resume journal paused after slot 1 (pending [2, 4, 5])
+      const wH = await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokH,
+        create: true,
+        journal: {
+          backupSha256: gotBk8.manifest.backupSha256,
+          status: 'paused_cancelled',
+          mode: 'selected',
+          originPreset: 2,
+          originalMuteOutput: false,
+          muteWasForcedOn: true,
+          switchedAny: true,
+          targetSlots: [1, 2, 4, 5],
+          pendingSlots: [2, 4, 5],
+          currentSlot: 2,
+          completedSlots: { 1: { status: 'verified', name: 'Restored One', warnings: [], diffs: [], error: null } },
+        },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryResume").disabled', 4000);
+      const d8h = await js(`(async () => {
+        const real = __restore.getStorage();
+        const stalePreResume = structuredClone(window.__ui.activeRestoreJournal);
+        let failJournalGet = false;
+        let pausedAfter2 = false;
+        let getCalls = 0;
+        const savedSlotsRun1 = [];
+        const savedSlotsRun2 = [];
+        let runPhase = 1;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (type === 3) {
+            const slot = (u8[5] || 0) + 1;
+            if (runPhase === 1) savedSlotsRun1.push(slot);
+            else savedSlotsRun2.push(slot);
+          }
+          return origWrite(bytes);
+        };
+        __restore.setStorage({
+          ...real,
+          journalWrite: async (arg) => {
+            const r = await real.journalWrite(arg);
+            // Deterministically cancel right after slot 2 is completed & persisted to disk,
+            // and fail the post-pause refreshRestoreRecoveryBanner journalGet!
+            if (runPhase === 1 && !pausedAfter2 && arg && arg.journal && arg.journal.completedSlots && arg.journal.completedSlots['2']) {
+              pausedAfter2 = true;
+              failJournalGet = true;
+              const cancelBtn = document.querySelector('.modal-bg .modal button');
+              if (cancelBtn) cancelBtn.click();
+            }
+            return r;
+          },
+          journalGet: async (arg) => {
+            getCalls++;
+            if (failJournalGet) return { ok: false, error: 'Simulated EIO on post-pause journalGet' };
+            return real.journalGet(arg);
+          },
+        });
+        // Resume #1: completes slot 2, pauses again, and post-pause refreshRestoreRecoveryBanner fails!
+        const res1 = await __restore.resume(stalePreResume, { skipReportModal: true });
+        const bannerVisibleAfterFail = document.getElementById('restoreRecoveryNotice').hidden === false;
+        const resumeDisabledWhileStale = document.getElementById('restoreRecoveryResume').disabled === true;
+        // Attempt Resume #2 with stalePreResume while journalGet is STILL failing -> MUST refuse with journal_stale & ZERO writes!
+        runPhase = 2;
+        const resBlocked = await __restore.resume(stalePreResume, { skipReportModal: true });
+        const savesWhileStale = savedSlotsRun2.length;
+        // Now recover journalGet and pass stalePreResume again -> doResumeRestore MUST load FRESH disk journal ([4, 5]) and NOT replay slot 2!
+        failJournalGet = false;
+        const resRecovered = await __restore.resume(stalePreResume, { skipReportModal: true });
+        state.c304.writeValueWithResponse = origWrite;
+        __restore.setStorage(null);
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({});
+        return {
+          res1State: res1 && res1.state,
+          savedSlotsRun1,
+          bannerVisibleAfterFail,
+          resumeDisabledWhileStale,
+          resBlockedCode: resBlocked && resBlocked.code,
+          savesWhileStale,
+          resRecoveredState: resRecovered && resRecovered.state,
+          savedSlotsRun2,
+          getCalls,
+        };
+      })()`);
+      const j8h = (await agentT.library.restoreJournalGet()).journal;
+      if (j8h) await agentT.library.restoreJournalClear({ backupId: j8h.backupId, runToken: j8h.runToken });
+
+      check('Phase D8 (Astra R2+R3+R4+R5): post-metadata reload guard, live closure mute drop, real raw reply conflict & >64 eviction fail-closed, per-attempt Stop verify + overlap/link-pin + backup-recovery exclusion + Stop/Dismiss clear+get error banner, mismatched cab mic sends zero raw type-94 frames, repeated pause + failed refresh blocks stale replay',
+        d8aRes && !d8aRes.ok && d8aCheck.postSaveSwitches === 0 && d8aCheck.dirtyPreserved === true
+        && d8bRes && !d8bRes.ok && d8bRes.pauseState === 'mute_lost' && d8bCheck.dropped === true && d8bCheck.writesAfterDrop === 0
+        && d8cRes && d8cRes.originVerified === false && d8cRes.muteRestored === false && d8cMuteStillOn === true
+        && d8c2Res && d8c2Res.originVerified === false && d8c2Res.muteRestored === false && d8c2MuteStillOn === true
+        && d8dCheck.offWrites === 1 && j8dKept && j8dKept.runToken === tokB
+        && d8eRes && !d8eRes.ok && d8eRes.state === 'PARTIAL' && Array.isArray(d8eRes.slotResults) && d8eRes.slotResults.some((r) => r.kind === 'cab' && !r.ok)
+        && d8f1.verifyStarted && d8f1.resumeDisabledWhileVerifying && d8f1.overlapCode === 'busy' && d8f1.offWrites === 0 && d8f1.muteStillOn
+        && d8f2.stopClearCalls === 1 && d8f2.stopGetCalls >= 1 && d8f2.stopBannerVisible && d8f2.stopJournalActive
+        && d8f2.dismissClearCalls === 1 && d8f2.dismissGetCalls >= 1 && d8f2.dismissBannerVisible && d8f2.dismissJournalActive
+        && d8f3.resumeDisabledDuringBackupRec && d8f3.overlapCode === 'busy' && d8f3.offDuringRestore === 0
+        && d8gRes && !d8gRes.ok && d8gRes.state === 'PARTIAL' && d8gCheck.type94MicFrames === 0 && Array.isArray(d8gRes.slotResults) && d8gRes.slotResults.some((r) => r.kind === 'cab' && !r.ok && /Wrong Cab/.test(r.error || '') && /aborted persistent mic write/i.test(r.error || ''))
+        && d8h.bannerVisibleAfterFail && d8h.resumeDisabledWhileStale && d8h.resBlockedCode === 'journal_stale' && d8h.savesWhileStale === 0
+        && d8h.resRecoveredState === 'DONE' && !d8h.savedSlotsRun2.includes(2) && d8h.savedSlotsRun2.includes(4) && d8h.savedSlotsRun2.includes(5) && j8h === null,
+        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8c2: { originVerified: d8c2Res && d8c2Res.originVerified, d8c2MuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, slotResults: d8eRes.slotResults }, d8f1, d8f2, d8f3, d8g: { ...d8gCheck, state: d8gRes && d8gRes.state, slots: d8gRes && d8gRes.slotResults }, d8h, j8h }));
+    }
   }
 
   check('no console errors', consoleErrors.length === 0, consoleErrors.join(' | '));

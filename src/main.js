@@ -714,6 +714,21 @@ ipcMain.handle('preset-library', async (e, op, arg) => {
       targetPath: r.filePath,
     });
   }
+  if (cleanOp === 'export-restore-report') {
+    const safeTag = typeof cleanArg.backupId === 'string' && /^\d{4}-\d{2}-\d{2}-\d{6}(?:-\d{2})?$/.test(cleanArg.backupId)
+      ? cleanArg.backupId : 'restore';
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export Restore Report',
+      defaultPath: path.join(defaultDir(), 'restore-report-' + safeTag + '.txt'),
+      filters: [{ name: 'Plain Text', extensions: ['txt'] }],
+    });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    presetLastDir = path.dirname(r.filePath);
+    return presetLibrary.exportRestoreReportToPath({
+      text: typeof cleanArg.text === 'string' ? cleanArg.text : '',
+      targetPath: r.filePath,
+    });
+  }
 
   return presetLibrary.handle(cleanOp, cleanArg);
 });
@@ -1035,6 +1050,7 @@ function buildMenu() {
       exportPreset: () => sendPresetAction('export'),
       importPreset: () => sendPresetAction('import'),
       backupPedal: () => sendPresetAction('backup'),
+      restoreBackup: () => sendPresetAction('restore'),
       openLink: (url) => shell.openExternal(url),
       showLogFile,
       checkForUpdates,
