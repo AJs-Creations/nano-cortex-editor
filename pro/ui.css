@@ -1293,3 +1293,37 @@ body:not(.dev-tools) .dev-only { display: none !important; }
   .lib-side { border-right: 0; border-bottom: 1px solid var(--line); }
   .lib-inspector { border-left: 0; border-top: 1px solid var(--line); }
 }
+
+/* Phase D: Restore Review, Missing Assets, Progress, Report & Recovery Banner */
+.restore-recovery { gap: 8px; flex-wrap: wrap; }
+.restore-review { display: flex; flex-direction: column; gap: 12px; max-height: 68vh; overflow-y: auto; padding-right: 4px; }
+.restore-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; padding: 10px 12px; border-radius: var(--r-md); background: var(--ws); border: 1px solid var(--line-soft); font-size: 12px; }
+.restore-summary .k { color: var(--dim); margin-right: 6px; }
+.restore-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.restore-slot-picker { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: var(--r-md); background: var(--ws); border: 1px solid var(--line-soft); }
+.restore-slot-picker-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--dim); }
+.restore-slot-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; max-height: 170px; overflow-y: auto; }
+.restore-slot-item { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: var(--r-sm); background: var(--panel); border: 1px solid var(--line-soft); font-size: 11.5px; cursor: pointer; min-width: 0; }
+.restore-slot-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.restore-slot-item.empty { opacity: .68; }
+.restore-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.restore-table th, .restore-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+.restore-table th { font-size: 10.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--label); }
+.restore-table .acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.restore-opt-list { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border-radius: var(--r-md); background: var(--ws); border: 1px solid var(--line-soft); }
+.restore-safety-box { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: var(--r-md); background: color-mix(in srgb, var(--warn) 10%, var(--ws)); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); font-size: 12.5px; cursor: pointer; }
+.restore-safety-box input { margin-top: 2px; flex: none; }
+.restore-report { display: flex; flex-direction: column; gap: 10px; max-height: 64vh; overflow-y: auto; padding-right: 4px; }
+.restore-report-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.restore-report-list { display: flex; flex-direction: column; gap: 6px; }
+.restore-report-row { padding: 8px 10px; border-radius: var(--r-sm); background: var(--ws); border: 1px solid var(--line-soft); font-size: 12px; }
+.restore-report-row.mismatch, .restore-report-row.failed { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+.restore-report-row.verified_with_warnings { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+.restore-report-row .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
+.restore-report-row ul { margin: 5px 0 0 18px; padding: 0; font-size: 11.5px; }
+.restore-backup-picker { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+.restore-backup-choice { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--r-sm); background: var(--ws); border: 1px solid var(--line); cursor: pointer; text-align: left; }
+.restore-backup-choice:hover:not(:disabled) { border-color: var(--accent); }
+.restore-backup-choice.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.restore-backup-choice:disabled { opacity: .5; cursor: not-allowed; }
+

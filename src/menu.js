@@ -1,7 +1,7 @@
 // The application menu as a template (no Electron in here, so the UX test can check it). With Developer tools off
 // (Settings → General → Advanced) View has no Classic Editor, Reload Current or Developer Tools; Help → Show Log File
 // is there for everyone.
-//   a: { show(tab), toggleClassic(), reload(), toggleDevTools(), openSettings(), openLink(key), showLogFile(), checkForUpdates(), exportPreset(), importPreset(), backupPedal() }
+//   a: { show(tab), toggleClassic(), reload(), toggleDevTools(), openSettings(), openLink(key), showLogFile(), checkForUpdates(), exportPreset(), importPreset(), backupPedal(), restoreBackup() }
 function menuTemplate({ isMac, appName, devTools, editorFlavor, links, a }) {
   const settingsItem = { label: 'Settings…', accelerator: 'CmdOrCtrl+,', enabled: editorFlavor === 'pro', click: a.openSettings };
   const fileMenu = {
@@ -11,6 +11,7 @@ function menuTemplate({ isMac, appName, devTools, editorFlavor, links, a }) {
       { label: 'Import Preset…', accelerator: 'CmdOrCtrl+Shift+O', enabled: editorFlavor === 'pro', click: () => a.importPreset && a.importPreset() },
       { type: 'separator' },
       { label: 'Back Up Pedal…', accelerator: 'CmdOrCtrl+Shift+B', enabled: editorFlavor === 'pro', click: () => a.backupPedal && a.backupPedal() },
+      { label: 'Restore from Backup…', accelerator: 'CmdOrCtrl+Shift+R', enabled: editorFlavor === 'pro', click: () => a.restoreBackup && a.restoreBackup() },
       ...(isMac ? [{ type: 'separator' }, { role: 'close' }] : [{ type: 'separator' }, { role: 'quit' }]),
     ],
   };

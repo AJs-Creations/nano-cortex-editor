@@ -470,6 +470,38 @@ async function run() {
     const bGetSym = await lib.backupGet({ backupId: impB.backupId });
     check('backupGet refuses symlinked manifest.json',
       !bGetSym.ok && /symbolic link/i.test(bGetSym.error || ''), bGetSym);
+
+    // Phase C Astra cleanup: direct importFromDiskPaths picker-path test (deduplicated sibling irs/*.wav + symlink refusal)
+    {
+      const pickDir = path.join(tmpRoot, 'disk-picker');
+      fs.mkdirSync(path.join(pickDir, 'irs'), { recursive: true });
+      const diskWav = makeMinimalWav(96);
+      const diskMd5 = crypto.createHash('md5').update(diskWav).digest('hex');
+      fs.writeFileSync(path.join(pickDir, 'irs', 'shared-disk.wav'), diskWav);
+
+      const p1 = makePreset({
+        name: 'Disk Pick A',
+        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/shared-disk.wav', md5: diskMd5 } },
+      });
+      const p2 = makePreset({
+        name: 'Disk Pick B',
+        cab: { source: 'cloud', cloudId: '12345678-abcd-4321-8765-abcdef012345', mic: null, position: null, wav: { file: 'irs/shared-disk.wav', md5: diskMd5 } },
+      });
+      const p1Path = path.join(pickDir, 'pick-a.nano-preset.json');
+      const p2Path = path.join(pickDir, 'pick-b.nano-preset.json');
+      const symPresetPath = path.join(pickDir, 'sym.nano-preset.json');
+      fs.writeFileSync(p1Path, JSON.stringify(p1, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(p2Path, JSON.stringify(p2, null, 2) + '\n', 'utf8');
+      fs.symlinkSync(p1Path, symPresetPath);
+
+      const pickRes = await lib.importFromDiskPaths([p1Path, p2Path, symPresetPath]);
+      const symEntry = pickRes.results && pickRes.results.find((r) => r.name === 'sym.nano-preset.json');
+      check('importFromDiskPaths imports sibling deduplicated irs/*.wav presets and rejects symlinked preset paths',
+        pickRes.ok && pickRes.importedCount === 2 && pickRes.rejectedCount === 1
+        && pickRes.results.filter((r) => r.status === 'imported').every((r) => r.hasLocalIr === true)
+        && symEntry && symEntry.status === 'rejected' && /symbolic link/i.test(symEntry.error || ''),
+        { pickRes: pickRes && { ok: pickRes.ok, importedCount: pickRes.importedCount, rejectedCount: pickRes.rejectedCount }, symEntry });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

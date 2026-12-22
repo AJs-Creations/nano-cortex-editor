@@ -36,22 +36,26 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const NanoPresetFormat = require('../pro/preset-format');
-const { checkWav } = require('./cloud-ir');
+const { checkWav, MAX_IR_BYTES } = require('./cloud-ir');
 const { loadFormat, hasDotSegment, checkSafePath, PRESET_EXT, MAX_PRESET_BYTES } = require('./preset-files');
 
 const LIBRARY_FOLDER_NAME = 'Nano Cortex Library';
 const INDEX_SCHEMA_VERSION = 1;
 const MANIFEST_SCHEMA_VERSION = 1;
+const RESTORE_JOURNAL_SCHEMA_VERSION = 1;
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const MAX_WAV_BYTES = 16 * 1024 * 1024;
 const MAX_IMPORT_TOTAL_WAV_BYTES = 32 * 1024 * 1024;
 const MAX_IMPORT_BATCH = 200;
 const MAX_BACKUP_BYTES = NanoPresetFormat.MAX_BYTES.backup;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const BACKUP_FILENAME = 'backup.nano-backup.json';
 const MANIFEST_FILENAME = 'manifest.json';
 const INTERRUPTED_FILENAME = 'interrupted-backup.json';
+const RESTORE_JOURNAL_FILENAME = 'restore-journal.json';
 const BACKUP_ID_RE = /^\d{4}-\d{2}-\d{2}-\d{6}(?:-\d{2})?$/;
+const RUN_TOKEN_RE = /^r_[0-9a-f]{12,64}$/;
 const READ_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const SLOTS = Object.freeze(['pre1', 'pre2', 'post1', 'post2', 'post3']);
@@ -156,6 +160,133 @@ function isValidLibraryId(value) {
 
 function isValidBackupId(value) {
   return typeof value === 'string' && BACKUP_ID_RE.test(value);
+}
+
+function isValidRunToken(value) {
+  return typeof value === 'string' && RUN_TOKEN_RE.test(value);
+}
+
+const VALID_RESTORE_JOURNAL_STATUSES = new Set([
+  'in_progress',
+  'paused_disconnected',
+  'paused_cancelled',
+  'mute_unrestored',
+]);
+const VALID_MISSING_CHOICES = new Set(['skip', 'keep', 'disable']);
+const VALID_SLOT_OUTCOMES = new Set([
+  'verified',
+  'verified_with_warnings',
+  'skipped',
+  'skipped_already_empty',
+  'mismatch',
+  'failed',
+]);
+
+function isValidRestoreJournalShape(parsed, expectedBackupId) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (parsed.schemaVersion !== RESTORE_JOURNAL_SCHEMA_VERSION) return false;
+  if (parsed.backupId !== expectedBackupId) return false;
+  if (!isValidRunToken(parsed.runToken)) return false;
+  if (typeof parsed.backupSha256 !== 'string' || !SHA256_RE.test(parsed.backupSha256)) return false;
+  if (typeof parsed.status !== 'string' || !VALID_RESTORE_JOURNAL_STATUSES.has(parsed.status)) return false;
+  if (parsed.mode !== 'full' && parsed.mode !== 'selected') return false;
+  // NEVER coerce missing/non-boolean originalMuteOutput to false! Must strictly be null or boolean.
+  if (parsed.originalMuteOutput !== null && typeof parsed.originalMuteOutput !== 'boolean') return false;
+  if (!Array.isArray(parsed.targetSlots) || parsed.targetSlots.length > 64) return false;
+  if (!parsed.targetSlots.every((n) => Number.isInteger(n) && n >= 1 && n <= 64)) return false;
+  if (!Array.isArray(parsed.pendingSlots) || parsed.pendingSlots.length > 64) return false;
+  if (!parsed.pendingSlots.every((n) => Number.isInteger(n) && n >= 1 && n <= 64)) return false;
+  return true;
+}
+
+function sanitizeChoiceMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw).slice(0, 128)) {
+    const key = String(k || '').trim().slice(0, 128);
+    if (key && VALID_MISSING_CHOICES.has(v)) out[key] = v;
+  }
+  return out;
+}
+
+function sanitizeCompletedSlots(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw).slice(0, 64)) {
+    const n = Number(k);
+    if (!Number.isInteger(n) || n < 1 || n > 64 || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const status = VALID_SLOT_OUTCOMES.has(v.status) ? v.status : 'failed';
+    out[String(n)] = {
+      status,
+      name: typeof v.name === 'string' ? v.name.slice(0, 128) : null,
+      warnings: Array.isArray(v.warnings) ? v.warnings.slice(0, 32).map((s) => String(s || '').slice(0, 300)).filter(Boolean) : [],
+      diffs: Array.isArray(v.diffs) ? v.diffs.slice(0, 64).map((s) => String(s || '').slice(0, 300)).filter(Boolean) : [],
+      error: typeof v.error === 'string' && v.error.trim() ? v.error.trim().slice(0, 400) : null,
+    };
+  }
+  return out;
+}
+
+function sanitizeExpectedPresetNames(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw).slice(0, 64)) {
+    const n = Number(k);
+    if (!Number.isInteger(n) || n < 1 || n > 64) continue;
+    out[String(n)] = typeof v === 'string' ? v.slice(0, 128) : null;
+  }
+  return out;
+}
+
+function sanitizeRestoreJournal(raw, backupId, runToken) {
+  const j = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const sha = typeof j.backupSha256 === 'string' && SHA256_RE.test(j.backupSha256) ? j.backupSha256 : null;
+  if (!sha) return null;
+  const status = VALID_RESTORE_JOURNAL_STATUSES.has(j.status) ? j.status : 'in_progress';
+  const mode = j.mode === 'selected' ? 'selected' : 'full';
+  const targetSlots = Array.isArray(j.targetSlots)
+    ? [...new Set(j.targetSlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))]
+    : [];
+  const pendingSlots = Array.isArray(j.pendingSlots)
+    ? [...new Set(j.pendingSlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))]
+    : [];
+  const expectedEmptySlots = Array.isArray(j.expectedEmptySlots)
+    ? [...new Set(j.expectedEmptySlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))].sort((a, b) => a - b)
+    : [];
+  return {
+    schemaVersion: RESTORE_JOURNAL_SCHEMA_VERSION,
+    backupId,
+    runToken,
+    backupSha256: sha,
+    status,
+    mode,
+    startedAt: sanitizeIso(j.startedAt, nowIso),
+    updatedAt: sanitizeIso(j.updatedAt, nowIso),
+    originPreset: sanitizePresetSlotNum(j.originPreset),
+    originPresetWasEmpty: Boolean(j.originPresetWasEmpty),
+    originPresetName: typeof j.originPresetName === 'string' && j.originPresetName.trim() ? j.originPresetName.trim().slice(0, 128) : null,
+    originalMuteOutput: typeof j.originalMuteOutput === 'boolean' ? j.originalMuteOutput : null,
+    muteConfirmed: Boolean(j.muteConfirmed),
+    muteWasForcedOn: Boolean(j.muteWasForcedOn),
+    muteRestored: Boolean(j.muteRestored),
+    switchedAny: Boolean(j.switchedAny),
+    restoreSlots: Boolean(j.restoreSlots),
+    slotsDone: Boolean(j.slotsDone),
+    restoreFootswitches: Boolean(j.restoreFootswitches),
+    footswitchesDone: Boolean(j.footswitchesDone),
+    applyExpression: Boolean(j.applyExpression),
+    ensureEmptyCleared: j.ensureEmptyCleared !== undefined ? Boolean(j.ensureEmptyCleared) : true,
+    missingCaptureChoices: sanitizeChoiceMap(j.missingCaptureChoices),
+    missingCabChoices: sanitizeChoiceMap(j.missingCabChoices),
+    targetSlots,
+    pendingSlots,
+    currentSlot: sanitizePresetSlotNum(j.currentSlot),
+    completedSlots: sanitizeCompletedSlots(j.completedSlots),
+    expectedPresetNames: sanitizeExpectedPresetNames(j.expectedPresetNames),
+    expectedEmptySlots,
+    reason: typeof j.reason === 'string' ? j.reason.trim().slice(0, 400) : '',
+  };
 }
 
 function formatBackupId(date = new Date()) {
@@ -1354,6 +1485,319 @@ function createPresetLibrary({
       }
       return { ok: true };
     });
+  }
+
+  async function scanRestoreJournalsLocked(rootDir) {
+    const backupsRoot = path.join(rootDir, 'backups');
+    let entries = [];
+    try { entries = await fs.promises.readdir(backupsRoot); } catch { return { ok: true, journals: [], invalid: [] }; }
+    const journals = [];
+    const invalid = [];
+    for (const name of entries.sort().reverse()) {
+      if (!isValidBackupId(name)) continue;
+      const dirPath = path.join(backupsRoot, name);
+      let dst;
+      try { dst = await fs.promises.lstat(dirPath); } catch { continue; }
+      if (dst.isSymbolicLink() || !dst.isDirectory()) continue;
+      const jPath = path.join(dirPath, RESTORE_JOURNAL_FILENAME);
+      let jst;
+      try { jst = await fs.promises.lstat(jPath); } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        invalid.push({ backupId: name, error: 'Could not inspect restore-journal.json: ' + err.message });
+        continue;
+      }
+      if (jst.isSymbolicLink() || !jst.isFile()) {
+        return { ok: false, error: 'Restore journal restore-journal.json must be a regular file (not a symbolic link).' };
+      }
+      const rd = await readBoundedRegularFile(jPath, MAX_MANIFEST_BYTES);
+      if (!rd.ok) {
+        invalid.push({ backupId: name, error: 'Could not read restore-journal.json: ' + rd.error });
+        continue;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes));
+      } catch {
+        invalid.push({ backupId: name, error: 'Restore journal restore-journal.json is not valid UTF-8 JSON.' });
+        continue;
+      }
+      if (!isValidRestoreJournalShape(parsed, name)) {
+        invalid.push({ backupId: name, error: 'Restore journal restore-journal.json failed schema validation.' });
+        continue;
+      }
+      const clean = sanitizeRestoreJournal(parsed, name, parsed.runToken);
+      if (!clean) {
+        invalid.push({ backupId: name, error: 'Restore journal restore-journal.json is invalid.' });
+        continue;
+      }
+      journals.push(clean);
+    }
+    journals.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return { ok: true, journals, invalid };
+  }
+
+  async function restoreJournalGet(arg = {}) {
+    const wantBackupId = arg && arg.backupId !== undefined && arg.backupId !== null ? arg.backupId : null;
+    if (wantBackupId !== null && !isValidBackupId(wantBackupId)) {
+      return { ok: false, error: 'backupId is not a valid backup folder id.' };
+    }
+    return withLockedRoot(async (rootDir) => {
+      if (wantBackupId !== null) {
+        const backupDir = path.join(rootDir, 'backups', wantBackupId);
+        const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+        if (dirErr) return { ok: false, error: dirErr };
+        const jPath = path.join(backupDir, RESTORE_JOURNAL_FILENAME);
+        let jst;
+        try { jst = await fs.promises.lstat(jPath); } catch (err) {
+          if (err && err.code === 'ENOENT') return { ok: true, journal: null };
+          return { ok: false, error: 'Could not inspect restore-journal.json: ' + err.message };
+        }
+        if (jst.isSymbolicLink() || !jst.isFile()) {
+          return { ok: false, error: 'Restore journal restore-journal.json must be a regular file (not a symbolic link).' };
+        }
+        const rd = await readBoundedRegularFile(jPath, MAX_MANIFEST_BYTES);
+        if (!rd.ok) return { ok: false, error: 'Could not read restore-journal.json: ' + rd.error };
+        let parsed;
+        try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes)); } catch {
+          return { ok: true, journal: null, journalInvalid: true, error: 'Restore journal is not valid UTF-8 JSON.' };
+        }
+        if (!isValidRestoreJournalShape(parsed, wantBackupId)) {
+          return { ok: true, journal: null, journalInvalid: true, error: 'Restore journal failed validation.' };
+        }
+        return { ok: true, journal: sanitizeRestoreJournal(parsed, wantBackupId, parsed.runToken) };
+      }
+
+      const scanned = await scanRestoreJournalsLocked(rootDir);
+      if (!scanned.ok) return scanned;
+      if (scanned.journals.length) {
+        return { ok: true, journal: scanned.journals[0], count: scanned.journals.length };
+      }
+      if (scanned.invalid.length) {
+        return { ok: true, journal: null, journalInvalid: true, error: scanned.invalid[0].error, backupId: scanned.invalid[0].backupId };
+      }
+      return { ok: true, journal: null };
+    });
+  }
+
+  async function restoreJournalWrite(arg = {}) {
+    const backupId = arg && arg.backupId;
+    const runToken = arg && arg.runToken;
+    const create = Boolean(arg && arg.create);
+    if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
+    if (!isValidRunToken(runToken)) return { ok: false, error: 'runToken is not a valid restore run identifier.' };
+    if (!arg || !arg.journal || typeof arg.journal !== 'object' || Array.isArray(arg.journal)) {
+      return { ok: false, error: 'journal must be a plain object.' };
+    }
+    const guardErr = checkNoCaptureOrPrivacyViolation(arg.journal);
+    if (guardErr) return { ok: false, error: guardErr };
+
+    const sanitized = sanitizeRestoreJournal(arg.journal, backupId, runToken);
+    if (!sanitized || !isValidRestoreJournalShape(sanitized, backupId)) {
+      return { ok: false, error: 'Restore journal payload is invalid (requires valid backupSha256 and status).' };
+    }
+    const buf = Buffer.from(JSON.stringify(sanitized, null, 2) + '\n', 'utf8');
+    if (buf.length > MAX_MANIFEST_BYTES) {
+      return { ok: false, error: 'Restore journal exceeds size limit.' };
+    }
+
+    return withLockedRoot(async (rootDir) => {
+      const backupDir = path.join(rootDir, 'backups', backupId);
+      const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+      if (dirErr) return { ok: false, error: dirErr };
+
+      const jPath = path.join(backupDir, RESTORE_JOURNAL_FILENAME);
+      if (create) {
+        const scanned = await scanRestoreJournalsLocked(rootDir);
+        if (!scanned.ok) return scanned;
+        const other = scanned.journals.find((j) => j.backupId !== backupId || j.runToken !== runToken);
+        if (other) {
+          return {
+            ok: false,
+            conflict: true,
+            existingJournal: other,
+            error: 'Another restore session (' + other.backupId + ') is already paused or in progress. Resume or stop it first.',
+          };
+        }
+        if (scanned.invalid.length) {
+          return {
+            ok: false,
+            conflict: true,
+            error: 'A corrupt restore journal exists (' + scanned.invalid[0].backupId + '). Clear or inspect it before starting a new restore.',
+          };
+        }
+      } else {
+        let jst;
+        try { jst = await fs.promises.lstat(jPath); } catch (err) {
+          return { ok: false, notFound: Boolean(err && err.code === 'ENOENT'), error: 'Existing restore journal not found for update.' };
+        }
+        if (jst.isSymbolicLink() || !jst.isFile()) {
+          return { ok: false, error: 'Restore journal restore-journal.json must be a regular file (not a symbolic link).' };
+        }
+        const rd = await readBoundedRegularFile(jPath, MAX_MANIFEST_BYTES);
+        if (!rd.ok) return { ok: false, error: 'Could not read existing restore journal: ' + rd.error };
+        let prev;
+        try { prev = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes)); } catch {
+          return { ok: false, error: 'Existing restore journal is corrupt; refusing to overwrite.' };
+        }
+        if (!isValidRestoreJournalShape(prev, backupId) || prev.runToken !== runToken) {
+          return {
+            ok: false,
+            mismatch: true,
+            error: 'Refused: restore journal identity (runToken) does not match; refusing to overwrite a newer journal.',
+          };
+        }
+      }
+
+      const wr = await writeAtomicFile(jPath, buf, { noOverwrite: false });
+      if (!wr.ok) return wr;
+      return { ok: true, backupId, runToken, journal: sanitized };
+    });
+  }
+
+  async function restoreJournalClear(arg = {}) {
+    const backupId = arg && arg.backupId;
+    const runToken = arg && arg.runToken;
+    if (!isValidBackupId(backupId)) return { ok: false, error: 'backupId is not a valid backup folder id.' };
+    if (!isValidRunToken(runToken)) return { ok: false, error: 'runToken is required to clear a restore journal.' };
+
+    return withLockedRoot(async (rootDir) => {
+      const backupDir = path.join(rootDir, 'backups', backupId);
+      const dirErr = await checkSafeDir(backupDir, { allowMissing: false });
+      if (dirErr) return { ok: false, error: dirErr };
+      const jPath = path.join(backupDir, RESTORE_JOURNAL_FILENAME);
+      let jst;
+      try { jst = await fs.promises.lstat(jPath); } catch (err) {
+        if (err && err.code === 'ENOENT') return { ok: true, cleared: false, notFound: true };
+        return { ok: false, error: 'Could not inspect restore-journal.json: ' + err.message };
+      }
+      if (jst.isSymbolicLink() || !jst.isFile()) {
+        return { ok: false, error: 'Restore journal restore-journal.json must be a regular file (not a symbolic link).' };
+      }
+      const rd = await readBoundedRegularFile(jPath, MAX_MANIFEST_BYTES);
+      if (!rd.ok) return { ok: false, error: 'Could not read restore-journal.json: ' + rd.error };
+      let parsed;
+      try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rd.bytes)); } catch {
+        return { ok: false, error: 'Restore journal is corrupt; refusing identity-mismatched clear.' };
+      }
+      if (parsed.backupId !== backupId || parsed.runToken !== runToken) {
+        return {
+          ok: false,
+          mismatch: true,
+          error: 'Refused: restore journal identity (backupId/runToken) does not match; preserving newer restore journal.',
+        };
+      }
+      try {
+        await fs.promises.unlink(jPath);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') return { ok: true, cleared: false, notFound: true };
+        return { ok: false, error: 'Could not clear restore-journal.json: ' + err.message };
+      }
+      return { ok: true, cleared: true, backupId, runToken };
+    });
+  }
+
+  // Verified local IR WAV lookup/read for Phase D missing-cab resolution.
+  // Strictly validates RIFF/WAVE chunk structure (via checkWav), matching MD5, and <= 1 MB pedal transfer limit!
+  async function resolveVerifiedLocalIrLocked(loaded, { md5, name } = {}) {
+    let targetMd5 = typeof md5 === 'string' && MD5_RE.test(md5.trim().toLowerCase()) ? md5.trim().toLowerCase() : null;
+    let suggestedName = typeof name === 'string' && name.trim() ? name.trim() : null;
+    if (!targetMd5 && suggestedName) {
+      const want = suggestedName.toLowerCase();
+      for (const entry of Object.values(loaded.index.entries || {})) {
+        if (!entry || !entry.irMd5 || !MD5_RE.test(String(entry.irMd5).toLowerCase())) continue;
+        const cabName = entry.summary && typeof entry.summary.cabName === 'string' ? entry.summary.cabName.trim().toLowerCase() : '';
+        if (cabName && cabName === want) {
+          targetMd5 = String(entry.irMd5).toLowerCase();
+          break;
+        }
+      }
+    }
+    if (!targetMd5) return { ok: true, found: false };
+
+    const wavPath = path.join(loaded.rootDir, 'irs', targetMd5 + '.wav');
+    const safeErr = await checkSafePath(wavPath, { allowMissingTarget: false });
+    if (safeErr) return { ok: false, found: false, error: 'Local IR WAV path is unsafe: ' + safeErr };
+
+    const rd = await readBoundedRegularFile(wavPath, MAX_IR_BYTES);
+    if (!rd.ok) {
+      if (rd.notFound) return { ok: true, found: false };
+      return {
+        ok: false,
+        found: false,
+        error: rd.tooLarge
+          ? 'Cached local IR WAV exceeds the 1 MB pedal transfer limit.'
+          : ('Could not read cached local IR WAV: ' + rd.error),
+      };
+    }
+
+    const validWav = validateIrWavBuffer(rd.bytes);
+    if (!validWav.ok) return { ok: false, found: false, error: validWav.error };
+
+    const actualMd5 = crypto.createHash('md5').update(rd.bytes).digest('hex');
+    if (actualMd5 !== targetMd5) {
+      return { ok: false, found: false, error: 'Cached local IR WAV failed MD5 verification.' };
+    }
+
+    const filename = sanitizeWavFilename(suggestedName || ('ir-' + targetMd5.slice(0, 8)));
+    return {
+      ok: true,
+      found: true,
+      md5: targetMd5,
+      bytes: rd.bytes,
+      bytesLength: rd.bytes.length,
+      sampleRate: validWav.fmt ? validWav.fmt.sampleRate : null,
+      bits: validWav.fmt ? validWav.fmt.bits : null,
+      channels: validWav.fmt ? validWav.fmt.channels : null,
+      filename,
+    };
+  }
+
+  async function irFindLocal(arg = {}) {
+    return withLockedLibrary(async (loaded) => {
+      const res = await resolveVerifiedLocalIrLocked(loaded, { md5: arg && arg.md5, name: arg && arg.name });
+      if (!res.ok || !res.found) return res;
+      return {
+        ok: true,
+        found: true,
+        md5: res.md5,
+        bytesLength: res.bytesLength,
+        sampleRate: res.sampleRate,
+        bits: res.bits,
+        channels: res.channels,
+        filename: res.filename,
+      };
+    });
+  }
+
+  async function irReadVerified(arg = {}) {
+    return withLockedLibrary(async (loaded) => {
+      const res = await resolveVerifiedLocalIrLocked(loaded, { md5: arg && arg.md5, name: arg && arg.name });
+      if (!res.ok) return res;
+      if (!res.found) return { ok: false, notFound: true, error: 'No verified local IR WAV matching this cab was found in Nano Cortex Library/irs/.' };
+      return {
+        ok: true,
+        md5: res.md5,
+        wavBase64: res.bytes.toString('base64'),
+        bytesLength: res.bytesLength,
+        sampleRate: res.sampleRate,
+        bits: res.bits,
+        channels: res.channels,
+        filename: res.filename,
+      };
+    });
+  }
+
+  async function exportRestoreReportToPath({ text, targetPath }) {
+    if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'Restore report text is empty.' };
+    const buf = Buffer.from(text, 'utf8');
+    if (buf.length > MAX_REPORT_BYTES) return { ok: false, error: 'Restore report exceeds size limit.' };
+    const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
+    if (pathErr) return { ok: false, error: pathErr };
+    try { await fs.promises.mkdir(path.dirname(targetPath), { recursive: true }); }
+    catch (err) { return { ok: false, error: 'Could not create target folder: ' + err.message }; }
+    const wr = await writeAtomicFile(targetPath, buf, { noOverwrite: false });
+    if (!wr.ok) return wr;
+    return { ok: true, name: path.basename(targetPath), bytes: buf.length };
   }
 
   async function writeIndexCapped(indexPath, index) {
@@ -2872,6 +3316,11 @@ function createPresetLibrary({
     if (op === 'backup-get') return backupGet(arg);
     if (op === 'backup-interrupted') return backupInterrupted();
     if (op === 'backup-clear-interrupted') return backupClearInterrupted(arg);
+    if (op === 'restore-journal-get') return restoreJournalGet(arg);
+    if (op === 'restore-journal-write') return restoreJournalWrite(arg);
+    if (op === 'restore-journal-clear') return restoreJournalClear(arg);
+    if (op === 'ir-find-local') return irFindLocal(arg);
+    if (op === 'ir-read-verified') return irReadVerified(arg);
     return { ok: false, error: 'Unknown preset library operation.' };
   }
 
@@ -2894,6 +3343,7 @@ function createPresetLibrary({
     extractBackupAll,
     exportPresetToPath,
     exportBackupToPath,
+    exportRestoreReportToPath,
     importFromDiskPaths,
     info,
     backupCreate,
@@ -2902,6 +3352,11 @@ function createPresetLibrary({
     backupGet,
     backupInterrupted,
     backupClearInterrupted,
+    restoreJournalGet,
+    restoreJournalWrite,
+    restoreJournalClear,
+    irFindLocal,
+    irReadVerified,
     getFormat,
     currentDir,
   };
@@ -2914,6 +3369,8 @@ module.exports = {
   slugifyName,
   isValidLibraryId,
   isValidBackupId,
+  isValidRunToken,
+  isValidRestoreJournalShape,
   formatBackupId,
   isAllowedLibraryFilename,
   isValidRiffWave,
@@ -2928,11 +3385,14 @@ module.exports = {
   LIBRARY_FOLDER_NAME,
   INDEX_SCHEMA_VERSION,
   MANIFEST_SCHEMA_VERSION,
+  RESTORE_JOURNAL_SCHEMA_VERSION,
   ID_RE,
   BACKUP_ID_RE,
+  RUN_TOKEN_RE,
   BACKUP_FILENAME,
   MANIFEST_FILENAME,
   INTERRUPTED_FILENAME,
+  RESTORE_JOURNAL_FILENAME,
   FORBIDDEN_CAPTURE_EXT,
   CAPTURE_REJECT_MESSAGE,
   MAX_PRESET_BYTES,

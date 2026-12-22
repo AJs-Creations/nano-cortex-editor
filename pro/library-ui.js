@@ -1280,10 +1280,21 @@
           el('div', { class: 'lib-kv' }, el('span', { class: 'k', text: 'Presets' }), el('span', { class: 'v', text: usedSlots.length + ' used / ' + (64 - usedSlots.length) + ' empty' })),
           el('div', { class: 'lib-kv' }, el('span', { class: 'k', text: 'Footswitches' }), el('span', { class: 'v', text: ['IA', 'IB', 'IIA', 'IIB'].map((k) => k + ':' + (fsMap[k] || '—')).join('  ') }))),
         el('div', { class: 'lib-insp-actions' },
+          el('button', {
+            type: 'button',
+            class: 'btn primary small',
+            disabled: manifestBlocked,
+            title: manifestBlocked ? 'Blocked because the backup manifest or SHA-256 digest is missing or invalid' : 'Restore full or selected presets from this backup (muted)',
+            dataset: { fk: 'lib-backup-restore' },
+            onclick: () => {
+              if (manifestBlocked || !U.doRestoreFromBackup) return;
+              void U.doRestoreFromBackup(detail.backupId);
+            },
+          }, 'Restore…'),
           usedSlots.length
             ? el('button', {
               type: 'button',
-              class: 'btn primary small',
+              class: 'btn small',
               disabled: manifestBlocked,
               title: manifestBlocked ? 'Blocked because the backup manifest is missing or invalid' : 'Extract all used presets into the local library',
               dataset: { fk: 'lib-backup-extract-all' },
