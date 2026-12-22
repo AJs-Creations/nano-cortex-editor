@@ -869,6 +869,276 @@ async function run() {
         && env.savedSlots.length === 1 && muteOffCalls.length === 0 && j && j.status === 'paused_cancelled',
         { state: res.state, pauseState: res.pauseState, saved: env.savedSlots, muteOffCalls });
     }
+
+    // 11. Astra P0 (1): Later OFF/invalid type-66 report clears latched muteConfirmedOn & aborts before next write/switch!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')], [2, makeBackupPreset('Slot 2')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      let liveMuteOn = false;
+      const env = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: false });
+      env.markMuteConfirmedOn = (v) => { liveMuteOn = Boolean(v); };
+      env.isMuteConfirmedOn = () => liveMuteOn;
+      const origSave = env.savePresetSlot.bind(env);
+      env.savePresetSlot = async (n, name) => {
+        const r = await origSave(n, name);
+        if (n === 1) liveMuteOn = false; // Simulate unsolicited type-66 reporting OFF/invalid after slot 1!
+        return r;
+      };
+      const res = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1, 2] },
+      });
+      const muteOffCalls = env.trace.filter((t) => t === 'mute:off');
+      const j = (await lib.restoreJournalGet()).journal;
+      if (j) await lib.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      check('Astra P0 (1): later OFF/invalid type-66 clears latched mute and aborts before slot 2 with ZERO Mute OFF writes',
+        !res.ok && res.pauseState === 'mute_lost' && env.savedSlots.length === 1 && muteOffCalls.length === 0 && j && j.status === 'mute_unrestored',
+        { state: res.state, pauseState: res.pauseState, saved: env.savedSlots, muteOffCalls });
+    }
+
+    // 12. Astra P0 (2): Switch retries guard on confirmed mute ON + !dirty + !cancelled and NEVER clear dirty edits!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')], [2, makeBackupPreset('Slot 2')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      const env = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: false });
+      let switchAttempts = 0;
+      env.loadAndSettlePreset = async (n, { retries = 1, canSwitch = null } = {}) => {
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          const blocked = typeof canSwitch === 'function' ? canSwitch() : '';
+          if (blocked) return { ok: false, aborted: true, code: blocked, error: 'Blocked: ' + blocked };
+          switchAttempts++;
+          if (attempt === 0) {
+            env.dirty = true; // Becomes dirty during attempt 0 -> attempt 1 MUST be blocked and NOT clear dirty!
+            continue;
+          }
+          env.dirty = false;
+          env.currentPreset = n;
+          return { ok: true };
+        }
+        return { ok: false, error: 'failed' };
+      };
+      const res = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [2] },
+      });
+      const j = (await lib.restoreJournalGet()).journal;
+      if (j) await lib.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      check('Astra P0 (2): switch retry aborts when preset becomes dirty (1 attempt only, dirty preserved, ZERO Mute OFF writes)',
+        !res.ok && switchAttempts === 1 && env.dirty === true && env.savedSlots.length === 0
+        && env.trace.filter((t) => t === 'mute:off').length === 0,
+        { state: res.state, pauseState: res.pauseState, switchAttempts, dirty: env.dirty });
+    }
+
+    // 13. Astra P0 (3): Cleanup requires fresh unanimous origin verification (even when !switchedAny) and guards Mute OFF retries!
+    {
+      const doc = makeTestBackupDoc(new Map([[2, null]])); // slot 2 already empty -> !switchedAny!
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      const envNoSwitch = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      envNoSwitch.verifyFreshOriginState = async () => ({ ok: false, reason: 'origin_changed' });
+      const resNoSwitch = await B.runRestore({
+        validatedBackup: validated,
+        env: envNoSwitch,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [2] },
+      });
+      const jNs = (await lib.restoreJournalGet()).journal;
+      if (jNs) await lib.restoreJournalClear({ backupId: jNs.backupId, runToken: jNs.runToken });
+
+      // Guard tripped on Mute OFF retry -> ZERO second OFF write, journal retained!
+      const doc2 = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')]]));
+      const imp2 = await lib.importBackup({ backup: doc2, mode: 'add-backup' });
+      const got2 = await lib.backupGet({ backupId: imp2.backupId });
+      const val2 = B.validateBackupForRestore({ ...got2, checker });
+      const envOffGuard = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      let offAttempts = 0;
+      const origSetMute = envOffGuard.setAndConfirmMuteOutput.bind(envOffGuard);
+      envOffGuard.setAndConfirmMuteOutput = async (want, opts = {}) => {
+        if (want) return origSetMute(want, opts);
+        for (let a = 0; a <= (opts.retries || 0); a++) {
+          if (typeof opts.guard === 'function' && opts.guard()) {
+            return { ok: false, confirmed: false, fresh: false, aborted: true, error: opts.guard() };
+          }
+          offAttempts++;
+          envOffGuard.dirty = true; // Becomes dirty after first OFF attempt -> retry MUST be blocked!
+        }
+        return { ok: false, confirmed: false, fresh: false, error: 'unconfirmed' };
+      };
+      const resOffGuard = await B.runRestore({
+        validatedBackup: val2,
+        env: envOffGuard,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const jOg = (await lib.restoreJournalGet()).journal;
+      if (jOg) await lib.restoreJournalClear({ backupId: jOg.backupId, runToken: jOg.runToken });
+
+      check('Astra P0 (3): cleanup requires fresh unanimous origin (even when !switchedAny) and guards Mute OFF retry on dirty/cancel',
+        resNoSwitch.originVerified === false && envNoSwitch.trace.filter((t) => t === 'mute:off').length === 0 && jNs && jNs.status === 'mute_unrestored'
+        && offAttempts === 1 && resOffGuard.muteRestored === false && jOg && jOg.status === 'mute_unrestored',
+        { noSwitchOff: envNoSwitch.trace.filter((t) => t === 'mute:off').length, offAttempts, muteRestored: resOffGuard.muteRestored });
+    }
+
+    // 14. Astra P0 (4): restoreJournalVerify validates active (backupId, runToken) AND boolean originalMuteOutput under .index.lock!
+    {
+      const imp = await lib.importBackup({ backup: EXAMPLE_BACKUP, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const tokOld = 'r_aaaa1111bbbb2222cccc3333';
+      const tokNew = 'r_dddd4444eeee5555ffff6666';
+      await lib.restoreJournalWrite({
+        backupId: imp.backupId,
+        runToken: tokNew,
+        create: true,
+        journal: { backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      const verStale = await lib.restoreJournalVerify({ backupId: imp.backupId, runToken: tokOld });
+      const verGood = await lib.restoreJournalVerify({ backupId: imp.backupId, runToken: tokNew });
+      await lib.restoreJournalClear({ backupId: imp.backupId, runToken: tokNew });
+      await lib.restoreJournalWrite({
+        backupId: imp.backupId,
+        runToken: tokOld,
+        create: true,
+        journal: { backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: null, targetSlots: [1], pendingSlots: [1] },
+      });
+      const verNullMute = await lib.restoreJournalVerify({ backupId: imp.backupId, runToken: tokOld });
+      await lib.restoreJournalClear({ backupId: imp.backupId, runToken: tokOld });
+      check('Astra P0 (4): restoreJournalVerify rejects stale runToken and null originalMuteOutput under .index.lock',
+        !verStale.ok && verStale.mismatch === true
+        && verGood.ok && verGood.journal.originalMuteOutput === false
+        && !verNullMute.ok && verNullMute.unknownMute === true,
+        { verStale, verGoodOk: verGood.ok, verNullMute });
+    }
+
+    // 15. Astra P1 (6): Partial apply writes (failed.length > 0) MUST NOT call Save (type 3)!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Partial Fail')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      const env = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      env.applyPresetPlan = async () => {
+        env.dirty = true;
+        return { ok: true, applied: ['Gate on'], failed: ['Amp gain = 5.5'], skipped: [] };
+      };
+      const res = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const s1 = res.slotOutcomes.find((s) => s.number === 1);
+      const j = (await lib.restoreJournalGet()).journal;
+      if (j) await lib.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      check('Astra P1 (6): partial apply failure aborts slot with ZERO type-3 Save calls and records failed step diffs',
+        !res.ok && env.savedSlots.length === 0 && s1 && s1.status === 'failed'
+        && s1.diffs.some((d) => /Amp gain/.test(d)),
+        { state: res.state, saved: env.savedSlots, s1 });
+    }
+
+    // 16. Astra P1 (8): Strict journal validation rejects pendingSlots outside targetSlots AND string "false" booleans!
+    {
+      const imp = await lib.importBackup({ backup: EXAMPLE_BACKUP, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const tok = 'r_7777888899990000aaaabbbb';
+
+      const badPending = await lib.restoreJournalWrite({
+        backupId: imp.backupId,
+        runToken: tok,
+        create: true,
+        journal: { backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originalMuteOutput: false, targetSlots: [1, 2], pendingSlots: [2, 9] },
+      });
+      const badStringBool = await lib.restoreJournalWrite({
+        backupId: imp.backupId,
+        runToken: tok,
+        create: true,
+        journal: { backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originalMuteOutput: false, restoreSlots: 'false', targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      // Also test runRestore defense-in-depth directly against tampered in-memory resumeJournal!
+      const validated = B.validateBackupForRestore({ ...got, checker });
+      const env = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: true });
+      const resTamperedStr = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        resumeJournal: { backupId: imp.backupId, runToken: tok, backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originalMuteOutput: false, restoreSlots: 'false', targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      const resTamperedPend = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        resumeJournal: { backupId: imp.backupId, runToken: tok, backupSha256: got.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originalMuteOutput: false, restoreSlots: false, targetSlots: [1, 2], pendingSlots: [9] },
+      });
+      check('Astra P1 (8): rejects pendingSlots outside targetSlots and string "false" boolean flags in storage AND runRestore',
+        !badPending.ok && !badStringBool.ok
+        && !resTamperedStr.ok && resTamperedStr.code === 'journal_invalid'
+        && !resTamperedPend.ok && resTamperedPend.code === 'journal_invalid'
+        && env.savedSlots.length === 0,
+        { badPending, badStringBool, resTamperedStr, resTamperedPend });
+    }
+
+    // 17. Astra P1 (9): Propagates journal write failures & NEVER reports DONE when shared slot or footswitch writes fail!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      // 17a. Journal write failure after Mute ON fails closed immediately (ZERO preset saves!)
+      const envJFail = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      let jWrites = 0;
+      envJFail.journal.write = async (arg) => {
+        jWrites++;
+        if (jWrites === 1) return lib.restoreJournalWrite(arg);
+        return { ok: false, error: 'Simulated disk full on journal update' };
+      };
+      const resJFail = await B.runRestore({
+        validatedBackup: validated,
+        env: envJFail,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const jLeft = (await lib.restoreJournalGet()).journal;
+      if (jLeft) await lib.restoreJournalClear({ backupId: jLeft.backupId, runToken: jLeft.runToken });
+
+      // 17b. Failed footswitch write -> state MUST be PARTIAL (ok: false), NEVER DONE!
+      const envFsFail = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      envFsFail.assignFootswitchQuiet = async () => ({ ok: false, error: 'Pedal refused footswitch assignment' });
+      const resFsFail = await B.runRestore({
+        validatedBackup: validated,
+        env: envFsFail,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1], restoreFootswitches: true },
+      });
+      const jFs = (await lib.restoreJournalGet()).journal;
+      if (jFs) await lib.restoreJournalClear({ backupId: jFs.backupId, runToken: jFs.runToken });
+
+      check('Astra P1 (9): journal write failure fails closed with ZERO saves; failed footswitch write returns PARTIAL (never DONE)',
+        !resJFail.ok && resJFail.state === B.RESTORE_STATES.FAILED && resJFail.code === 'journal_write_failed' && envJFail.savedSlots.length === 0
+        && !resFsFail.ok && resFsFail.state === B.RESTORE_STATES.PARTIAL && resFsFail.footswitchResults.some((r) => !r.ok),
+        { resJFail: { ok: resJFail.ok, state: resJFail.state, code: resJFail.code }, resFsFail: { ok: resFsFail.ok, state: resFsFail.state, fs: resFsFail.footswitchResults } });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

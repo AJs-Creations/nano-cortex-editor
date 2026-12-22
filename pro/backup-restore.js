@@ -1597,6 +1597,35 @@
       };
     }
 
+    // P1 (8) defense-in-depth: validate resumeJournal slots & strict boolean flags before touching pedal!
+    if (resumeJournal) {
+      const boolKeys = [
+        'originPresetWasEmpty', 'muteConfirmed', 'muteWasForcedOn', 'muteRestored', 'switchedAny',
+        'restoreSlots', 'slotsDone', 'restoreFootswitches', 'footswitchesDone', 'applyExpression', 'ensureEmptyCleared',
+      ];
+      const badBool = boolKeys.find((k) => resumeJournal[k] !== undefined && typeof resumeJournal[k] !== 'boolean');
+      const rTargets = Array.isArray(resumeJournal.targetSlots) ? resumeJournal.targetSlots : [];
+      const rPending = Array.isArray(resumeJournal.pendingSlots) ? resumeJournal.pendingSlots : [];
+      const rTargetSet = new Set(rTargets);
+      const validTargets = rTargets.length >= 1 && rTargets.length <= 64
+        && rTargets.every((n) => Number.isInteger(n) && n >= 1 && n <= 64)
+        && rTargetSet.size === rTargets.length;
+      const validPending = rPending.every((n) => Number.isInteger(n) && rTargetSet.has(n))
+        && new Set(rPending).size === rPending.length;
+      const validOriginalMute = resumeJournal.originalMuteOutput === null || typeof resumeJournal.originalMuteOutput === 'boolean';
+      if (badBool || !validTargets || !validPending || !validOriginalMute) {
+        emitState(RESTORE_STATES.FAILED);
+        return {
+          ok: false,
+          state: RESTORE_STATES.FAILED,
+          code: 'journal_invalid',
+          error: 'Cannot resume: restore journal failed strict validation ('
+            + (badBool ? ('non-boolean ' + badBool) : !validOriginalMute ? 'invalid originalMuteOutput' : 'pending/target slots invalid') + ').',
+          switchedAny: false,
+        };
+      }
+    }
+
     const pf = checkRestorePreflight(env);
     if (!pf.ok) {
       emitState(RESTORE_STATES.FAILED);
@@ -1656,10 +1685,10 @@
     }
 
     const mode = resumeJournal ? resumeJournal.mode : (options.mode === 'selected' ? 'selected' : 'full');
-    const restoreSlots = resumeJournal ? Boolean(resumeJournal.restoreSlots) : Boolean(options.restoreSlots);
-    const restoreFootswitches = resumeJournal ? Boolean(resumeJournal.restoreFootswitches) : Boolean(options.restoreFootswitches);
-    const applyExpression = resumeJournal ? Boolean(resumeJournal.applyExpression) : Boolean(options.applyExpression);
-    const ensureEmptyCleared = resumeJournal ? Boolean(resumeJournal.ensureEmptyCleared) : (options.ensureEmptyCleared !== false);
+    const restoreSlots = resumeJournal ? (resumeJournal.restoreSlots === true) : Boolean(options.restoreSlots);
+    const restoreFootswitches = resumeJournal ? (resumeJournal.restoreFootswitches === true) : Boolean(options.restoreFootswitches);
+    const applyExpression = resumeJournal ? (resumeJournal.applyExpression === true) : Boolean(options.applyExpression);
+    const ensureEmptyCleared = resumeJournal ? (resumeJournal.ensureEmptyCleared !== false) : (options.ensureEmptyCleared !== false);
     const missingCaptureChoices = resumeJournal ? { ...(resumeJournal.missingCaptureChoices || {}) } : { ...(options.missingCaptureChoices || {}) };
     const missingCabChoices = resumeJournal ? { ...(resumeJournal.missingCabChoices || {}) } : { ...(options.missingCabChoices || {}) };
 
@@ -1813,13 +1842,11 @@
       };
     }
 
-    // 2. MUTE_OUTPUT — ALWAYS send type 67 field 13 = 1 & confirm fresh post-write type 65 -> exact type 66 field 16 === 1!
-    // (Unless fresh read above ALREADY confirmed exact field 16 === 1 AND not forced off, wait: sending 1 when already 1
-    // or confirming fresh read === 1? If freshMute.reportedMuteOutputRaw === 1, pedal already freshly reported exact 1;
-    // if 0, we MUST write 1 and confirm fresh post-write type 65 -> type 66 === 1!)
+    // 2. MUTE_OUTPUT — ALWAYS confirm exact type 66 field 16 === 1 before switching/writing!
     emitState(RESTORE_STATES.MUTE_OUTPUT);
     if (currentMuteIsOn) {
       muteConfirmedOn = true;
+      if (typeof env.markMuteConfirmedOn === 'function') env.markMuteConfirmedOn(true);
     } else {
       emitProgress({ phase: 'mute', done: 0, total: targetSlots.length, message: 'Turning Mute Guitar Output ON and confirming…' });
       const muteRes = await env.setAndConfirmMuteOutput(true, { timeoutMs: muteTimeoutMs, retries: 1 });
@@ -1850,30 +1877,55 @@
       }
       muteConfirmedOn = true;
       muteWasForcedOn = true;
+      if (typeof env.markMuteConfirmedOn === 'function') env.markMuteConfirmedOn(true);
     }
 
-    await persistJournal({ status: 'in_progress', muteConfirmed: true, muteWasForcedOn, reason: 'Mute Guitar Output confirmed ON.' });
+    // P0 (1): Live mute confirmation check — NEVER stays latched after a later OFF or invalid type-66 report!
+    const isLiveMuteConfirmedOn = () => {
+      if (!muteConfirmedOn) return false;
+      if (typeof env.isMuteConfirmedOn === 'function' && env.isMuteConfirmedOn() !== true) {
+        muteConfirmedOn = false;
+        return false;
+      }
+      return true;
+    };
 
     const listToken = env.getListToken ? env.getListToken() : 0;
     const canKeepGoing = () => {
       if (isUnmuteAborted && isUnmuteAborted()) return { ok: false, why: 'unmute_aborted' };
       if (isCancelRequested && isCancelRequested()) return { ok: false, why: 'cancelled' };
       if (!env.isStillConnected()) return { ok: false, why: 'disconnected' };
-      if (!muteConfirmedOn) return { ok: false, why: 'mute_lost' };
+      if (!isLiveMuteConfirmedOn()) return { ok: false, why: 'mute_lost' };
       if (env.isListStillValid && !env.isListStillValid(listToken)) return { ok: false, why: 'list_changed' };
       return { ok: true, why: '' };
     };
 
-    let pauseState = null;   // 'disconnected' | 'cancelled' | 'unmute_aborted' | 'list_changed' | 'storage_error'
+    let pauseState = null;   // 'disconnected' | 'cancelled' | 'unmute_aborted' | 'mute_lost' | 'dirty' | 'list_changed' | 'storage_error'
     let pauseReason = '';
+    let journalWriteError = '';
     const slotResults = [];
     const footswitchResults = [];
     const totalSlots = targetSlots.length;
     const completedCount = () => Object.keys(completedSlots).length;
 
+    // P1 (9): Propagate journal write failure — never ignore failed persistence!
+    const persistChecked = async (overrides = {}) => {
+      const wr = await persistJournal(overrides);
+      if (!wr.ok) {
+        journalWriteError = wr.error || 'Could not persist restore-journal.json.';
+        if (!pauseState) {
+          pauseState = 'storage_error';
+          pauseReason = journalWriteError;
+        }
+      }
+      return wr;
+    };
+
+    const postMutePersist = await persistChecked({ status: 'in_progress', muteConfirmed: true, muteWasForcedOn, reason: 'Mute Guitar Output confirmed ON.' });
+
     try {
       // 3. OPTIONAL RESTORE_SLOTS (OFF by default — only runs if user opted in!)
-      if (restoreSlots && !slotsDone) {
+      if (!pauseState && postMutePersist.ok && restoreSlots && !slotsDone) {
         emitState(RESTORE_STATES.RESTORE_SLOTS);
         const capSlotsToRestore = (backup.pedal && backup.pedal.captureSlots) || [];
         for (const cs of capSlotsToRestore) {
@@ -1901,7 +1953,7 @@
         }
         if (!pauseState) {
           slotsDone = true;
-          await persistJournal({ slotsDone: true });
+          await persistChecked({ slotsDone: true });
         }
       }
 
@@ -1923,7 +1975,7 @@
               error: null,
             };
             pendingSlots.shift();
-            await persistJournal({ currentSlot: null });
+            if (!(await persistChecked({ currentSlot: null })).ok) break;
             continue;
           }
 
@@ -1935,8 +1987,8 @@
             break;
           }
 
-          const jp = await persistJournal({ currentSlot: slotNum, reason: 'Restoring Preset ' + slotNum + '…' });
-          if (!jp.ok) { pauseState = 'storage_error'; pauseReason = jp.error; break; }
+          const jp = await persistChecked({ currentSlot: slotNum, reason: 'Restoring Preset ' + slotNum + '…' });
+          if (!jp.ok) break;
 
           // CASE A: backup status === 'empty'
           if (entry.status === 'empty') {
@@ -1944,14 +1996,14 @@
             if (pedalEmptyNow) {
               completedSlots[String(slotNum)] = { status: 'skipped_already_empty', name: null, warnings: [], diffs: [], error: null };
               pendingSlots.shift();
-              await persistJournal({ currentSlot: null });
+              if (!(await persistChecked({ currentSlot: null })).ok) break;
               emitProgress({ phase: 'presets', done: completedCount(), total: totalSlots, currentPreset: slotNum, message: 'Preset ' + slotNum + ' already empty.' });
               continue;
             }
             if (!ensureEmptyCleared) {
               completedSlots[String(slotNum)] = { status: 'skipped', name: null, warnings: ['Empty-slot clearing was turned off.'], diffs: [], error: null };
               pendingSlots.shift();
-              await persistJournal({ currentSlot: null });
+              if (!(await persistChecked({ currentSlot: null })).ok) break;
               continue;
             }
             if (env.isDirty && env.isDirty()) {
@@ -1976,7 +2028,7 @@
               };
             }
             pendingSlots.shift();
-            await persistJournal({ currentSlot: null });
+            if (!(await persistChecked({ currentSlot: null })).ok) break;
             continue;
           }
 
@@ -1999,7 +2051,7 @@
               error: null,
             };
             pendingSlots.shift();
-            await persistJournal({ currentSlot: null });
+            if (!(await persistChecked({ currentSlot: null })).ok) break;
             emitProgress({ phase: 'presets', done: completedCount(), total: totalSlots, currentPreset: slotNum, message: 'Skipped Preset ' + slotNum + ' (missing capture).' });
             continue;
           }
@@ -2012,7 +2064,7 @@
               error: null,
             };
             pendingSlots.shift();
-            await persistJournal({ currentSlot: null });
+            if (!(await persistChecked({ currentSlot: null })).ok) break;
             emitProgress({ phase: 'presets', done: completedCount(), total: totalSlots, currentPreset: slotNum, message: 'Skipped Preset ' + slotNum + ' (missing cab / IR).' });
             continue;
           }
@@ -2022,8 +2074,8 @@
             const gAtt = canKeepGoing();
             if (!gAtt.ok) { pauseState = gAtt.why; break; }
             if (attempt > 0) {
-              // Guard EVERY retry switch on confirmed mute ON + !dirty + !cancelled!
-              if (!muteConfirmedOn || (env.isDirty && env.isDirty())) {
+              // Guard EVERY retry switch on live confirmed mute ON + !dirty + !cancelled!
+              if (!isLiveMuteConfirmedOn() || (env.isDirty && env.isDirty())) {
                 pauseState = env.isDirty && env.isDirty() ? 'dirty' : 'mute_lost';
                 pauseReason = 'Aborted retry of Preset ' + slotNum + ' because pedal state was dirty or Mute ON was not confirmed.';
                 break;
@@ -2038,18 +2090,32 @@
               message: (attempt === 0 ? 'Restoring' : 'Retrying') + ' Preset ' + slotNum + ' · “' + targetPreset.name + '” (' + (completedCount() + 1) + ' of ' + totalSlots + ')…',
             });
 
-            // 1. Load target slot i (guarded on confirmed mute ON + !dirty + !cancelled)
+            // 1. Load target slot i (P0-2: guard EVERY switch & retry on live confirmed mute ON + !dirty + !cancelled!)
             const curNow = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
             if (curNow !== slotNum) {
-              if (!muteConfirmedOn || (env.isDirty && env.isDirty())) {
+              if (!isLiveMuteConfirmedOn() || (env.isDirty && env.isDirty())) {
                 pauseState = env.isDirty && env.isDirty() ? 'dirty' : 'mute_lost';
                 pauseReason = 'Refused to switch to Preset ' + slotNum + ' while dirty or unmuted.';
                 break;
               }
               switchedAny = true;
-              const ld = await env.loadAndSettlePreset(slotNum, { timeoutMs: presetTimeoutMs, retries: 1 });
+              const ld = await env.loadAndSettlePreset(slotNum, {
+                timeoutMs: presetTimeoutMs,
+                retries: 1,
+                canSwitch: () => {
+                  const gSw = canKeepGoing();
+                  if (!gSw.ok) return gSw.why;
+                  if (env.isDirty && env.isDirty()) return 'dirty';
+                  return '';
+                },
+              });
               const gLd = canKeepGoing();
               if (!gLd.ok) { pauseState = gLd.why; break; }
+              if (ld && ld.aborted) {
+                pauseState = ld.code || 'cancelled';
+                pauseReason = ld.error || ('Switch to Preset ' + slotNum + ' aborted.');
+                break;
+              }
               if (!ld || !ld.ok) {
                 finalOutcome = { status: 'failed', name: targetPreset.name, warnings: [], diffs: [], error: (ld && ld.error) || ('Could not load Preset ' + slotNum + '.') };
                 break;
@@ -2072,12 +2138,28 @@
             if (!gAp.ok) { pauseState = gAp.why; break; }
             if (!applyRes || !applyRes.ok) {
               if (applyRes && applyRes.aborted === 'disconnected') { pauseState = 'disconnected'; break; }
+              if (applyRes && (applyRes.aborted === 'mute-lost' || applyRes.aborted === 'cancelled')) {
+                pauseState = applyRes.aborted === 'mute-lost' ? 'mute_lost' : 'cancelled';
+                pauseReason = applyRes.message || 'Apply stopped.';
+                break;
+              }
               finalOutcome = {
                 status: 'failed',
                 name: targetPreset.name,
                 warnings: [],
-                diffs: [],
+                diffs: Array.isArray(applyRes && applyRes.failed) ? applyRes.failed.map((f) => 'Failed write: ' + f) : [],
                 error: (applyRes && (applyRes.error || applyRes.message)) || ('Failed to apply settings to Preset ' + slotNum + '.'),
+              };
+              break;
+            }
+            // P1 (6): NEVER commit a partial preset via Save (type 3) when ANY apply step failed!
+            if (Array.isArray(applyRes.failed) && applyRes.failed.length > 0) {
+              finalOutcome = {
+                status: 'failed',
+                name: targetPreset.name,
+                warnings: [],
+                diffs: applyRes.failed.map((f) => 'Failed write: ' + f),
+                error: 'Apply had ' + applyRes.failed.length + ' failed step' + (applyRes.failed.length === 1 ? '' : 's') + '; skipped Save (type 3) to avoid committing a partial preset.',
               };
               break;
             }
@@ -2105,9 +2187,20 @@
               expectCabTone,
               expectOnFxSlots,
               readExpression: Boolean(applyExpression && plan.expression && plan.expression.action === 'apply'),
+              canSwitch: () => {
+                const gSw = canKeepGoing();
+                if (!gSw.ok) return gSw.why;
+                if (env.isDirty && env.isDirty()) return 'dirty';
+                return '';
+              },
             });
             const gRb = canKeepGoing();
             if (!gRb.ok) { pauseState = gRb.why; break; }
+            if (rb && rb.aborted) {
+              pauseState = rb.code || 'cancelled';
+              pauseReason = rb.error || ('Reload of Preset ' + slotNum + ' aborted.');
+              break;
+            }
 
             if (!rb || !rb.ok || !rb.actual) {
               finalOutcome = {
@@ -2143,7 +2236,7 @@
           if (pauseState) break;
           completedSlots[String(slotNum)] = finalOutcome || { status: 'failed', name: targetPreset.name, warnings: [], diffs: [], error: 'Unknown restore error.' };
           pendingSlots.shift();
-          await persistJournal({ currentSlot: null });
+          if (!(await persistChecked({ currentSlot: null })).ok) break;
           emitProgress({ phase: 'presets', done: completedCount(), total: totalSlots, currentPreset: slotNum, presetName: targetPreset.name, message: 'Restored ' + completedCount() + ' of ' + totalSlots + ' presets…' });
         }
       }
@@ -2166,7 +2259,7 @@
         }
         if (!pauseState) {
           footswitchesDone = true;
-          await persistJournal({ footswitchesDone: true });
+          await persistChecked({ footswitchesDone: true });
         }
       }
     } catch (err) {
@@ -2174,11 +2267,12 @@
       pauseReason = 'Unexpected error during restore: ' + ((err && err.message) || String(err));
     }
 
-    // 6. RESTORE_ORIGIN_AND_MUTE (FAIL-CLOSED CLEANUP!)
-    //   - Return to origin ONLY if switchedAny && mute confirmed ON && !dirty && origin still exists/non-empty
+    // 6. RESTORE_ORIGIN_AND_MUTE (FAIL-CLOSED CLEANUP — P0-1, P0-2, P0-3!)
+    //   - Return to origin ONLY if switchedAny && live mute confirmed ON && !dirty && !cancelled && origin still exists/non-empty
     //     (skip deleted/empty origin; fail closed on origin_changed / state_unconfirmed!).
-    //   - Restore originalMuteOutput ONLY when origin verified AND originalMuteOutput is a known boolean;
-    //     confirm via fresh post-write type 65 -> type 66.
+    //   - ALWAYS require a FRESH unanimous origin verification before unmuting (never trust cached origin!).
+    //   - Restore originalMuteOutput ONLY when origin verified AND originalMuteOutput is a known boolean,
+    //     rechecking cancel, dirty, and conflicting state before EVERY OFF write/retry!
     //   - Keep restore-journal.json if paused/interrupted/mute unconfirmed; clear by matching (backupId, runToken) only!
     emitState(RESTORE_STATES.RESTORE_ORIGIN_AND_MUTE);
     let originVerified = false;
@@ -2188,8 +2282,31 @@
     let muteRestoreWarning = '';
     let journalCleared = false;
 
+    const cleanupStillAllowed = () => (
+      !pauseState
+      && !(isCancelRequested && isCancelRequested())
+      && !(isUnmuteAborted && isUnmuteAborted())
+      && env.isStillConnected()
+      && isLiveMuteConfirmedOn()
+      && !(env.isDirty && env.isDirty())
+    );
+
+    const verifyOriginUnanimous = async () => {
+      if (!cleanupStillAllowed()) return { ok: false, reason: 'state_changed' };
+      if (typeof env.verifyFreshOriginState === 'function') {
+        const vr = await env.verifyFreshOriginState(originPreset, { timeoutMs: presetTimeoutMs });
+        if (!vr || !vr.ok) return { ok: false, empty: Boolean(vr && vr.empty), reason: (vr && vr.reason) || 'state_unconfirmed' };
+        return { ok: cleanupStillAllowed() && Number(env.getSelectedPreset()) === originPreset, reason: '' };
+      }
+      const confirmedHere = typeof env.confirmPresetSettled === 'function' ? await env.confirmPresetSettled(originPreset) : true;
+      const isEmp = Boolean(env.isPresetEmpty && env.isPresetEmpty(originPreset));
+      if (isEmp) return { ok: false, empty: true, reason: 'origin_empty' };
+      const ok = Boolean(confirmedHere && cleanupStillAllowed() && Number(env.getSelectedPreset()) === originPreset);
+      return { ok, reason: ok ? '' : 'state_unconfirmed' };
+    };
+
     const paused = Boolean(pauseState);
-    if (!paused && env.isStillConnected() && muteConfirmedOn) {
+    if (!paused && env.isStillConnected() && isLiveMuteConfirmedOn() && !(isCancelRequested && isCancelRequested()) && !(isUnmuteAborted && isUnmuteAborted())) {
       const dirtyNow = Boolean(env.isDirty && env.isDirty());
       const originEmptyNow = Boolean(env.isPresetEmpty && env.isPresetEmpty(originPreset));
       const curAfter = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
@@ -2198,11 +2315,12 @@
         originVerified = false;
         originWarning = 'Origin preset could not be restored because unsaved edits remain on the pedal; Mute Guitar Output was kept ON for safety.';
       } else if (!switchedAny) {
-        if (curAfter === originPreset) {
+        const vr = await verifyOriginUnanimous();
+        if (vr.ok) {
           originVerified = true;
         } else {
           originVerified = false;
-          originWarning = 'Current preset changed unexpectedly (origin_changed); Mute Guitar Output was kept ON for safety.';
+          originWarning = 'Could not freshly confirm origin Preset ' + originPreset + ' (' + (vr.reason || 'origin_changed') + '); Mute Guitar Output was kept ON for safety.';
         }
       } else if (originEmptyNow) {
         // Skip reloading deleted/empty origin! Because we switched away to other presets and cannot return to
@@ -2211,38 +2329,64 @@
         originVerified = false;
         originWarning = 'Origin Preset ' + originPreset + ' is empty or was deleted during restore, so it was not reloaded. Mute Guitar Output was kept ON for safety — select a preset and check Mute before playing.';
       } else if (curAfter === originPreset) {
-        // Already on non-empty originPreset and !dirty -> verify state is settled/confirmed!
-        const confirmedHere = typeof env.confirmPresetSettled === 'function' ? await env.confirmPresetSettled(originPreset) : true;
-        if (confirmedHere && env.isStillConnected() && Number(env.getSelectedPreset()) === originPreset && !(env.isDirty && env.isDirty())) {
+        const vr = await verifyOriginUnanimous();
+        if (vr.ok) {
           originVerified = true;
         } else {
+          if (vr.empty) originSkippedEmpty = true;
           originVerified = false;
-          originWarning = 'Could not confirm origin Preset ' + originPreset + ' state (state_unconfirmed); Mute Guitar Output was kept ON for safety.';
+          originWarning = 'Could not freshly confirm origin Preset ' + originPreset + ' (' + (vr.reason || 'state_unconfirmed') + '); Mute Guitar Output was kept ON for safety.';
         }
       } else {
-        // switchedAny && muteConfirmedOn && !dirty && origin still exists & non-empty -> switch back and verify!
+        // switchedAny && live mute confirmed ON && !dirty && !cancelled && origin still exists & non-empty -> switch back and freshly verify!
         emitProgress({ phase: 'restore-origin', done: completedCount(), total: totalSlots, currentPreset: originPreset, message: 'Returning to origin Preset ' + originPreset + '…' });
-        const backRes = await env.loadAndSettlePreset(originPreset, { timeoutMs: presetTimeoutMs, retries: 1, originRestore: true });
-        if (backRes && backRes.ok && env.isStillConnected()
-          && Number(env.getSelectedPreset()) === originPreset
-          && !(env.isDirty && env.isDirty())) {
-          originVerified = true;
+        const backRes = await env.loadAndSettlePreset(originPreset, {
+          timeoutMs: presetTimeoutMs,
+          retries: 1,
+          originRestore: true,
+          canSwitch: () => (cleanupStillAllowed() ? '' : 'cleanup_blocked'),
+        });
+        if (backRes && backRes.ok && cleanupStillAllowed()) {
+          const vr = await verifyOriginUnanimous();
+          if (vr.ok) {
+            originVerified = true;
+          } else {
+            if (vr.empty) originSkippedEmpty = true;
+            originVerified = false;
+            originWarning = 'Could not freshly confirm return to origin Preset ' + originPreset + ' (' + (vr.reason || 'state_unconfirmed') + '); Mute Guitar Output was kept ON for safety.';
+          }
         } else {
           originVerified = false;
           originWarning = 'Could not confirm return to origin Preset ' + originPreset + ' (state_unconfirmed); Mute Guitar Output was kept ON for safety.';
         }
       }
 
-      // Restore originalMuteOutput ONLY when originVerified AND originalMuteOutput is a known boolean!
-      if (originVerified && typeof originalMuteOutput === 'boolean') {
+      // Restore originalMuteOutput ONLY when originVerified AND originalMuteOutput is a known boolean,
+      // rechecking cancel, dirty, and conflicting state BEFORE every OFF write/retry!
+      const canUnmuteGuard = () => {
+        if (isCancelRequested && isCancelRequested()) return 'Restore was cancelled before restoring Mute OFF.';
+        if (isUnmuteAborted && isUnmuteAborted()) return 'Restore was aborted before restoring Mute OFF.';
+        if (!env.isStillConnected()) return 'Pedal disconnected before restoring Mute OFF.';
+        if (env.isDirty && env.isDirty()) return 'Unsaved edits appeared before restoring Mute OFF.';
+        if (Number(env.getSelectedPreset ? env.getSelectedPreset() : 0) !== originPreset) return 'Active preset changed away from origin before restoring Mute OFF.';
+        if (env.isPresetEmpty && env.isPresetEmpty(originPreset)) return 'Origin preset became empty before restoring Mute OFF.';
+        return '';
+      };
+
+      if (originVerified && typeof originalMuteOutput === 'boolean' && !canUnmuteGuard()) {
         if (muteWasForcedOn && originalMuteOutput === false) {
           emitProgress({ phase: 'restore-mute', done: completedCount(), total: totalSlots, message: 'Restoring Mute Guitar Output to OFF…' });
-          const unmuteRes = await env.setAndConfirmMuteOutput(false, { timeoutMs: muteTimeoutMs, retries: 1 });
+          const unmuteRes = await env.setAndConfirmMuteOutput(false, {
+            timeoutMs: muteTimeoutMs,
+            retries: 1,
+            guard: canUnmuteGuard,
+          });
           if (unmuteRes && unmuteRes.confirmed && isFreshMuteRaw(unmuteRes, 0)) {
             muteRestored = true;
           } else {
             muteRestored = false;
-            muteRestoreWarning = 'Restore finished, but Mute Guitar Output could not be confirmed OFF (type 66 field 16 === 0). Check/restore Mute before playing.';
+            muteRestoreWarning = (unmuteRes && unmuteRes.aborted && unmuteRes.error)
+              || 'Restore finished, but Mute Guitar Output could not be confirmed OFF (type 66 field 16 === 0). Check/restore Mute before playing.';
           }
         } else {
           muteRestored = true;
@@ -2252,15 +2396,15 @@
         if (!originWarning && typeof originalMuteOutput !== 'boolean') {
           muteRestoreWarning = 'Original Mute Guitar Output state was unknown; Mute was kept ON for safety.';
         } else if (!muteRestoreWarning) {
-          muteRestoreWarning = originWarning;
+          muteRestoreWarning = originWarning || canUnmuteGuard();
         }
       }
     } else if (muteWasForcedOn) {
       muteRestored = false;
     }
 
-    // Journal disposition: clear ONLY when fully finished & mute confirmed restored & matching (backupId, runToken)!
-    if (!paused && pendingSlots.length === 0 && originVerified && muteRestored) {
+    // Journal disposition: clear ONLY when fully finished & mute confirmed restored & no journal write failure & matching (backupId, runToken)!
+    if (!paused && !journalWriteError && pendingSlots.length === 0 && originVerified && muteRestored) {
       const clr = await clearJournal();
       journalCleared = Boolean(clr && clr.ok);
     } else {
@@ -2271,12 +2415,14 @@
           : 'mute_unrestored';
       const jReason = pauseState === 'unmute_aborted'
         ? 'Restore aborted immediately because Mute Guitar Output unmute was attempted in Settings.'
-        : pauseState === 'cancelled'
-          ? 'Restore paused by user cancel.'
-          : pauseState === 'disconnected'
-            ? 'Restore paused because the pedal disconnected.'
-            : (pauseReason || originWarning || muteRestoreWarning || 'Restore paused or Mute Guitar Output not yet restored.');
-      await persistJournal({
+        : pauseState === 'mute_lost'
+          ? 'Restore aborted because Mute Guitar Output was reported OFF or invalid during restore.'
+          : pauseState === 'cancelled'
+            ? 'Restore paused by user cancel.'
+            : pauseState === 'disconnected'
+              ? 'Restore paused because the pedal disconnected.'
+              : (pauseReason || originWarning || muteRestoreWarning || 'Restore paused or Mute Guitar Output not yet restored.');
+      const finalPersist = await persistJournal({
         status: jStatus,
         muteConfirmed: muteConfirmedOn,
         muteWasForcedOn,
@@ -2284,6 +2430,9 @@
         currentSlot: pendingSlots.length ? pendingSlots[0] : null,
         reason: jReason,
       });
+      if (!finalPersist.ok && !journalWriteError) {
+        journalWriteError = finalPersist.error || 'Could not persist final restore-journal.json.';
+      }
     }
 
     // Tally report
@@ -2294,14 +2443,15 @@
     for (const s of slotOutcomes) {
       if (Object.prototype.hasOwnProperty.call(summaryCounts, s.status)) summaryCounts[s.status]++;
     }
+    const sharedFailed = slotResults.some((r) => !r.ok) || footswitchResults.some((r) => !r.ok);
 
     const finalState = pauseState === 'disconnected'
       ? RESTORE_STATES.PAUSED_DISCONNECTED
       : (pauseState === 'cancelled' || pauseState === 'unmute_aborted')
         ? RESTORE_STATES.PAUSED_CANCELLED
-        : pauseState
+        : (pauseState || journalWriteError)
           ? RESTORE_STATES.FAILED
-          : (summaryCounts.mismatch > 0 || summaryCounts.failed > 0 || !originVerified || !muteRestored)
+          : (summaryCounts.mismatch > 0 || summaryCounts.failed > 0 || sharedFailed || !originVerified || !muteRestored)
             ? RESTORE_STATES.PARTIAL
             : RESTORE_STATES.DONE;
 
@@ -2309,6 +2459,7 @@
     return {
       ok: finalState === RESTORE_STATES.DONE,
       state: finalState,
+      ...(journalWriteError ? { code: 'journal_write_failed', error: journalWriteError } : {}),
       backupId,
       runToken,
       mode,

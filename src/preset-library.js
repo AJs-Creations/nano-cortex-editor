@@ -182,6 +182,24 @@ const VALID_SLOT_OUTCOMES = new Set([
   'failed',
 ]);
 
+const RESTORE_JOURNAL_BOOL_FIELDS = Object.freeze([
+  'originPresetWasEmpty',
+  'muteConfirmed',
+  'muteWasForcedOn',
+  'muteRestored',
+  'switchedAny',
+  'restoreSlots',
+  'slotsDone',
+  'restoreFootswitches',
+  'footswitchesDone',
+  'applyExpression',
+  'ensureEmptyCleared',
+]);
+
+function strictBool(v, fallback = false) {
+  return typeof v === 'boolean' ? v : fallback;
+}
+
 function isValidRestoreJournalShape(parsed, expectedBackupId) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   if (parsed.schemaVersion !== RESTORE_JOURNAL_SCHEMA_VERSION) return false;
@@ -192,10 +210,20 @@ function isValidRestoreJournalShape(parsed, expectedBackupId) {
   if (parsed.mode !== 'full' && parsed.mode !== 'selected') return false;
   // NEVER coerce missing/non-boolean originalMuteOutput to false! Must strictly be null or boolean.
   if (parsed.originalMuteOutput !== null && typeof parsed.originalMuteOutput !== 'boolean') return false;
-  if (!Array.isArray(parsed.targetSlots) || parsed.targetSlots.length > 64) return false;
+  // Reject non-boolean values (e.g. string "false") for EVERY boolean flag in the journal!
+  for (const key of RESTORE_JOURNAL_BOOL_FIELDS) {
+    if (parsed[key] !== undefined && typeof parsed[key] !== 'boolean') return false;
+  }
+  if (!Array.isArray(parsed.targetSlots) || parsed.targetSlots.length < 1 || parsed.targetSlots.length > 64) return false;
   if (!parsed.targetSlots.every((n) => Number.isInteger(n) && n >= 1 && n <= 64)) return false;
+  const targetSet = new Set(parsed.targetSlots);
+  if (targetSet.size !== parsed.targetSlots.length) return false;
   if (!Array.isArray(parsed.pendingSlots) || parsed.pendingSlots.length > 64) return false;
-  if (!parsed.pendingSlots.every((n) => Number.isInteger(n) && n >= 1 && n <= 64)) return false;
+  if (!parsed.pendingSlots.every((n) => Number.isInteger(n) && n >= 1 && n <= 64 && targetSet.has(n))) return false;
+  if (new Set(parsed.pendingSlots).size !== parsed.pendingSlots.length) return false;
+  if (parsed.currentSlot !== undefined && parsed.currentSlot !== null) {
+    if (!Number.isInteger(parsed.currentSlot) || !targetSet.has(parsed.currentSlot)) return false;
+  }
   return true;
 }
 
@@ -243,14 +271,22 @@ function sanitizeRestoreJournal(raw, backupId, runToken) {
   const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const sha = typeof j.backupSha256 === 'string' && SHA256_RE.test(j.backupSha256) ? j.backupSha256 : null;
   if (!sha) return null;
+  // Reject non-boolean values (e.g. string "false") rather than coercing truthy strings to true!
+  for (const key of RESTORE_JOURNAL_BOOL_FIELDS) {
+    if (j[key] !== undefined && typeof j[key] !== 'boolean') return null;
+  }
   const status = VALID_RESTORE_JOURNAL_STATUSES.has(j.status) ? j.status : 'in_progress';
   const mode = j.mode === 'selected' ? 'selected' : 'full';
   const targetSlots = Array.isArray(j.targetSlots)
     ? [...new Set(j.targetSlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))]
     : [];
-  const pendingSlots = Array.isArray(j.pendingSlots)
-    ? [...new Set(j.pendingSlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))]
-    : [];
+  const targetSet = new Set(targetSlots);
+  const rawPending = Array.isArray(j.pendingSlots) ? j.pendingSlots : [];
+  // Fail closed if any pending slot falls outside targetSlots!
+  if (!rawPending.every((n) => Number.isInteger(n) && targetSet.has(n))) return null;
+  const pendingSlots = [...new Set(rawPending)];
+  const currentSlot = j.currentSlot === undefined || j.currentSlot === null ? null : sanitizePresetSlotNum(j.currentSlot);
+  if (currentSlot !== null && !targetSet.has(currentSlot)) return null;
   const expectedEmptySlots = Array.isArray(j.expectedEmptySlots)
     ? [...new Set(j.expectedEmptySlots.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64))].sort((a, b) => a - b)
     : [];
@@ -264,24 +300,24 @@ function sanitizeRestoreJournal(raw, backupId, runToken) {
     startedAt: sanitizeIso(j.startedAt, nowIso),
     updatedAt: sanitizeIso(j.updatedAt, nowIso),
     originPreset: sanitizePresetSlotNum(j.originPreset),
-    originPresetWasEmpty: Boolean(j.originPresetWasEmpty),
+    originPresetWasEmpty: strictBool(j.originPresetWasEmpty, false),
     originPresetName: typeof j.originPresetName === 'string' && j.originPresetName.trim() ? j.originPresetName.trim().slice(0, 128) : null,
     originalMuteOutput: typeof j.originalMuteOutput === 'boolean' ? j.originalMuteOutput : null,
-    muteConfirmed: Boolean(j.muteConfirmed),
-    muteWasForcedOn: Boolean(j.muteWasForcedOn),
-    muteRestored: Boolean(j.muteRestored),
-    switchedAny: Boolean(j.switchedAny),
-    restoreSlots: Boolean(j.restoreSlots),
-    slotsDone: Boolean(j.slotsDone),
-    restoreFootswitches: Boolean(j.restoreFootswitches),
-    footswitchesDone: Boolean(j.footswitchesDone),
-    applyExpression: Boolean(j.applyExpression),
-    ensureEmptyCleared: j.ensureEmptyCleared !== undefined ? Boolean(j.ensureEmptyCleared) : true,
+    muteConfirmed: strictBool(j.muteConfirmed, false),
+    muteWasForcedOn: strictBool(j.muteWasForcedOn, false),
+    muteRestored: strictBool(j.muteRestored, false),
+    switchedAny: strictBool(j.switchedAny, false),
+    restoreSlots: strictBool(j.restoreSlots, false),
+    slotsDone: strictBool(j.slotsDone, false),
+    restoreFootswitches: strictBool(j.restoreFootswitches, false),
+    footswitchesDone: strictBool(j.footswitchesDone, false),
+    applyExpression: strictBool(j.applyExpression, false),
+    ensureEmptyCleared: strictBool(j.ensureEmptyCleared, true),
     missingCaptureChoices: sanitizeChoiceMap(j.missingCaptureChoices),
     missingCabChoices: sanitizeChoiceMap(j.missingCabChoices),
     targetSlots,
     pendingSlots,
-    currentSlot: sanitizePresetSlotNum(j.currentSlot),
+    currentSlot,
     completedSlots: sanitizeCompletedSlots(j.completedSlots),
     expectedPresetNames: sanitizeExpectedPresetNames(j.expectedPresetNames),
     expectedEmptySlots,
@@ -1693,6 +1729,41 @@ function createPresetLibrary({
         return { ok: false, error: 'Could not clear restore-journal.json: ' + err.message };
       }
       return { ok: true, cleared: true, backupId, runToken };
+    });
+  }
+
+  // P0 (4): Validate active restore journal identity AND known boolean originalMuteOutput under .index.lock
+  // BEFORE sending any Mute OFF write from the "Restore Mute & Stop" banner!
+  async function restoreJournalVerify(arg = {}) {
+    const backupId = arg && arg.backupId;
+    const runToken = arg && arg.runToken;
+    if (!isValidBackupId(backupId)) return { ok: false, mismatch: true, error: 'backupId is not a valid backup folder id.' };
+    if (!isValidRunToken(runToken)) return { ok: false, mismatch: true, error: 'runToken is required to verify a restore journal.' };
+
+    return withLockedRoot(async (rootDir) => {
+      const scanned = await scanRestoreJournalsLocked(rootDir);
+      if (!scanned.ok) return scanned;
+      if (!scanned.journals.length) {
+        return { ok: false, notFound: true, mismatch: true, error: 'No active restore journal exists on disk; no Mute write was sent.' };
+      }
+      const active = scanned.journals[0];
+      if (active.backupId !== backupId || active.runToken !== runToken) {
+        return {
+          ok: false,
+          mismatch: true,
+          activeJournal: active,
+          error: 'Refused: a newer or different restore journal is active on disk; no Mute write was sent.',
+        };
+      }
+      if (typeof active.originalMuteOutput !== 'boolean') {
+        return {
+          ok: false,
+          unknownMute: true,
+          journal: active,
+          error: 'Refused: original Mute Guitar Output state in the restore journal is unknown; no Mute write was sent.',
+        };
+      }
+      return { ok: true, backupId, runToken, journal: active };
     });
   }
 
@@ -3319,6 +3390,7 @@ function createPresetLibrary({
     if (op === 'restore-journal-get') return restoreJournalGet(arg);
     if (op === 'restore-journal-write') return restoreJournalWrite(arg);
     if (op === 'restore-journal-clear') return restoreJournalClear(arg);
+    if (op === 'restore-journal-verify') return restoreJournalVerify(arg);
     if (op === 'ir-find-local') return irFindLocal(arg);
     if (op === 'ir-read-verified') return irReadVerified(arg);
     return { ok: false, error: 'Unknown preset library operation.' };
@@ -3355,6 +3427,7 @@ function createPresetLibrary({
     restoreJournalGet,
     restoreJournalWrite,
     restoreJournalClear,
+    restoreJournalVerify,
     irFindLocal,
     irReadVerified,
     getFormat,
