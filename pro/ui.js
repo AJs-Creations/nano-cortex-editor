@@ -149,6 +149,7 @@
     interruptedBackup: null,
     activeRestoreJournal: null,
     restoreJournalError: '',
+    restoreJournalStale: false,
     presetUnknown: false,   // a preset moved: which number the loaded one has is unknown until the state was read
     lastAction: '',
     logs: [],
@@ -8809,6 +8810,7 @@
     if (resumeBtn) {
       const canResume = Boolean(
         j
+        && !ui.restoreJournalStale
         && remCount > 0
         && state.connected
         && !ui.restoreBusy
@@ -8819,9 +8821,11 @@
       );
       resumeBtn.hidden = !j || remCount <= 0;
       resumeBtn.disabled = !canResume;
-      resumeBtn.textContent = state.connected
-        ? ('Resume Remaining (' + remCount + ')')
-        : ('Reconnect to Resume (' + remCount + ')');
+      resumeBtn.textContent = ui.restoreJournalStale
+        ? 'Refresh Required to Resume'
+        : state.connected
+          ? ('Resume Remaining (' + remCount + ')')
+          : ('Reconnect to Resume (' + remCount + ')');
     }
     if (stopBtn) {
       const hasKnownOriginalMute = Boolean(j && typeof j.originalMuteOutput === 'boolean');
@@ -8848,19 +8852,26 @@
     }
     try {
       const res = await storage.journalGet({});
-      // R4 P1: NEVER drop the recovery banner when journalGet returns ok:false or journalInvalid:true!
+      // R4 P1 + R5 P1: NEVER drop the recovery banner when journalGet returns ok:false or journalInvalid:true,
+      // AND mark the retained snapshot stale so Resume is disabled until a fresh journalGet succeeds!
       if (!res || !res.ok || res.journalInvalid) {
+        ui.restoreJournalStale = true;
         ui.restoreJournalError = (res && res.error)
           || ui.restoreJournalError
           || 'Could not read or validate restore-journal.json on disk.';
       } else if (res.journal) {
         ui.activeRestoreJournal = res.journal;
+        ui.restoreJournalStale = false;
         if (!preserveOnError) ui.restoreJournalError = '';
       } else if (!preserveOnError) {
         ui.activeRestoreJournal = null;
+        ui.restoreJournalStale = false;
         ui.restoreJournalError = '';
+      } else {
+        ui.restoreJournalStale = true;
       }
     } catch (err) {
+      ui.restoreJournalStale = true;
       ui.restoreJournalError = (err && err.message) || ui.restoreJournalError || 'Could not read restore-journal.json on disk.';
     }
     renderRestoreRecoveryBanner();
@@ -8870,7 +8881,7 @@
   if ($('restoreRecoveryResume')) {
     $('restoreRecoveryResume').addEventListener('click', () => {
       const j = ui.activeRestoreJournal;
-      if (!j || !state.connected || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
+      if (!j || ui.restoreJournalStale || !state.connected || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
       void doResumeRestore(j);
     });
   }
@@ -9967,6 +9978,34 @@
     renderRestoreRecoveryBanner();
     renderBackupRecoveryBanner();
     try {
+      // R5 P1: ALWAYS read a FRESH matching journal from disk before resuming so a stale pre-resume
+      // snapshot after a failed refresh can NEVER replay completed slots or overwrite newer progress!
+      if (typeof storage.journalGet !== 'function') {
+        return { ok: false, code: 'journal_stale', error: 'Cannot read fresh restore journal before resuming.', blocked: true };
+      }
+      const freshJRes = await storage.journalGet({}).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+      if (!state.connected || ui.links !== pinnedLink) {
+        return { ok: false, code: 'disconnected', error: 'Pedal disconnected or reconnected while reading restore journal.', blocked: true };
+      }
+      if (!freshJRes || !freshJRes.ok || freshJRes.journalInvalid || !freshJRes.journal) {
+        const errMsg = (freshJRes && freshJRes.error) || 'Could not read a fresh restore journal from disk; refusing to resume from a stale snapshot.';
+        ui.restoreJournalStale = true;
+        ui.restoreJournalError = errMsg;
+        renderRestoreRecoveryBanner();
+        return { ok: false, code: 'journal_stale', error: errMsg, blocked: true };
+      }
+      const freshJ = freshJRes.journal;
+      if (freshJ.backupId !== j.backupId || (j.runToken && freshJ.runToken !== j.runToken)) {
+        ui.activeRestoreJournal = freshJ;
+        ui.restoreJournalStale = false;
+        ui.restoreJournalError = '';
+        renderRestoreRecoveryBanner();
+        return { ok: false, code: 'journal_stale', error: 'Restore journal changed on disk; review the updated recovery banner before resuming.', blocked: true };
+      }
+      ui.activeRestoreJournal = freshJ;
+      ui.restoreJournalStale = false;
+      ui.restoreJournalError = '';
+
       const pf = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv({ ignoreRecoveryBusy: true }));
       if (!pf.ok) {
         await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: pf.message })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
@@ -9979,7 +10018,7 @@
         return { ok: false, error: err.message };
       }
 
-      const got = await storage.backupGet({ backupId: j.backupId });
+      const got = await storage.backupGet({ backupId: freshJ.backupId });
       if (!state.connected || ui.links !== pinnedLink) {
         return { ok: false, code: 'disconnected', error: 'Pedal disconnected or reconnected while preparing resume.', blocked: true };
       }
@@ -9991,7 +10030,7 @@
         return { ok: false, code: validated.code, error: validated.error, blocked: true };
       }
 
-      let res = await runRestoreEngine({ validatedBackup: validated, resumeJournal: j, storage, skipReportModal });
+      let res = await runRestoreEngine({ validatedBackup: validated, resumeJournal: freshJ, storage, skipReportModal });
       if (res && res.code === 'unexpected_pedal_change' && Array.isArray(res.changedSlots) && res.changedSlots.length) {
         const choice = await modal({
           title: 'Pedal Changed While Restore Was Paused',
@@ -10007,7 +10046,7 @@
           res = await runRestoreEngine({
             validatedBackup: validated,
             options: { allowUnexpectedChanges: true },
-            resumeJournal: j,
+            resumeJournal: freshJ,
             storage,
             skipReportModal,
           });

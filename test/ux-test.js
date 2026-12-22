@@ -9448,36 +9448,43 @@ async function run() {
         return { verifyStarted, resumeDisabledWhileVerifying, overlapCode: resumeOverlapRes && resumeOverlapRes.code, offWrites, muteStillOn: __devDemo.store.muteOutput === true };
       })()`);
 
-      // (f2) R4 P1: BOTH Stop AND Dismiss under simultaneous journalClear failure + journalGet failure/journalInvalid
-      //      MUST keep the recovery banner visible and activeRestoreJournal intact!
+      // (f2) R4 P1 + R5 Test tighten: BOTH Stop AND Dismiss under simultaneous journalClear failure + journalGet failure/journalInvalid
+      //      MUST explicitly invoke BOTH journalClear AND journalGet AND keep the recovery banner visible & activeRestoreJournal intact!
       const d8f2 = await js(`(async () => {
         const real = __restore.getStorage();
         // (f2a) Stop: Mute OFF confirms, journalClear fails, follow-up journalGet returns ok:false -> banner stays visible!
         __devDemo.store.muteOutput = true; __devDemo.emitSettings();
         await __restore.refreshRecoveryBanner();
+        let stopClearCalls = 0, stopGetCalls = 0;
+        let stopGetDone; const stopGetP = new Promise((r) => { stopGetDone = r; });
         __restore.setStorage({
           ...real,
-          journalClear: async () => ({ ok: false, error: 'Simulated EACCES on Stop clear' }),
-          journalGet: async () => ({ ok: false, error: 'Simulated EIO on Stop follow-up journalGet' }),
+          journalClear: async () => { stopClearCalls++; return { ok: false, error: 'Simulated EACCES on Stop clear' }; },
+          journalGet: async () => { stopGetCalls++; stopGetDone(); return { ok: false, error: 'Simulated EIO on Stop follow-up journalGet' }; },
         });
         document.getElementById('restoreRecoveryStop').click();
-        await new Promise((r) => setTimeout(r, 250));
+        await Promise.race([stopGetP, new Promise((r) => setTimeout(r, 2000))]);
+        await new Promise((r) => setTimeout(r, 80));
         const stopBannerVisible = document.getElementById('restoreRecoveryNotice').hidden === false;
         const stopJournalActive = Boolean(window.__ui.activeRestoreJournal && window.__ui.activeRestoreJournal.runToken === ${JSON.stringify(tokF)});
 
         // (f2b) Dismiss: journalClear fails, follow-up journalGet returns journalInvalid:true -> banner stays visible!
+        let dismissClearCalls = 0, dismissGetCalls = 0;
+        let dismissGetDone; const dismissGetP = new Promise((r) => { dismissGetDone = r; });
         __restore.setStorage({
           ...real,
-          journalClear: async () => ({ ok: false, error: 'Simulated EACCES on Dismiss clear' }),
-          journalGet: async () => ({ ok: true, journal: null, journalInvalid: true, error: 'Corrupt restore-journal.json' }),
+          journalClear: async () => { dismissClearCalls++; return { ok: false, error: 'Simulated EACCES on Dismiss clear' }; },
+          journalGet: async () => { dismissGetCalls++; dismissGetDone(); return { ok: true, journal: null, journalInvalid: true, error: 'Corrupt restore-journal.json' }; },
         });
         document.getElementById('restoreRecoveryDismiss').click();
-        await new Promise((r) => setTimeout(r, 200));
+        await Promise.race([dismissGetP, new Promise((r) => setTimeout(r, 2000))]);
+        await new Promise((r) => setTimeout(r, 80));
         const dismissBannerVisible = document.getElementById('restoreRecoveryNotice').hidden === false;
         const dismissJournalActive = Boolean(window.__ui.activeRestoreJournal && window.__ui.activeRestoreJournal.runToken === ${JSON.stringify(tokF)});
         __restore.setStorage(null);
         window.__ui.restoreJournalError = '';
-        return { stopBannerVisible, stopJournalActive, dismissBannerVisible, dismissJournalActive };
+        window.__ui.restoreJournalStale = false;
+        return { stopClearCalls, stopGetCalls, stopBannerVisible, stopJournalActive, dismissClearCalls, dismissGetCalls, dismissBannerVisible, dismissJournalActive };
       })()`);
 
       // (f3) R4 P0: Interrupted-backup recovery shares exclusive busy lock with restore Resume/Stop AND never passes fromRestore:true!
@@ -9556,7 +9563,104 @@ async function run() {
       const j8g = (await agentT.library.restoreJournalGet()).journal;
       if (j8g) await agentT.library.restoreJournalClear({ backupId: j8g.backupId, runToken: j8g.runToken });
 
-      check('Phase D8 (Astra R2+R3+R4): post-metadata reload guard, live closure mute drop, real raw reply conflict & >64 eviction fail-closed, per-attempt Stop verify + overlap/link-pin + backup-recovery exclusion + Stop/Dismiss clear+get error banner, mismatched cab mic sends zero raw type-94 frames',
+      // (h) R5 P1: Repeated pause + failed refresh MUST disable Resume (while keeping banner visible),
+      //     refuse stale snapshot with ZERO replayed writes when journalGet fails, and once journalGet recovers,
+      //     load the FRESH disk journal (pending [4, 5], NEVER replaying already-completed slot 2)!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      const tokH = 'r_a1a1a1a1b2b2b2b2c3c3c3c3';
+      // Seed pre-resume journal paused after slot 1 (pending [2, 4, 5])
+      const wH = await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokH,
+        create: true,
+        journal: {
+          backupSha256: gotBk8.manifest.backupSha256,
+          status: 'paused_cancelled',
+          mode: 'selected',
+          originPreset: 2,
+          originalMuteOutput: false,
+          muteWasForcedOn: true,
+          switchedAny: true,
+          targetSlots: [1, 2, 4, 5],
+          pendingSlots: [2, 4, 5],
+          currentSlot: 2,
+          completedSlots: { 1: { status: 'verified', name: 'Restored One', warnings: [], diffs: [], error: null } },
+        },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryResume").disabled', 4000);
+      const d8h = await js(`(async () => {
+        const real = __restore.getStorage();
+        const stalePreResume = structuredClone(window.__ui.activeRestoreJournal);
+        let failJournalGet = false;
+        let pausedAfter2 = false;
+        let getCalls = 0;
+        const savedSlotsRun1 = [];
+        const savedSlotsRun2 = [];
+        let runPhase = 1;
+        const origWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (type === 3) {
+            const slot = (u8[5] || 0) + 1;
+            if (runPhase === 1) savedSlotsRun1.push(slot);
+            else savedSlotsRun2.push(slot);
+          }
+          return origWrite(bytes);
+        };
+        __restore.setStorage({
+          ...real,
+          journalWrite: async (arg) => {
+            const r = await real.journalWrite(arg);
+            // Deterministically cancel right after slot 2 is completed & persisted to disk,
+            // and fail the post-pause refreshRestoreRecoveryBanner journalGet!
+            if (runPhase === 1 && !pausedAfter2 && arg && arg.journal && arg.journal.completedSlots && arg.journal.completedSlots['2']) {
+              pausedAfter2 = true;
+              failJournalGet = true;
+              const cancelBtn = document.querySelector('.modal-bg .modal button');
+              if (cancelBtn) cancelBtn.click();
+            }
+            return r;
+          },
+          journalGet: async (arg) => {
+            getCalls++;
+            if (failJournalGet) return { ok: false, error: 'Simulated EIO on post-pause journalGet' };
+            return real.journalGet(arg);
+          },
+        });
+        // Resume #1: completes slot 2, pauses again, and post-pause refreshRestoreRecoveryBanner fails!
+        const res1 = await __restore.resume(stalePreResume, { skipReportModal: true });
+        const bannerVisibleAfterFail = document.getElementById('restoreRecoveryNotice').hidden === false;
+        const resumeDisabledWhileStale = document.getElementById('restoreRecoveryResume').disabled === true;
+        // Attempt Resume #2 with stalePreResume while journalGet is STILL failing -> MUST refuse with journal_stale & ZERO writes!
+        runPhase = 2;
+        const resBlocked = await __restore.resume(stalePreResume, { skipReportModal: true });
+        const savesWhileStale = savedSlotsRun2.length;
+        // Now recover journalGet and pass stalePreResume again -> doResumeRestore MUST load FRESH disk journal ([4, 5]) and NOT replay slot 2!
+        failJournalGet = false;
+        const resRecovered = await __restore.resume(stalePreResume, { skipReportModal: true });
+        state.c304.writeValueWithResponse = origWrite;
+        __restore.setStorage(null);
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({});
+        return {
+          res1State: res1 && res1.state,
+          savedSlotsRun1,
+          bannerVisibleAfterFail,
+          resumeDisabledWhileStale,
+          resBlockedCode: resBlocked && resBlocked.code,
+          savesWhileStale,
+          resRecoveredState: resRecovered && resRecovered.state,
+          savedSlotsRun2,
+          getCalls,
+        };
+      })()`);
+      const j8h = (await agentT.library.restoreJournalGet()).journal;
+      if (j8h) await agentT.library.restoreJournalClear({ backupId: j8h.backupId, runToken: j8h.runToken });
+
+      check('Phase D8 (Astra R2+R3+R4+R5): post-metadata reload guard, live closure mute drop, real raw reply conflict & >64 eviction fail-closed, per-attempt Stop verify + overlap/link-pin + backup-recovery exclusion + Stop/Dismiss clear+get error banner, mismatched cab mic sends zero raw type-94 frames, repeated pause + failed refresh blocks stale replay',
         d8aRes && !d8aRes.ok && d8aCheck.postSaveSwitches === 0 && d8aCheck.dirtyPreserved === true
         && d8bRes && !d8bRes.ok && d8bRes.pauseState === 'mute_lost' && d8bCheck.dropped === true && d8bCheck.writesAfterDrop === 0
         && d8cRes && d8cRes.originVerified === false && d8cRes.muteRestored === false && d8cMuteStillOn === true
@@ -9564,10 +9668,13 @@ async function run() {
         && d8dCheck.offWrites === 1 && j8dKept && j8dKept.runToken === tokB
         && d8eRes && !d8eRes.ok && d8eRes.state === 'PARTIAL' && Array.isArray(d8eRes.slotResults) && d8eRes.slotResults.some((r) => r.kind === 'cab' && !r.ok)
         && d8f1.verifyStarted && d8f1.resumeDisabledWhileVerifying && d8f1.overlapCode === 'busy' && d8f1.offWrites === 0 && d8f1.muteStillOn
-        && d8f2.stopBannerVisible && d8f2.stopJournalActive && d8f2.dismissBannerVisible && d8f2.dismissJournalActive
+        && d8f2.stopClearCalls === 1 && d8f2.stopGetCalls >= 1 && d8f2.stopBannerVisible && d8f2.stopJournalActive
+        && d8f2.dismissClearCalls === 1 && d8f2.dismissGetCalls >= 1 && d8f2.dismissBannerVisible && d8f2.dismissJournalActive
         && d8f3.resumeDisabledDuringBackupRec && d8f3.overlapCode === 'busy' && d8f3.offDuringRestore === 0
-        && d8gRes && !d8gRes.ok && d8gRes.state === 'PARTIAL' && d8gCheck.type94MicFrames === 0 && Array.isArray(d8gRes.slotResults) && d8gRes.slotResults.some((r) => r.kind === 'cab' && !r.ok && /Wrong Cab/.test(r.error || '') && /aborted persistent mic write/i.test(r.error || '')),
-        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8c2: { originVerified: d8c2Res && d8c2Res.originVerified, d8c2MuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, slotResults: d8eRes.slotResults }, d8f1, d8f2, d8f3, d8g: { ...d8gCheck, state: d8gRes && d8gRes.state, slots: d8gRes && d8gRes.slotResults } }));
+        && d8gRes && !d8gRes.ok && d8gRes.state === 'PARTIAL' && d8gCheck.type94MicFrames === 0 && Array.isArray(d8gRes.slotResults) && d8gRes.slotResults.some((r) => r.kind === 'cab' && !r.ok && /Wrong Cab/.test(r.error || '') && /aborted persistent mic write/i.test(r.error || ''))
+        && d8h.bannerVisibleAfterFail && d8h.resumeDisabledWhileStale && d8h.resBlockedCode === 'journal_stale' && d8h.savesWhileStale === 0
+        && d8h.resRecoveredState === 'DONE' && !d8h.savedSlotsRun2.includes(2) && d8h.savedSlotsRun2.includes(4) && d8h.savedSlotsRun2.includes(5) && j8h === null,
+        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8c2: { originVerified: d8c2Res && d8c2Res.originVerified, d8c2MuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, slotResults: d8eRes.slotResults }, d8f1, d8f2, d8f3, d8g: { ...d8gCheck, state: d8gRes && d8gRes.state, slots: d8gRes && d8gRes.slotResults }, d8h, j8h }));
     }
   }
 
