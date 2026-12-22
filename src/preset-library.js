@@ -224,6 +224,14 @@ function isValidRestoreJournalShape(parsed, expectedBackupId) {
   if (parsed.currentSlot !== undefined && parsed.currentSlot !== null) {
     if (!Number.isInteger(parsed.currentSlot) || !targetSet.has(parsed.currentSlot)) return false;
   }
+  if (parsed.slotResults !== undefined) {
+    if (!Array.isArray(parsed.slotResults) || parsed.slotResults.length > 32) return false;
+    if (!parsed.slotResults.every((r) => r && typeof r === 'object' && !Array.isArray(r) && typeof r.ok === 'boolean')) return false;
+  }
+  if (parsed.footswitchResults !== undefined) {
+    if (!Array.isArray(parsed.footswitchResults) || parsed.footswitchResults.length > 16) return false;
+    if (!parsed.footswitchResults.every((r) => r && typeof r === 'object' && !Array.isArray(r) && typeof r.ok === 'boolean')) return false;
+  }
   return true;
 }
 
@@ -262,6 +270,45 @@ function sanitizeExpectedPresetNames(raw) {
     const n = Number(k);
     if (!Number.isInteger(n) || n < 1 || n > 64) continue;
     out[String(n)] = typeof v === 'string' ? v.slice(0, 128) : null;
+  }
+  return out;
+}
+
+function sanitizeSlotResults(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const r of raw.slice(0, 32)) {
+    if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.ok !== 'boolean') continue;
+    const kind = r.kind === 'capture' || r.kind === 'cab' ? r.kind : null;
+    const slot = Number(r.slot);
+    if (!kind || !Number.isInteger(slot) || slot < 1 || slot > 16) continue;
+    out.push({
+      kind,
+      slot,
+      name: typeof r.name === 'string' ? r.name.slice(0, 128) : '',
+      ok: r.ok,
+      warning: typeof r.warning === 'string' && r.warning.trim() ? r.warning.trim().slice(0, 300) : null,
+      error: typeof r.error === 'string' && r.error.trim() ? r.error.trim().slice(0, 300) : null,
+    });
+  }
+  return out;
+}
+
+function sanitizeFootswitchResults(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const validLabels = new Set(['IA', 'IB', 'IIA', 'IIB']);
+  for (const r of raw.slice(0, 16)) {
+    if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.ok !== 'boolean') continue;
+    const label = typeof r.label === 'string' ? r.label.trim() : '';
+    const preset = Number(r.preset);
+    if (!validLabels.has(label) || !Number.isInteger(preset) || preset < 1 || preset > 64) continue;
+    out.push({
+      label,
+      preset,
+      ok: r.ok,
+      error: typeof r.error === 'string' && r.error.trim() ? r.error.trim().slice(0, 300) : null,
+    });
   }
   return out;
 }
@@ -319,6 +366,8 @@ function sanitizeRestoreJournal(raw, backupId, runToken) {
     pendingSlots,
     currentSlot,
     completedSlots: sanitizeCompletedSlots(j.completedSlots),
+    slotResults: sanitizeSlotResults(j.slotResults),
+    footswitchResults: sanitizeFootswitchResults(j.footswitchResults),
     expectedPresetNames: sanitizeExpectedPresetNames(j.expectedPresetNames),
     expectedEmptySlots,
     reason: typeof j.reason === 'string' ? j.reason.trim().slice(0, 400) : '',

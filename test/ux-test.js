@@ -8743,20 +8743,46 @@ async function run() {
         __demo.hooks.delayedPreWriteMute66 = 'on';
       })()`);
 
-      // P2 (10): Capture raw TX wire frames to verify exact wire order and write counts!
+      // P2 (10) + R2 P2 (7): Capture unified TX + RX wire timeline to verify exact RX/TX ordering & counts!
       await js(`(() => {
         window.__phaseD2Wire = [];
         window.__phaseD2OrigWrite = state.c304.writeValueWithResponse;
+        window.__phaseD2OrigC305 = window.onC305;
+        window.__phaseD2OrigTyped = window.handleTypedMessage;
+        const frameTypeOf = (u8) => (u8 && u8.length >= 6 && (u8[1] & 0xC0) === 0xC0
+          ? (u8[u8.length - 4] | (u8[u8.length - 3] << 8) | (u8[u8.length - 2] << 16) | (u8[u8.length - 1] << 24))
+          : -1);
         state.c304.writeValueWithResponse = async (bytes) => {
           const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0
-            ? (u8[u8.length - 4] | (u8[u8.length - 3] << 8) | (u8[u8.length - 2] << 16) | (u8[u8.length - 1] << 24))
-            : -1;
+          const type = frameTypeOf(u8);
           let detail = '';
           if (type === 67 && u8.includes(0x68)) detail = u8[u8.indexOf(0x68) + 1] === 1 ? 'mute-on' : 'mute-off';
           else if (type === 1 && u8.length === 8 && u8[3] === 0x03) detail = 'fe-list';
-          window.__phaseD2Wire.push({ type, detail });
+          else if (type === 29) detail = 'switch';
+          window.__phaseD2Wire.push({ dir: 'tx', type, detail });
           return window.__phaseD2OrigWrite(bytes);
+        };
+        window.onC305 = function (event, ...rest) {
+          try {
+            const v = event && event.target && event.target.value;
+            const d = v && v.buffer ? new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength || v.buffer.byteLength) : null;
+            const type = frameTypeOf(d);
+            if (type === 4 || type === 112) window.__phaseD2Wire.push({ dir: 'rx', type, detail: 'save-ack' });
+            else if (type === 51) window.__phaseD2Wire.push({ dir: 'rx', type, detail: 'delete-ack' });
+          } catch { /* ignore */ }
+          return window.__phaseD2OrigC305.call(this, event, ...rest);
+        };
+        window.handleTypedMessage = function (frame, ...rest) {
+          try {
+            const u8 = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
+            const type = frameTypeOf(u8);
+            if (type === 66) {
+              const fields = parseProtoFields(u8.slice(2, u8.length - 4));
+              const rawMute = fields[16] && fields[16][0] ? fields[16][0].value : 0;
+              window.__phaseD2Wire.push({ dir: 'rx', type: 66, detail: rawMute === 1 ? 'mute-66-on' : (rawMute === 0 ? 'mute-66-off' : 'mute-66-bad') });
+            }
+          } catch { /* ignore */ }
+          return window.__phaseD2OrigTyped.call(this, frame, ...rest);
         };
       })()`);
 
@@ -8794,6 +8820,8 @@ async function run() {
       const reportInfo = await js(`(() => {
         const wire = (window.__phaseD2Wire || []).slice();
         if (window.__phaseD2OrigWrite) { state.c304.writeValueWithResponse = window.__phaseD2OrigWrite; delete window.__phaseD2OrigWrite; }
+        if (window.__phaseD2OrigC305) { window.onC305 = window.__phaseD2OrigC305; delete window.__phaseD2OrigC305; }
+        if (window.__phaseD2OrigTyped) { window.handleTypedMessage = window.__phaseD2OrigTyped; delete window.__phaseD2OrigTyped; }
         delete window.__phaseD2Wire;
         return {
           state: document.querySelector('[data-fk="restore-report-modal"]')?.dataset.state,
@@ -8820,25 +8848,36 @@ async function run() {
       await js('delete __demo.hooks.saveReplyType112Preset1OmitField3; delete __demo.hooks.simulateCabRelink; delete __demo.hooks.restoreMismatchOnce; delete __demo.hooks.delayedPreWriteMute66; 0');
 
       const w = reportInfo.wire || [];
-      const idxList = w.findIndex((x) => x.detail === 'fe-list');
-      const idxLib = w.findIndex((x) => x.type === 76);
-      const idxMuteOn = w.findIndex((x) => x.detail === 'mute-on');
-      const idxPostOn65 = w.findIndex((x, i) => i > idxMuteOn && x.type === 65);
-      const idxFirstSave = w.findIndex((x) => x.type === 3);
-      const idxDelete50 = w.findIndex((x) => x.type === 50);
-      const idxMuteOff = w.findIndex((x) => x.detail === 'mute-off');
-      const idxPostOff65 = w.findIndex((x, i) => i > idxMuteOff && x.type === 65);
-      const muteOnWrites = w.filter((x) => x.detail === 'mute-on').length;
-      const muteOffWrites = w.filter((x) => x.detail === 'mute-off').length;
-      const save3Writes = w.filter((x) => x.type === 3).length;
-      const delete50Writes = w.filter((x) => x.type === 50).length;
+      const idxList = w.findIndex((x) => x.dir === 'tx' && x.detail === 'fe-list');
+      const idxLib = w.findIndex((x) => x.dir === 'tx' && x.type === 76);
+      const idxMuteOn = w.findIndex((x) => x.dir === 'tx' && x.detail === 'mute-on');
+      const idxPostOn65 = w.findIndex((x, i) => i > idxMuteOn && x.dir === 'tx' && x.type === 65);
+      const idxRxMuteOn = w.findIndex((x, i) => i > idxPostOn65 && x.dir === 'rx' && x.detail === 'mute-66-on');
+      const idxFirstSwitch = w.findIndex((x) => x.dir === 'tx' && x.detail === 'switch');
+      const idxFirstSave = w.findIndex((x) => x.dir === 'tx' && x.type === 3);
+      const idxLastSave = w.map((x, i) => (x.dir === 'tx' && x.type === 3 ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+      const idxLastSaveAck = w.map((x, i) => (x.dir === 'rx' && x.detail === 'save-ack' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+      const idxDelete50 = w.findIndex((x) => x.dir === 'tx' && x.type === 50);
+      const idxDeleteAck = w.findIndex((x, i) => i > idxDelete50 && x.dir === 'rx' && x.detail === 'delete-ack');
+      const idxMuteOff = w.findIndex((x) => x.dir === 'tx' && x.detail === 'mute-off');
+      const idxPostOff65 = w.findIndex((x, i) => i > idxMuteOff && x.dir === 'tx' && x.type === 65);
+      const idxRxMuteOff = w.findIndex((x, i) => i > idxPostOff65 && x.dir === 'rx' && x.detail === 'mute-66-off');
+      const muteOnWrites = w.filter((x) => x.dir === 'tx' && x.detail === 'mute-on').length;
+      const muteOffWrites = w.filter((x) => x.dir === 'tx' && x.detail === 'mute-off').length;
+      const save3Writes = w.filter((x) => x.dir === 'tx' && x.type === 3).length;
+      const saveAcks = w.filter((x) => x.dir === 'rx' && x.detail === 'save-ack').length;
+      const delete50Writes = w.filter((x) => x.dir === 'tx' && x.type === 50).length;
+      const deleteAcks = w.filter((x) => x.dir === 'rx' && x.detail === 'delete-ack').length;
 
-      check('Phase D2 + Astra P1-5 / P2-10: selected-mode ack + exact wire order & write counts + preset 1 omitted field-3 type-112 + cabSlot -1->1 warning + empty slot 3 delete + mismatch retry-once + zero bypassed type-137 + delayed pre-write type-66 ignored + report export + clean journal',
+      check('Phase D2 + Astra P1-5 / P2-10 / R2 P2-7: selected-mode ack + exact RX/TX ordering & counts (type-66 ON before first switch; all save/delete acks before Mute OFF) + preset 1 omitted field-3 type-112 + cabSlot -1->1 warning + empty slot 3 delete + mismatch retry-once + zero bypassed type-137 + delayed pre-write type-66 ignored + report export + clean journal',
         modalChecks.hasRelinkWarn && modalChecks.slotsOff && modalChecks.expOff && modalChecks.hasBackupFirstBtn && modalChecks.fullStartDisabledBeforeAck
         && selectedDisabledBeforeAck === true
-        && idxList >= 0 && idxLib > idxList && idxMuteOn > idxLib && idxPostOn65 > idxMuteOn
-        && idxFirstSave > idxPostOn65 && idxDelete50 > idxPostOn65 && idxMuteOff > idxDelete50 && idxMuteOff > idxFirstSave && idxPostOff65 > idxMuteOff
-        && muteOnWrites === 1 && muteOffWrites === 1 && save3Writes === 3 && delete50Writes === 1
+        && idxList >= 0 && idxLib > idxList && idxMuteOn > idxLib && idxPostOn65 > idxMuteOn && idxRxMuteOn > idxPostOn65
+        && idxFirstSwitch > idxRxMuteOn && idxFirstSave > idxRxMuteOn && idxDelete50 > idxRxMuteOn
+        && idxLastSaveAck > idxLastSave && idxMuteOff > idxLastSaveAck
+        && idxDeleteAck > idxDelete50 && idxMuteOff > idxDeleteAck
+        && idxPostOff65 > idxMuteOff && idxRxMuteOff > idxPostOff65
+        && muteOnWrites === 1 && muteOffWrites === 1 && save3Writes === 3 && saveAcks === 3 && delete50Writes === 1 && deleteAcks === 1
         && reportInfo.state === 'DONE'
         && reportInfo.slot1Status === 'verified_with_warnings'
         && reportInfo.badFx.length === 0
@@ -8849,7 +8888,7 @@ async function run() {
         && reportInfo.muteOff === true
         && exportedReports.length >= 1
         && jAfterD2.journal === null,
-        JSON.stringify({ modalChecks, selectedDisabledBeforeAck, wireOrder: { idxList, idxLib, idxMuteOn, idxPostOn65, idxFirstSave, idxDelete50, idxMuteOff, idxPostOff65, muteOnWrites, muteOffWrites, save3Writes, delete50Writes }, reportState: reportInfo.state, slot1Status: reportInfo.slot1Status, exportedReports, jAfterD2 }));
+        JSON.stringify({ modalChecks, selectedDisabledBeforeAck, wireOrder: { idxList, idxLib, idxMuteOn, idxPostOn65, idxRxMuteOn, idxFirstSwitch, idxFirstSave, idxLastSave, idxLastSaveAck, idxDelete50, idxDeleteAck, idxMuteOff, idxPostOff65, idxRxMuteOff, muteOnWrites, muteOffWrites, save3Writes, saveAcks, delete50Writes, deleteAcks }, reportState: reportInfo.state, slot1Status: reportInfo.slot1Status, exportedReports, jAfterD2 }));
     }
 
     // D3. Persistent mismatch reports exact diff list after at most 1 retry
@@ -9171,6 +9210,164 @@ async function run() {
         && p17Res && !p17Res.ok && p17DirtyPreserved === true
         && irDirtyRes === false && irBlockedCode === 'dirty',
         JSON.stringify({ p01: p01Res && { pauseState: p01Res.pauseState, completedCount: p01Res.completedCount }, p02: { ok: p02Res && p02Res.ok, p02DirtyStillTrue }, p03: { originVerified: p03Res && p03Res.originVerified, p03MuteStillOn }, p17: { ok: p17Res && p17Res.ok, p17DirtyPreserved }, irDirtyRes, irBlockedCode }));
+    }
+
+    // D8. Astra Round-2 live UX regressions:
+    //     (a) P0-1: dirty edit arriving during reloadAndReadBackPreset's metadata await blocks selectPreset & preserves dirty!
+    //     (b) P0-2: live buildImportEnv closure stops subsequent writes immediately after mid-step Mute OFF!
+    //     (c) P0-3: non-unanimous raw origin replies [other, origin] fail closed with ZERO Mute OFF writes!
+    //     (d) P0-4: replacing journal during Restore Mute & Stop attempt-1 timeout blocks retry-2 Mute OFF write!
+    //     (e) P1-5: failed cab mic write during restoreSlots fails cab slot and returns PARTIAL (never DONE)!
+    {
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+
+      // (a) P0-1: inject dirty edit during post-save metadata read in reloadAndReadBackPreset -> selectPreset MUST NOT run!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        window.__d8aSaves = 0;
+        window.__d8aPostSaveSwitches = 0;
+        window.__d8aOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (type === 3) window.__d8aSaves++;
+          else if (type === 1 && u8.length === 8 && u8[3] === 0x03 && window.__d8aSaves >= 1) {
+            // Intervening dirty edit arrives DURING reloadAndReadBackPreset's metadata list read!
+            setTimeout(() => { state.presetDirty = true; }, 5);
+          } else if (type === 29 && window.__d8aSaves >= 1) {
+            window.__d8aPostSaveSwitches++;
+          }
+          return window.__d8aOrigWrite(bytes);
+        };
+      })()`);
+      const d8aRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8aCheck = await js(`(() => {
+        const sw = window.__d8aPostSaveSwitches || 0;
+        if (window.__d8aOrigWrite) { state.c304.writeValueWithResponse = window.__d8aOrigWrite; delete window.__d8aOrigWrite; }
+        delete window.__d8aSaves; delete window.__d8aPostSaveSwitches;
+        const dirty = state.presetDirty === true;
+        state.presetDirty = false;
+        return { postSaveSwitches: sw, dirtyPreserved: dirty };
+      })()`);
+      const j8a = (await agentT.library.restoreJournalGet()).journal;
+      if (j8a) await agentT.library.restoreJournalClear({ backupId: j8a.backupId, runToken: j8a.runToken });
+
+      // (b) P0-2: mid-step Mute OFF on first amp write stops ALL subsequent apply writes on live buildImportEnv closure!
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        window.__d8bMutedDropped = false;
+        window.__d8bWritesAfterDrop = 0;
+        window.__d8bOrigWrite = state.c304.writeValueWithResponse;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const type = u8.length >= 6 && (u8[1] & 0xC0) === 0xC0 ? u8[u8.length - 4] : -1;
+          if (window.__d8bMutedDropped) {
+            // No amp (26), cab (94), FX (136/99/31), or save (3) writes may go out after mute dropped!
+            if ([26, 94, 136, 99, 31, 3].includes(type)) window.__d8bWritesAfterDrop++;
+          } else if (type === 26) {
+            // Drop Mute to OFF right on the first amp write inside applyPresetPlan!
+            window.__d8bMutedDropped = true;
+            __devDemo.store.muteOutput = false;
+            __devDemo.emitSettings();
+          }
+          return window.__d8bOrigWrite(bytes);
+        };
+      })()`);
+      const d8bRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8bCheck = await js(`(() => {
+        const afterDrop = window.__d8bWritesAfterDrop || 0;
+        const dropped = Boolean(window.__d8bMutedDropped);
+        if (window.__d8bOrigWrite) { state.c304.writeValueWithResponse = window.__d8bOrigWrite; delete window.__d8bOrigWrite; }
+        delete window.__d8bMutedDropped; delete window.__d8bWritesAfterDrop;
+        state.presetDirty = false;
+        return { dropped, writesAfterDrop: afterDrop };
+      })()`);
+      const j8b = (await agentT.library.restoreJournalGet()).journal;
+      if (j8b) await agentT.library.restoreJournalClear({ backupId: j8b.backupId, runToken: j8b.runToken });
+
+      // (c) P0-3: non-unanimous raw replies [5, 2] during origin verification fail closed (ZERO Mute OFF writes)!
+      // Reset demo cleanly after D8b's mid-apply abort so NanoLive.edits is clean before D8c starts!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 }); __demo.hooks.originRawReplies = [5, 2]; 0');
+      const d8cRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2] }, { skipReportModal: true })`);
+      const d8cMuteStillOn = await js('__devDemo.store.muteOutput === true');
+      await js('delete __demo.hooks.originRawReplies; 0');
+      const j8c = (await agentT.library.restoreJournalGet()).journal;
+      if (j8c) await agentT.library.restoreJournalClear({ backupId: j8c.backupId, runToken: j8c.runToken });
+
+      // (d) P0-4: replacing journal on disk DURING Restore Mute & Stop attempt-1 timeout blocks retry-2 OFF write!
+      const gotBk8 = await agentT.library.backupGet({ backupId: seededBk.backupId });
+      const tokA = 'r_aaaa1111bbbb2222cccc3333';
+      const tokB = 'r_dddd4444eeee5555ffff6666';
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokA,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [1, 2], pendingSlots: [2] },
+      });
+      await js('__devDemo.store.muteOutput = true; __devDemo.emitSettings(); __restore.setTiming({ muteTimeoutMs: 350 }); __restore.refreshRecoveryBanner()');
+      await waitFor('!document.getElementById("restoreRecoveryNotice").hidden && !document.getElementById("restoreRecoveryStop").disabled && document.getElementById("restoreRecoveryStop").getBoundingClientRect().width > 0', 4000);
+      await sleep(80);
+      // Drop settings replies so attempt 1 times out, count OFF writes, and swap journal during attempt-1 wait!
+      await js(`(() => {
+        window.__d8dOffWrites = 0;
+        window.__d8dOrigWrite = state.c304.writeValueWithResponse;
+        __demo.hooks.dropDeviceSettings = true;
+        state.c304.writeValueWithResponse = async (bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (u8.length >= 10 && u8[u8.length - 4] === 0x43 && u8.includes(0x68) && u8[u8.indexOf(0x68) + 1] === 0x00) {
+            window.__d8dOffWrites++;
+          }
+          return window.__d8dOrigWrite(bytes);
+        };
+      })()`);
+      await click('[data-fk="restore-recovery-stop"]');
+      await waitFor('window.__d8dOffWrites >= 1', 3000);
+      // Swap journal on disk to tokB BEFORE attempt 1 finishes timing out (350ms)!
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokA });
+      await agentT.library.restoreJournalWrite({
+        backupId: seededBk.backupId,
+        runToken: tokB,
+        create: true,
+        journal: { backupSha256: gotBk8.manifest.backupSha256, status: 'paused_disconnected', mode: 'selected', originPreset: 2, originalMuteOutput: false, muteWasForcedOn: true, targetSlots: [4, 5], pendingSlots: [5] },
+      });
+      await sleep(700);
+      const d8dCheck = await js(`(() => {
+        const c = window.__d8dOffWrites || 0;
+        delete __demo.hooks.dropDeviceSettings;
+        if (window.__d8dOrigWrite) { state.c304.writeValueWithResponse = window.__d8dOrigWrite; delete window.__d8dOrigWrite; }
+        delete window.__d8dOffWrites;
+        return { offWrites: c };
+      })()`);
+      const j8dKept = (await agentT.library.restoreJournalGet()).journal;
+      await agentT.library.restoreJournalClear({ backupId: seededBk.backupId, runToken: tokB });
+
+      // (e) P1-5: failed cab mic write during restoreSlots marks cab slot failed and returns PARTIAL (never DONE)!
+      await js('__demo.start(); 0');
+      await waitFor(BOOTED);
+      await settle();
+      await js(`(() => {
+        __devDemo.store.muteOutput = false; __devDemo.emitSettings();
+        __restore.setTiming({ demoStepDelayMs: 15, muteTimeoutMs: 600, presetTimeoutMs: 2000, listTimeoutMs: 3000 });
+        __demo.hooks.refuseWrite = 'Cab mic/position';
+      })()`);
+      const d8eRes = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [2], restoreSlots: true }, { skipReportModal: true })`);
+      await js('delete __demo.hooks.refuseWrite; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); __restore.setTiming({}); 0');
+      const j8e = (await agentT.library.restoreJournalGet()).journal;
+      if (j8e) await agentT.library.restoreJournalClear({ backupId: j8e.backupId, runToken: j8e.runToken });
+
+      check('Phase D8 (Astra R2 P0-1/2/3/4 & P1-5): post-metadata reload guard preserves dirty, live closure stops writes on mid-step mute drop, non-unanimous origin fails closed, per-attempt Stop verify blocks stale retry, failed cab mic write returns PARTIAL',
+        d8aRes && !d8aRes.ok && d8aCheck.postSaveSwitches === 0 && d8aCheck.dirtyPreserved === true
+        && d8bRes && !d8bRes.ok && d8bRes.pauseState === 'mute_lost' && d8bCheck.dropped === true && d8bCheck.writesAfterDrop === 0
+        && d8cRes && d8cRes.originVerified === false && d8cRes.muteRestored === false && d8cMuteStillOn === true
+        && d8dCheck.offWrites === 1 && j8dKept && j8dKept.runToken === tokB
+        && d8eRes && !d8eRes.ok && d8eRes.state === 'PARTIAL' && Array.isArray(d8eRes.slotResults) && d8eRes.slotResults.some((r) => r.kind === 'cab' && !r.ok),
+        JSON.stringify({ d8a: { ok: d8aRes && d8aRes.ok, ...d8aCheck }, d8b: { pauseState: d8bRes && d8bRes.pauseState, ...d8bCheck }, d8c: { code: d8cRes && d8cRes.code, originVerified: d8cRes && d8cRes.originVerified, d8cMuteStillOn }, d8d: { ...d8dCheck, jTok: j8dKept && j8dKept.runToken }, d8e: d8eRes && { ok: d8eRes.ok, state: d8eRes.state, code: d8eRes.code, error: d8eRes.error, slotResults: d8eRes.slotResults } }));
     }
   }
 

@@ -1139,6 +1139,137 @@ async function run() {
         && !resFsFail.ok && resFsFail.state === B.RESTORE_STATES.PARTIAL && resFsFail.footswitchResults.some((r) => !r.ok),
         { resJFail: { ok: resJFail.ok, state: resJFail.state, code: resJFail.code }, resFsFail: { ok: resFsFail.ok, state: resFsFail.state, fs: resFsFail.footswitchResults } });
     }
+
+    // 18. Astra R2 P0 (3): Conflicting raw reply / unsettled state between Mute OFF attempt 1 and retry 2 blocks retry OFF write!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      const env = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      let conflictObserved = false;
+      let offWrites = 0;
+      env.verifyFreshOriginState = async () => ({ ok: true });
+      env.checkOriginStillUnanimous = () => (conflictObserved ? 'Conflicting raw preset reply observed before Mute OFF retry.' : '');
+      env.setAndConfirmMuteOutput = async (want, opts = {}) => {
+        if (!want) {
+          for (let attempt = 0; attempt <= (opts.retries || 1); attempt++) {
+            const gErr = typeof opts.guard === 'function' ? await opts.guard(attempt) : '';
+            if (gErr) return { ok: false, confirmed: false, fresh: false, aborted: true, error: gErr };
+            offWrites++;
+            // Attempt 0 times out; meanwhile a conflicting raw state reply arrives on the wire!
+            conflictObserved = true;
+          }
+          return { ok: false, confirmed: false, fresh: false };
+        }
+        env.muteOutput = true;
+        return { ok: true, confirmed: true, fresh: true, reportedMuteOutput: true, reportedMuteOutputRaw: 1 };
+      };
+      const res = await B.runRestore({
+        validatedBackup: validated,
+        env,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const j = (await lib.restoreJournalGet()).journal;
+      if (j) await lib.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      check('Astra R2 P0 (3): conflicting raw state reply observed before Mute OFF retry aborts retry (1 OFF attempt only, journal kept)',
+        !res.ok && res.muteRestored === false && offWrites === 1 && /Conflicting raw preset reply/i.test(res.muteRestoreWarning || '') && j && j.status === 'mute_unrestored',
+        { ok: res.ok, muteRestored: res.muteRestored, offWrites, warn: res.muteRestoreWarning, jStatus: j && j.status });
+    }
+
+    // 19. Astra R2 P1 (6a): Failed shared slot writes persist in restore-journal.json across disconnect & resume (NEVER reports DONE!)
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')], [2, makeBackupPreset('Slot 2')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      // Run 1: restoreSlots=true -> capture/cab slot write fails, then disconnect after slot 1!
+      const env1 = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: false });
+      env1.getCaptureSlotName = () => 'Different Capture';
+      env1.restoreCaptureSlot = async () => ({ ok: false, error: 'Capture slot 1 missing from library' });
+      const origSave1 = env1.savePresetSlot.bind(env1);
+      env1.savePresetSlot = async (n, name) => {
+        const r = await origSave1(n, name);
+        if (n === 1) env1.connected = false; // disconnect after slot 1, AFTER slotsDone=true!
+        return r;
+      };
+      const res1 = await B.runRestore({
+        validatedBackup: validated,
+        env: env1,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1, 2], restoreSlots: true },
+      });
+      const jPaused = (await lib.restoreJournalGet()).journal;
+
+      // Run 2: resume remaining slot 2 -> succeeds cleanly, BUT prior failed shared slot write MUST still force PARTIAL!
+      const env2 = makeMockRestoreEnv({ lib, initialUsed: [1, 2], originPreset: 1, initialMute: true });
+      const res2 = await B.runRestore({
+        validatedBackup: validated,
+        env: env2,
+        presetIO: IO,
+        effects,
+        options: { allowUnexpectedChanges: true },
+        resumeJournal: jPaused,
+      });
+      const jAfter = (await lib.restoreJournalGet()).journal;
+      if (jAfter) await lib.restoreJournalClear({ backupId: jAfter.backupId, runToken: jAfter.runToken });
+
+      check('Astra R2 P1 (6a): failed shared slot writes persist in restore-journal.json across resume and force PARTIAL (never DONE)',
+        res1.state === B.RESTORE_STATES.PAUSED_DISCONNECTED
+        && jPaused && jPaused.slotsDone === true && Array.isArray(jPaused.slotResults) && jPaused.slotResults.some((r) => !r.ok)
+        && !res2.ok && res2.state === B.RESTORE_STATES.PARTIAL && res2.slotResults.some((r) => !r.ok),
+        { res1State: res1.state, jSlotResults: jPaused && jPaused.slotResults, res2State: res2.state, res2Ok: res2.ok, res2Slots: res2.slotResults });
+    }
+
+    // 20. Astra R2 P1 (6b): Propagate journal.clear() failure (NEVER DONE!) and Mute-ON-fail journal errors!
+    {
+      const doc = makeTestBackupDoc(new Map([[1, makeBackupPreset('Slot 1')]]));
+      const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const validated = B.validateBackupForRestore({ ...got, checker });
+
+      // 20a. Final journal.clear() fails -> MUST return FAILED (ok: false, journalCleared: false), NEVER DONE!
+      const envClrFail = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      envClrFail.journal.clear = async () => ({ ok: false, error: 'Simulated EACCES clearing restore-journal.json' });
+      const resClrFail = await B.runRestore({
+        validatedBackup: validated,
+        env: envClrFail,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const jLeft = (await lib.restoreJournalGet()).journal;
+      if (jLeft) await lib.restoreJournalClear({ backupId: jLeft.backupId, runToken: jLeft.runToken });
+
+      // 20b. Mute ON fails AND persisting mute_unrestored journal fails -> MUST surface journalError!
+      const envMuteJFail = makeMockRestoreEnv({ lib, initialUsed: [1], originPreset: 1, initialMute: false });
+      envMuteJFail.setAndConfirmMuteOutput = async () => ({ ok: false, confirmed: false, fresh: true, reportedMuteOutput: null, reportedMuteOutputRaw: 2, error: 'Mute ON returned non-1 raw 2.' });
+      let wCalls = 0;
+      envMuteJFail.journal.write = async (arg) => {
+        wCalls++;
+        if (wCalls === 1) return lib.restoreJournalWrite(arg);
+        return { ok: false, error: 'Simulated disk error saving mute_unrestored journal' };
+      };
+      const resMuteJFail = await B.runRestore({
+        validatedBackup: validated,
+        env: envMuteJFail,
+        presetIO: IO,
+        effects,
+        options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const jLeft2 = (await lib.restoreJournalGet()).journal;
+      if (jLeft2) await lib.restoreJournalClear({ backupId: jLeft2.backupId, runToken: jLeft2.runToken });
+
+      check('Astra R2 P1 (6b): journal.clear() failure prevents DONE and Mute-ON-fail surfaces journal persistence error',
+        !resClrFail.ok && resClrFail.state === B.RESTORE_STATES.FAILED && resClrFail.journalCleared === false && /EACCES/i.test(resClrFail.error || '')
+        && !resMuteJFail.ok && /disk error/i.test(resMuteJFail.journalError || '') && /disk error/i.test(resMuteJFail.error || ''),
+        { resClrFail: { ok: resClrFail.ok, state: resClrFail.state, journalCleared: resClrFail.journalCleared, error: resClrFail.error }, resMuteJFail: { error: resMuteJFail.error, journalError: resMuteJFail.journalError } });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
