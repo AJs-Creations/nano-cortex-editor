@@ -99,7 +99,8 @@
       await ensureEffectsTable();
       const [bRes, bkRes] = await Promise.all([
         bridge.browse ? bridge.browse() : Promise.resolve({ ok: false, error: 'Library browse unavailable.' }),
-        bridge.backupList ? bridge.backupList() : Promise.resolve({ ok: true, backups: [] }),
+        (async () => (bridge.backupList ? bridge.backupList() : { ok: true, backups: [] }))()
+          .catch((err) => ({ ok: false, error: err && err.message })),   // the presets still load
       ]);
       if (!bRes || !bRes.ok) {
         uiState.loadError = (bRes && bRes.error) || 'Could not load the local library.';

@@ -22,7 +22,7 @@ const node = () => ({
   get text() { return this.own + this.kids.map((k) => (k && k.all ? k.text : String(k))).join(' '); },
 });
 const el = (tag, props = {}, ...kids) => Object.assign(node(), {
-  own: props.text === undefined ? '' : String(props.text), dataset: props.dataset || {},
+  own: props.text === undefined ? '' : String(props.text), dataset: props.dataset || {}, click: props.onclick,
   kids: kids.flat().filter((k) => k !== null && k !== undefined && k !== false),
 });
 
@@ -33,7 +33,7 @@ let browse, backups;   // what the shell answers
 const backup = (id) => ({ backupId: id, hasBackupFile: true, backupBytes: 2048, manifest: null, manifestInvalid: false });
 const window = {
   NanoLibraryCore: require('../pro/library-core'),
-  nanoLibrary: { browse: async () => browse, backupList: async () => { if (backups instanceof Error) throw backups; return backups; }, backupGet: async () => ({ ok: false, error: 'x' }) },
+  nanoLibrary: { browse: async () => browse, backupList: () => { if (typeof backups === 'function') return backups(); return Promise.resolve(backups); }, backupGet: async () => ({ ok: false, error: 'x' }) },
   __nanoAgentUI: {
     el, getViewTab: () => tab, canSendToPedal: () => ({ ok: false, reason: '' }), ensurePresetFormat: async () => ({ effects: { effects: [] } }),
     onRender() {}, addGeneralRows() {}, toast() {}, setViewTab() {},
@@ -44,6 +44,7 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'pro', 'library-ui
   { window, document: { getElementById: () => root }, navigator: { platform: '' }, console, setTimeout, clearTimeout });
 const lib = window.__libraryUI;
 const part = (fk) => { const n = root.all().find((x) => x.dataset.fk === fk); return n ? n.text : null; };
+const click = (fk) => root.all().find((x) => x.dataset.fk === fk).click();
 const count = () => (part('lib-view-backups') || '').replace('Pedal Backups', '').trim();
 const settled = () => new Promise((r) => setTimeout(r, 5));
 
@@ -70,15 +71,24 @@ const settled = () => new Promise((r) => setTimeout(r, 5));
     ['with a reason', { ok: false, error: 'Could not read backups folder: EACCES' }, /Could not read backups folder: EACCES/],
     ['without one', { ok: false }, /Could not load the pedal backups/],
     ['no answer', undefined, /Could not load the pedal backups/],
-    ['a thrown error', new Error('Bridge gone'), /Bridge gone/],
+    ['a rejection', () => Promise.reject(new Error('Bridge gone')), /Bridge gone/],
+    ['a thrown error', () => { throw new Error('Bridge gone'); }, /Bridge gone/],
   ]) {
     backups = { ok: true, backups: [backup('2026-01-01-000000')] };
     await lib.refresh();
+    lib.state.selectedBackupId = '2026-01-01-000000';
+    lib.state.selectedBackupDetail = { ok: true };
+    lib.state.presets = [];
     backups = answer;
     await lib.refresh();
     check('backups not read (' + what + '): the error shows, not the old list', message.test(lib.state.loadError) && message.test(part('lib-content')) && !/2026-01-01/.test(part('lib-content')),
       [lib.state.loadError, part('lib-content')]);
     check('… and no old count (' + what + ')', count() === '–', count());
+    check('… the old list and its selection are gone (' + what + ')', lib.state.backups.length === 0 && lib.state.selectedBackupId === null && lib.state.selectedBackupDetail === null,
+      [lib.state.backups.length, lib.state.selectedBackupId]);
+    click('lib-view-all');
+    check('… and the presets, which were read, show (' + what + ')', lib.state.presets.length === 1 && /Example Preset/.test(part('lib-content')), part('lib-content'));
+    click('lib-view-backups');
   }
   backups = { ok: false, error: 'Could not read backups folder: EACCES' };
   lib.state.quickView = 'all';
