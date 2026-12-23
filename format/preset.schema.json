@@ -625,7 +625,7 @@
     },
     "formatVersion": {
       "type": "string",
-      "pattern": "^1\\.(0-draft\\.1|0|[1-9][0-9]*)$",
+      "pattern": "^1\\.(0-draft\\.1|0|[1-9][0-9]*)(?![\\s\\S])",
       "description": "1.0 is what editors write. Every 1.x is read, and 1.0-draft.1, which means the same as 1.0."
     },
     "origin": {

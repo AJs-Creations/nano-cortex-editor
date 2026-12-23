@@ -7217,7 +7217,7 @@ async function run() {
       const offGet = await mc.call('get_library_preset', { library_id: save1.data.id, include_raw: false });
       const offSearch = await mc.call('search_library_presets', { tag: 'live', favorite: true });
       const offInspect = await mc.call('inspect_preset', { library_id: save1.data.id });
-      const offSaveInline = await mc.call('save_preset_to_library', { preset: expRes.data.preset, name: 'Offline Added', tags: ['Offline'] });
+      const offSaveInline = await mc.call('save_preset_to_library', { preset: { ...expRes.data.preset, formatVersion: '1.1' }, name: 'Offline Added', tags: ['Offline'] });
       const offSaveLive = await mc.call('save_preset_to_library', { from_current: true });
       const offExport = await mc.call('export_current_preset', {});
       const offImport = await mc.call('import_preset', { library_id: save1.data.id });
@@ -7227,6 +7227,7 @@ async function run() {
         && !offSearch.isError && offSearch.data.total === 1 && offSearch.data.presets[0].id === save1.data.id
         && !offInspect.isError && offInspect.data.ok === true && offInspect.data.pedal_check === null
         && !offSaveInline.isError && offSaveInline.data.saved === true && offSaveInline.data.name === 'Offline Added'
+        && offSaveInline.data.warnings.some((w) => /^formatVersion: The file has version 1\.1 /.test(w))   // stored as 1.0, but said
         && offSaveLive.isError && offSaveLive.text === ERR.notConnected
         && offExport.isError && offExport.text === ERR.notConnected
         && offImport.isError && offImport.text === ERR.notConnected,

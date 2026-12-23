@@ -6,8 +6,9 @@
 
     uv run scripts/check-format-schemas.py
 
-Every case in format/tests/cases.json that gets past the file step must be valid for jsonschema (draft 2020-12) exactly
-when it has no schema.* error. Nothing in the app or in CI needs this.
+Every case in format/tests/cases.json that is a readable preset or backup must be valid for jsonschema (draft 2020-12)
+exactly when it has no format.version and no schema.* error: the editors refuse a version before they look at the schema,
+and the schema has to refuse the same ones. Nothing in the app or in CI needs this.
 """
 import json
 import sys
@@ -25,13 +26,13 @@ for schema in schemas.values():
 compared, wrong = 0, []
 for case in json.loads((root / "tests/cases.json").read_text("utf-8")):
     codes = {e["code"] for e in case["errors"]}
-    if any(c.startswith(("file.", "format.")) for c in codes):
+    if any(c.startswith("file.") or c == "format.unknown" for c in codes):
         continue
     data = json.loads((root / "tests" / case["file"]).read_text("utf-8-sig"))
     schema = schemas[data["format"].removeprefix("nano-")]
     errors = [e.message for e in Draft202012Validator(schema, registry=registry).iter_errors(data)]
     compared += 1
-    if bool(errors) != any(c.startswith("schema.") for c in codes):
+    if bool(errors) != any(c == "format.version" or c.startswith("schema.") for c in codes):
         wrong.append((case["file"], sorted(codes), errors[:3]))
 
 for w in wrong:

@@ -7414,7 +7414,6 @@
       }
 
       const serialized = NanoPresetIO.serializePreset({
-        formatVersion: NanoPresetFormat.VERSION,
         state,
         presetNumber: sound.n,
         presetName: pinnedName,
@@ -7685,7 +7684,6 @@
       }
 
       const serialized = NanoPresetIO.serializePreset({
-        formatVersion: NanoPresetFormat.VERSION,
         state,
         presetNumber: sound.n,
         presetName: pinnedName,
@@ -8676,7 +8674,6 @@
       },
       settleCurrentPreset: (n, opts) => settlePresetData(n, opts),
       serializeCurrentPreset: (n) => NanoPresetIO.serializePreset({
-        formatVersion: NanoPresetFormat.VERSION,
         state,
         presetNumber: n,
         presetName: storedName(n),

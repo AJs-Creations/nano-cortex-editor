@@ -182,7 +182,9 @@ The editors check them with small validators of their own, so they use only thes
 `$ref` to a `$defs` entry, also in the other file. What stands beside a `$ref` holds as well as the
 definition, as in standard JSON Schema 2020-12: it can narrow it, never widen it (`preset` is `null` only in a backup).
 `maxLength` counts Unicode code points. `$` in a `pattern` is the very end; some engines also let it match before a last
-line break, so every fixed-length text has a `maxLength` too.
+line break, so every fixed-length text has a `maxLength` too. `formatVersion` has no fixed length: its pattern ends in
+`(?![\s\S])`, "no character follows", instead of `$`. That is standard ECMA-262 and means the very end in every engine
+(JavaScript, Python, `NSRegularExpression`, Swift `Regex`), so `"1.0\n"` is refused everywhere.
 
 `scripts/check-format-schemas.py` in the Electron repo compares them with a standard validator (a development check;
 neither editor needs it).

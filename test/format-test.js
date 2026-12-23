@@ -68,6 +68,15 @@ check('effects.json is what pro/core.js gives (npm run build:effects)', text('ef
   check('every $ref and required field is defined', !broken.length, broken);
 }
 
+{
+  // The schema and the check read the same versions, in every engine: "$" would let some accept a last line break.
+  const pattern = presetSchema.$defs.formatVersion.pattern, ends = ['\n', '\r', '\r\n', '\u0085', '\u2028', ' '];
+  const versions = ['1.0', '1.0-draft.1', '1.1', '1.10', '1.01', '1.0.0', '1.0-draft.2', '1.1-draft.1', '2.0', '', '1.', 'x1.0'];
+  const all = versions.concat(ends.flatMap((e) => ['1.0', '1.1', '1.0-draft.1'].map((v) => v + e)));
+  const differ = all.filter((v) => new RegExp(pattern).test(v) !== F.readsVersion(v) || new RegExp(pattern, 'u').test(v) !== F.readsVersion(v));
+  check('the schema’s formatVersion pattern and the check read the same versions, without "$"', !differ.length && all.filter(F.readsVersion).join() === '1.0,1.0-draft.1,1.1,1.10' && !pattern.includes('$'), [pattern, differ]);
+}
+
 // ------------------------------------------------------------------ the cases
 const key = (x) => x.code + ' ' + x.path;
 for (const c of cases) {

@@ -5,6 +5,7 @@
 // backup folder storage / manifest / interrupted-backup marker (src/preset-library.js).
 // Runs in plain Node without Electron: npm run test:preset.
 
+require('./temp-home');   // first: never the user's own library
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -257,7 +258,6 @@ function makeMockBackupEnv({
         if (b && b.model !== 'None' && b.on && b.paramsLoaded) type137Reads.push(n + ':' + slot);
       }
       return IO.serializePreset({
-        formatVersion: F.VERSION,
         state: st,
         presetNumber: n,
         presetName: names[n] || ('Preset ' + n),
@@ -334,13 +334,14 @@ async function run() {
 
       // Privacy & capture payload guards on backupSave
       const sampleBackup = B.buildBackupDocument({
-        formatVersion: F.VERSION,
         appVersion: '1.3.1',
         firmware: '2.3.0',
         exportedAt: '2026-12-21T10:15:30Z',
         pedal: { footswitches: { IA: 1, IB: null, IIA: null, IIB: null }, captureSlots: [], cabSlots: [] },
         entriesByNumber: new Map(Array.from({ length: 64 }, (_, i) => [i + 1, { number: i + 1, status: 'empty', preset: null }])),
       });
+      const forced = B.buildBackupDocument({ formatVersion: '1.1', appVersion: null, firmware: null, exportedAt: null, pedal: null, entriesByNumber: new Map() });
+      check('a backup is always written as 1.0, whatever version a caller names', sampleBackup.formatVersion === '1.0' && forced.formatVersion === '1.0', forced.formatVersion);
       const withSerial = structuredClone(sampleBackup);
       withSerial.origin.serialNumber = 'NP00AM279';
       const rSerial = await lib.backupSave({ backupId: c1.backupId, backup: withSerial });
@@ -684,7 +685,6 @@ async function run() {
       const lib = createPresetLibrary({ dir: tmp, formatDir, lockTimeoutMs: 250 });
       const c = await lib.backupCreate({ startedAt: '2026-12-21T11:00:00Z', manifest: { state: 'in_progress', inProgress: true, originPreset: 2 } });
       const emptyBackup = B.buildBackupDocument({
-        formatVersion: F.VERSION,
         appVersion: '1.3.1',
         firmware: '2.3.0',
         exportedAt: '2026-12-21T11:00:00Z',
