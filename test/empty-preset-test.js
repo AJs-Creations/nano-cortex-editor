@@ -66,6 +66,9 @@ const inUse = {
   'field 7 as a number': [...EMPTY, ...num(7, 1)],
   'cut short': DELETED.slice(0, -1),
   'a tag without its text': [...EMPTY, 0x3A],
+  'field 7 twice': [...EMPTY, 0x3A, 0x00, 0x3A, 0x00],
+  'fields 8 and 7, out of order': [...EMPTY, 0x42, 0x00, 0x3A, 0x00],
+  'text that is not UTF-8': [...EMPTY, 0x3A, 0x01, 0xFF],
   'nothing at all': [],
 };
 for (const [what, entry] of Object.entries(inUse)) check('in use: ' + what, isEmpty(entry) === false);
