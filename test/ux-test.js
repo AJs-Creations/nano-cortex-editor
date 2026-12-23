@@ -7036,6 +7036,50 @@ async function run() {
         await settle();
       }
 
+      // A change dropped at dispatch (unsaved edits show up while it waits in the write queue): not loaded, and the
+      // editor is back on the preset at once. A write the link fails half-way may still be answered: resync first.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const hold = () => js(`(() => { __demo.hooks.writeDelay = 3000; window.__blocker = writeC304('Probe', buildFrame([0x18, 0x01], 17)); setTimeout(() => { __demo.hooks.writeDelay = 0; }, 300); })()`);
+        const clean = async () => { await js(`__blocker`); await js('state.presetDirty = false; render()'); await settle(); };
+        let m0 = await mark();   // before the queue is held: it takes a while
+        await hold();
+        const dropped = await js(`(async () => {
+          const p = selectPreset(${a}), c = p.change;
+          state.presetDirty = true; NanoLive.noteStateRead({ tempo: false });   // field 41 = 1
+          const r = await c.result;
+          return { r, on: state.selectedPreset };
+        })()`);
+        let sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a change dropped at dispatch leaves the editor on the preset it was on, at once', dropped.r === 'unsent' && dropped.on === here && sent.length === 0, JSON.stringify([dropped, sent.length]));
+        await clean();
+        m0 = await mark();
+        await hold();
+        const asking = mc.call('select_preset', { number: a });
+        await waitFor(`NanoLive.presetChange && NanoLive.presetChange.preset === ${a} && !NanoLive.presetChange.held`, 5000);
+        await js('state.presetDirty = true; NanoLive.noteStateRead({ tempo: false })');
+        const told = await asking;
+        sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('MCP select_preset does not report a change dropped at dispatch as loaded', told.isError === true && /did not switch/.test(told.text) && sent.length === 0, JSON.stringify([told.text, sent.length]));
+        await clean();
+
+        const failed = await js(`(async () => {
+          __demo.hooks.dropStateReads = true;   // keeps the read that would resynchronise unanswered
+          __demo.hooks.refuseWrite = 'Preset change';
+          const p = selectPreset(${a}), c = p.change;
+          const first = await c.result, desynced = NanoLive.desynced;
+          __demo.hooks.refuseWrite = null;
+          const q = selectPreset(${b}), second = await Promise.race([q.change.result, new Promise((x) => setTimeout(() => x('none'), 1000))]);
+          return { first, desynced, second };
+        })()`);
+        check('a write that fails half-way retires the change like a lost answer: nothing sent until resynchronised', failed.first === 'unanswered' && failed.desynced === true && failed.second === 'unsent', JSON.stringify(failed));
+        await js(`__demo.hooks.dropStateReads = false; refreshLists(); 0`);
+        await waitFor('!NanoLive.desynced', 15000).catch(() => {});
+        await js(`selectPreset(${here}).change.result.then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
       // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
       const expRes = await mc.call('export_current_preset', { meta: { author: 'MCP Test', description: 'Clean test' } });
       const expNoRaw = await mc.call('export_current_preset', { include_raw: false, include_expression: false });

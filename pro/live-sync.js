@@ -378,6 +378,7 @@
     (!change.consent && (Boolean(state.presetDirty) || dirtyReports > change.reportBase));
   function drop(change) {
     change.held = true;
+    unselect(change);
     const text = 'Preset ' + change.preset + ' was not loaded: ' + (desynced ? 'the pedal did not answer the last preset change, so it is being read again. Try once more, or click Refresh.'
       : 'unsaved edits may be on the pedal. Save or discard them, or choose it again.');
     log(text);
@@ -385,16 +386,26 @@
     hooks.presetHeld(text);
   }
   function arm(change) {
+    change.armed = true;
     unansweredChanges.push(change);
-    change.timer = setTimeout(() => {
-      unansweredChanges = unansweredChanges.filter((c) => c !== change);
-      log('Preset change to preset ' + change.preset + ': no answer (type 30) from the pedal');
-      markUnsafe(change);
-      desynced = true;
-      desyncedAt = ++order;
-      change.settle('unanswered');
-      resync();
-    }, hooks.answerMs);
+    change.timer = setTimeout(() => retire(change, 'no answer (type 30) from the pedal'), hooks.answerMs);
+  }
+  // It went out, or may have, and has no answer: one can still come, so nothing more is sent until resynchronised.
+  function retire(change, why) {
+    clearTimeout(change.timer);
+    unansweredChanges = unansweredChanges.filter((c) => c !== change);
+    log('Preset change to preset ' + change.preset + ': ' + why);
+    markUnsafe(change);
+    desynced = true;
+    desyncedAt = ++order;
+    change.settle('unanswered');
+    resync();
+  }
+  // A change that was never sent leaves the pedal where it was: so does the editor, without waiting for the read.
+  function unselect(change) {
+    if (change.previous === null || state.selectedPreset !== change.preset) return;   // (null: the core was not asked)
+    state.selectedPreset = loadedPreset = change.previous;
+    renderPresetSelect();
   }
 
   // Reads the state with no other read out before it; true when the answer can only be the one to this request.
@@ -416,7 +427,7 @@
     try { await readForSure(); } finally { resyncing = false; }
   }
   function newChange(preset) {
-    const change = { preset, from: null, refused: false, unsafe: false, held: false, why: null, sent: null, written: null, timer: null,
+    const change = { preset, from: null, refused: false, unsafe: false, held: false, armed: false, previous: null, why: null, sent: null, written: null, timer: null,
       dirtyBase: 0, reportBase: dirtyReports, unsafeBase: unsafeSwitches,
       consent: Boolean(state.presetDirty) || edits.open() || hooks.editsPending() };   // asked for over edits already there
     change.answered = new Promise((resolve) => { change.answer = resolve; });
@@ -490,17 +501,15 @@
       presetChange = change;
       if (change.preset === state.selectedPreset) forgetFxValues();   // loaded again: what was read or edited is gone
       sending = change;
+      change.previous = state.selectedPreset;
       const done = coreSelectPreset.apply(self, args);
       sending = null;
       change.sent = Promise.resolve(done).catch(() => {});
       loadedPreset = state.selectedPreset;   // the core has set it by now
       Promise.resolve(change.written).then((ok) => {
         if (ok || change.held) return;
-        if (!unansweredChanges.includes(change)) { change.settle('unsent'); return; }   // it never went out
-        clearTimeout(change.timer);   // the link failed it half-way: the pedal may have it
-        unansweredChanges = unansweredChanges.filter((c) => c !== change);
-        markUnsafe(change);
-        change.settle('unanswered');
+        if (!change.armed) { unselect(change); change.settle('unsent'); return; }   // it never went out
+        if (unansweredChanges.includes(change)) retire(change, 'the Bluetooth write failed');   // the pedal may have it all the same
       });
       return Promise.resolve(done).finally(() => { selecting--; });
     };

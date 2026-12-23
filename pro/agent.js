@@ -676,7 +676,7 @@
       }
       const outcome = await U.goToPreset(n);
       if (outcome === 'unanswered') refuseWith('The pedal did not confirm switching to preset ' + n + '.');
-      if (outcome === 'refused' || state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
+      if (outcome !== 'taken' || state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
       const lines = ['loaded preset ' + n + ' ' + quote(U.presetName(n))];
       return { line: lines[0], result: live(lines, { number: n, name: pname(n) }) };
     },
