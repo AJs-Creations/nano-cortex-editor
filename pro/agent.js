@@ -1079,7 +1079,7 @@
           if (nextVol > curVol + C.safety.captureVolumeDbStep + EPS || (nextVol > C.safety.captureVolumeDbMax + EPS && nextVol > curVol + EPS)) {
             loudNotices.push('Capture volume rises from ' + fmtDb(curVol) + ' to ' + fmtDb(nextVol) + '.');
           }
-          if (U.cabTone.known('level')) {
+          if (U.cabTone.known('level') && plan.cab.tone) {
             const curCab = round1(state.cabIR.levelDb), nextCab = round1(plan.cab.tone.levelDb);
             if (nextCab > curCab + C.safety.cabLevelDbStep + EPS || (nextCab > C.safety.cabLevelDbMax + EPS && nextCab > curCab + EPS)) {
               loudNotices.push('Cab level rises from ' + fmtDb(curCab) + ' to ' + fmtDb(nextCab) + '.');

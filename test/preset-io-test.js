@@ -247,6 +247,34 @@ async function run() {
       fracGate.notices);
   }
 
+  // A cab played from the library (or bypassed): the pedal reports no level and filters, and the state still holds the last cab's.
+  {
+    const stale = sampleState();
+    Object.assign(stale.cabIR, { on: true, fromLibrary: false, levelDb: -3, highPassHz: 120, lowPassHz: 6000 });
+    const base = {
+      formatVersion: F.VERSION, state: stale, presetNumber: 2, presetName: 'Slot Cab',
+      activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
+      gateRaw: 148, gatePercent: 40, isDemo: false, backupMode: true, effects, checker,
+    };
+    const first = IO.serializePreset(base);
+    Object.assign(stale.cabIR, { fromLibrary: true });   // the next preset: only the reference changes, the numbers stay
+    const unknown = { activeIRSlot: null, cabToneKnown: () => false };
+    const lib = IO.serializePreset({ ...base, ...unknown, presetName: 'Library Cab' });
+    const single = IO.serializePreset({ ...base, ...unknown, presetName: 'Library Cab', backupMode: false });
+    Object.assign(stale.cabIR, { fromLibrary: false, on: false });
+    const off = IO.serializePreset({ ...base, ...unknown, presetName: 'Cab Off', backupMode: false });
+    const tone = (r) => r.ok && (({ level, highPass, lowPass, 'x-toneUnread': unread }) => ({ level, highPass, lowPass, unread }))(r.data.preset.cab);
+    const placeholders = JSON.stringify({ level: { value: 0, unit: 'dB' }, highPass: { value: 20, unit: 'Hz' }, lowPass: { value: 20000, unit: 'Hz' }, unread: true });
+    check('a cab in a slot keeps its reported level and filters (-3 dB, 120 Hz, 6000 Hz), unmarked',
+      first.ok && first.data.preset.cab.level.value === -3 && first.data.preset.cab.highPass.value === 120
+      && first.data.preset.cab.lowPass.value === 6000 && !('x-toneUnread' in first.data.preset.cab), tone(first));
+    check('backup of a library cab after it: x-toneUnread with the native placeholders and no raw, never the last cab’s tone',
+      JSON.stringify(tone(lib)) === placeholders && checker.check(lib.json).ok && checker.check(lib.json).warnings.length === 0
+      && lib.notices.some((n) => /marked unread/.test(n)), { tone: tone(lib), notices: lib.notices });
+    check('a bypassed cab exports the same marker; a single export of a library cab that is on is still refused (as native)',
+      JSON.stringify(tone(off)) === placeholders && !single.ok && /cab level/i.test(single.error), { off: tone(off) || off.error, single: single.error });
+  }
+
   // Off effect with unread params on a real pedal -> exports unread:true with NO params property
   {
     const stUnread = sampleState();
@@ -456,6 +484,29 @@ async function run() {
         m.log.some((e) => e[0] === 'fxModel' && e[1] === 'post2' && e[2] === 'Analog Delay')
         && m.log.some((e) => e[0] === 'fxParam' && e[1] === 'post2' && e[2] === 'Mix' && e[3] === 28)
         && m.actual.effects.post2.on === false);
+    }
+
+    // A cab tone that is unread in the file is never written, in every way the cab can be resolved, and never a difference.
+    for (const [what, change, opts] of [
+      ['slot cab', {}],
+      ['bypassed cab', { on: false }],
+      ['bypassed cab without a name', { on: false, name: null }],
+      ['missing cab, kept', { name: 'Nowhere Cab', source: 'unknown' }],
+      ['missing cab, switched off', { name: 'Nowhere Cab', source: 'unknown' }, { missingCab: 'bypass' }],
+      ['bypassed missing cab', { on: false, name: 'Nowhere Cab', source: 'unknown' }],
+      ['slot cab without tone fields', { level: null, highPass: undefined, lowPass: { value: null }, 'x-toneUnread': undefined }],
+    ]) {
+      const preset = structuredClone(exp.data.preset);
+      Object.assign(preset.cab, {
+        level: { value: 0, unit: 'dB' }, highPass: { value: 20, unit: 'Hz' }, lowPass: { value: 20000, unit: 'Hz' }, 'x-toneUnread': true,
+      }, change);
+      const m = makeMock();
+      Object.assign(m.actual.cab, { levelDb: -7, highPassHz: 300, lowPassHz: 4000 });   // the pedal's own, freshly read
+      const res = await IO.applyImportPlan({ plan: IO.planImport({ preset, pedal, effects }), options: opts, env: m.env });
+      check('unread cab tone (' + what + '): no level or filter write, listed as skipped, read-back without a difference',
+        res.ok && res.verified && !m.log.some((e) => e[0] === 'cabTone') && m.actual.cab.levelDb === -7
+        && res.skipped.filter((s) => /Cab level and filters were unread/.test(s)).length === 1,
+        { log: m.log.filter((e) => /cab/i.test(e[0])), skipped: res.skipped, diffs: res.diffs, failed: res.failed });
     }
 
     // Finding 1 (P0): opt-in applyCabMic=true with failed setCabSlot or unconfirmed confirmCabSlot sends ZERO cabMic writes!

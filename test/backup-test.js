@@ -451,6 +451,7 @@ async function run() {
         p3 && p3.status === 'ok' && p3.preset.name === 'Empty'
         && p4 && p4.status === 'empty' && p4.preset === null
         && p7 && p7.status === 'ok' && p7.preset.cab.fromLibrary === true
+        && p7.preset.cab['x-toneUnread'] === true && p7.preset.cab.level.raw === undefined && onDisk.backup.presets[0].preset.cab['x-toneUnread'] === undefined
         && !env.switchedPresets.includes(4) && !env.switchedPresets.includes(25) && !env.switchedPresets.includes(64),
         { p3Status: p3 && p3.status, p3Name: p3 && p3.preset && p3.preset.name, p4, switched: env.switchedPresets });
 

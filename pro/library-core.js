@@ -397,6 +397,7 @@
 
     if (key === 'cab') {
       const cab = p.cab || {};
+      const toneUnread = cab['x-toneUnread'] === true;   // its level and filters are placeholders
       const rows = [
         { label: 'State', value: cab.on ? 'On' : 'Bypassed', raw: null },
         { label: 'Cab / IR', value: cab.name || '—', raw: null },
@@ -406,21 +407,21 @@
         ...(cab.slotHint ? [{ label: 'Slot hint', value: 'Slot ' + cab.slotHint, raw: null }] : []),
         {
           label: 'Level',
-          value: cab.level ? formatParamValue(cab.level) : '—',
-          raw: cab.level && cab.level.raw !== undefined ? String(cab.level.raw) : null,
+          value: toneUnread ? 'Unread' : cab.level ? formatParamValue(cab.level) : '—',
+          raw: !toneUnread && cab.level && cab.level.raw !== undefined ? String(cab.level.raw) : null,
         },
         {
           label: 'High Pass',
-          value: cab.highPass ? formatParamValue(cab.highPass) : '—',
-          raw: cab.highPass && cab.highPass.raw !== undefined ? String(cab.highPass.raw) : null,
+          value: toneUnread ? 'Unread' : cab.highPass ? formatParamValue(cab.highPass) : '—',
+          raw: !toneUnread && cab.highPass && cab.highPass.raw !== undefined ? String(cab.highPass.raw) : null,
         },
         {
           label: 'Low Pass',
-          value: cab.lowPass ? formatParamValue(cab.lowPass) : '—',
-          raw: cab.lowPass && cab.lowPass.raw !== undefined ? String(cab.lowPass.raw) : null,
+          value: toneUnread ? 'Unread' : cab.lowPass ? formatParamValue(cab.lowPass) : '—',
+          raw: !toneUnread && cab.lowPass && cab.lowPass.raw !== undefined ? String(cab.lowPass.raw) : null,
         },
       ];
-      return { key, label: STAGE_LABELS.cab, title: cab.name || 'Cab / IR', color: categoryColorFor('cab'), on: Boolean(cab.on), rows, notes: [] };
+      return { key, label: STAGE_LABELS.cab, title: cab.name || 'Cab / IR', color: categoryColorFor('cab'), on: Boolean(cab.on), rows, notes: toneUnread ? ['The pedal did not report the level and filters when this was saved; importing keeps the pedal’s own values.'] : [] };
     }
 
     // FX slot

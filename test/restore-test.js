@@ -249,6 +249,7 @@ function makeMockRestoreEnv({
     savedSlots,
     deletedSlots,
     type137Bypassed,
+    lastPlan: (n) => appliedPlans.get(n).plan,
     presetNames,
     emptySet,
     footswitches,
@@ -551,6 +552,58 @@ async function run() {
       check('compareRestoredPreset enforces strict ±0 tolerance on integer/byte controls',
         cmpBadInt.status === 'mismatch' && cmpBadInt.diffs.some((d) => /Amp gain raw/i.test(d)),
         cmpBadInt);
+    }
+
+    // 3d. A cab tone that is unread in the backup (x-toneUnread): the real apply sends no level or filter write, the
+    // read-back doesn't ask for the tone, and the pedal's own values are a warning, not a mismatch.
+    {
+      const preset = makeBackupPreset('Library Cab', { cabSlotHint: null });
+      Object.assign(preset.cab, {
+        fromLibrary: true, level: { value: 0, unit: 'dB' }, highPass: { value: 20, unit: 'Hz' }, lowPass: { value: 20000, unit: 'Hz' }, 'x-toneUnread': true,
+      });
+      const imp = await lib.importBackup({ backup: makeTestBackupDoc(new Map([[1, preset]])), mode: 'add-backup' });
+      const got = await lib.backupGet({ backupId: imp.backupId });
+      const env = makeMockRestoreEnv({ lib });
+      const cabWrites = [], toneAsked = [];
+      const mockApply = env.applyPresetPlan, mockRead = env.reloadAndReadBackPreset;
+      env.applyPresetPlan = async (arg) => {
+        await mockApply(arg);
+        const yes = async () => true;
+        return IO.applyImportPlan({
+          plan: arg.plan,
+          options: arg.options,
+          env: {
+            isLocked: () => '', setFileBusy() {}, getBlockOn: () => false, markBlockParamsKnown() {}, confirmCabSlot: yes,
+            setGate: yes, setAmp: yes, setCaptureSlot: yes, setCaptureVolume: yes, setCabMic: yes, setBlockOn: yes, clearBlock: yes,
+            setBlockModel: yes, setBlockParam: yes, setTempo: yes, setExpression: yes,
+            setCabSlot: async (n) => { cabWrites.push(['slot', n]); return true; },
+            setCabTone: async (t) => { cabWrites.push(['tone', t]); return true; },
+            readBack: async () => ({ ok: true, actual: null }),
+          },
+        });
+      };
+      env.reloadAndReadBackPreset = async (n, o) => {
+        toneAsked.push(o.expectCabTone);
+        const plan = env.lastPlan(n);
+        const known = plan.cab.tone;
+        if (!known) plan.cab.tone = {};   // only for the helper, which copies the plan's tone
+        const r = await mockRead(n, o);
+        plan.cab.tone = known;
+        Object.assign(r.actual.cab, { toneKnown: true, levelDb: -3, highPassHz: 120, lowPassHz: 6000, levelRaw: 0.59, hpRaw: 0.31, lpRaw: 0.45 });
+        return r;
+      };
+      const res = await B.runRestore({
+        validatedBackup: B.validateBackupForRestore({
+          backupId: got.backupId, backup: got.backup, manifest: got.manifest, digestVerified: got.digestVerified, checker,
+        }),
+        env, presetIO: IO, effects, options: { mode: 'selected', selectedSlots: [1] },
+      });
+      const slot = (res.slotOutcomes || []).find((s) => s.number === 1);
+      check('restore of an unread cab tone: the cab slot is selected, zero level/HPF/LPF writes, verified with a warning',
+        slot && slot.status === 'verified_with_warnings' && slot.diffs.length === 0
+        && slot.warnings.some((w) => /Cab level and filters were unread/.test(w))
+        && JSON.stringify(cabWrites) === '[["slot",1]]' && toneAsked.join() === 'false' && env.savedSlots.length === 1,
+        { slot, cabWrites, toneAsked, res: slot ? undefined : res });
     }
 
     // 4. Storage layer: restore-journal identity protection + verified local IR lookup/read

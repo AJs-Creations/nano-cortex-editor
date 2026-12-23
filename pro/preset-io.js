@@ -164,6 +164,8 @@
   // ------------------------------------------------------------------ 1. export (serialize current preset)
   // Builds a valid nano-preset JSON string from the current editor/pedal state and validates it with `checker`.
   // Refuses lossy export when required gate, cab tone, or tempo values are unknown rather than inventing defaults.
+  // A cab tone the pedal doesn't report (cab bypassed; in a backup also a cab played straight from the library) is
+  // marked `x-toneUnread: true`, as the native edition does: placeholders without raw, which import and restore skip.
   function serializePreset({
     formatVersion,
     state,
@@ -285,26 +287,37 @@
     if (!toneKnown('level') || !Number.isFinite(Number(state.cabIR && state.cabIR.levelDb))) missingCab.push('level');
     if (!toneKnown('highPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.highPassHz))) missingCab.push('high pass');
     if (!toneKnown('lowPass') || !Number.isFinite(Number(state.cabIR && state.cabIR.lowPassHz))) missingCab.push('low pass');
-    let cabLevelDbVal = Number(state.cabIR && state.cabIR.levelDb);
-    let cabHighPassVal = Number(state.cabIR && state.cabIR.highPassHz);
-    let cabLowPassVal = Number(state.cabIR && state.cabIR.lowPassHz);
-    if (missingCab.length) {
-      if (backupMode && (!cabOn || cabFromLib)) {
-        if (!Number.isFinite(cabLevelDbVal)) cabLevelDbVal = 0;
-        if (!Number.isFinite(cabHighPassVal)) cabHighPassVal = 80;
-        if (!Number.isFinite(cabLowPassVal)) cabLowPassVal = 9000;
-        notices.push('Cab level/filters are not reported by the pedal when the cab is ' + (!cabOn ? 'bypassed' : 'played straight from the library') + '; default values were recorded.');
+    const cabToneUnread = missingCab.length > 0;
+    if (cabToneUnread) {
+      if (!cabOn || (backupMode && cabFromLib)) {
+        // `state.cabIR` still holds the last cab's numbers here: never write them.
+        notices.push('Cab level and filters are not reported by the pedal when the cab is ' + (!cabOn ? 'bypassed' : 'played straight from the library') + '; they were marked unread, so importing keeps the pedal’s own values.');
       } else {
         return {
           ok: false,
           error: 'Cannot export: cab ' + missingCab.join(', ') + (missingCab.length === 1 ? ' is' : ' are')
-            + ' not known from the pedal yet (the pedal does not report them while a cab is bypassed or loaded straight from the library). Refresh or set those values before exporting.',
+            + ' not known from the pedal yet (the pedal does not report them while a cab is loaded straight from the library). Refresh or set those values before exporting.',
         };
       }
     }
-    const lvlRaw = raw01(cabLevelDbToRaw(cabLevelDbVal));
-    const hpRaw = raw01(cabFilterHzToRaw(cabHighPassVal, 20, 800));
-    const lpRaw = raw01(cabFilterHzToRaw(cabLowPassVal, 1000, 20000));
+    let cabToneOut;
+    if (cabToneUnread) {
+      cabToneOut = {
+        level: { value: 0, unit: 'dB' },
+        highPass: { value: 20, unit: 'Hz' },
+        lowPass: { value: 20000, unit: 'Hz' },
+        'x-toneUnread': true,
+      };
+    } else {
+      const lvlRaw = raw01(cabLevelDbToRaw(Number(state.cabIR.levelDb)));
+      const hpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.highPassHz), 20, 800));
+      const lpRaw = raw01(cabFilterHzToRaw(Number(state.cabIR.lowPassHz), 1000, 20000));
+      cabToneOut = {
+        level: { value: clamp(roundStep(cabLevelRawToDb(lvlRaw), 0.1), -96, 12), unit: 'dB', raw: lvlRaw },
+        highPass: { value: clamp(Math.round(cabFilterRawToHz(hpRaw, 20, 800)), 20, 800), unit: 'Hz', raw: hpRaw },
+        lowPass: { value: clamp(Math.round(cabFilterRawToHz(lpRaw, 1000, 20000)), 1000, 20000), unit: 'Hz', raw: lpRaw },
+      };
+    }
     const cab = {
       on: cabOn,
       source: cabSource,
@@ -314,9 +327,7 @@
       fromLibrary: cabFromLib,
       mic: micName,
       position: micPos,
-      level: { value: clamp(roundStep(cabLevelRawToDb(lvlRaw), 0.1), -96, 12), unit: 'dB', raw: lvlRaw },
-      highPass: { value: clamp(Math.round(cabFilterRawToHz(hpRaw, 20, 800)), 20, 800), unit: 'Hz', raw: hpRaw },
-      lowPass: { value: clamp(Math.round(cabFilterRawToHz(lpRaw, 1000, 20000)), 1000, 20000), unit: 'Hz', raw: lpRaw },
+      ...cabToneOut,
     };
 
     // Effects (pre1..post3) — never query off effects; never silently drop undecodable effects or mislabel active unread FX as off.
@@ -568,16 +579,27 @@
     };
   }
 
-  function resolveCab({ cab, pedal }) {
+  // The file doesn't know the cab's level and filters: marked `x-toneUnread` (its values are placeholders), or not there.
+  function cabToneIsUnread(cab) {
+    const has = (c) => Boolean(c && ((c.raw !== undefined && c.raw !== null) || (c.value !== undefined && c.value !== null)));
+    return !cab || cab['x-toneUnread'] === true || !has(cab.level) || !has(cab.highPass) || !has(cab.lowPass);
+  }
+
+  function cabToneFrom(cab) {
+    if (cabToneIsUnread(cab)) return null;
     const levelRaw = cab.level.raw !== undefined ? clamp01(cab.level.raw) : cabLevelDbToRaw(cab.level.value);
     const hpRaw = cab.highPass.raw !== undefined ? clamp01(cab.highPass.raw) : cabFilterHzToRaw(cab.highPass.value, 20, 800);
     const lpRaw = cab.lowPass.raw !== undefined ? clamp01(cab.lowPass.raw) : cabFilterHzToRaw(cab.lowPass.value, 1000, 20000);
-    const tone = {
+    return {
       levelDb: clamp(cabLevelRawToDb(levelRaw), -96, 12),
       highPassHz: clamp(Math.round(cabFilterRawToHz(hpRaw, 20, 800)), 20, 800),
       lowPassHz: clamp(Math.round(cabFilterRawToHz(lpRaw, 1000, 20000)), 1000, 20000),
       levelRaw, hpRaw, lpRaw,
     };
+  }
+
+  function resolveCab({ cab, pedal }) {
+    const tone = cabToneFrom(cab);   // null: unread, so no level or filter write goes out and none is compared
     const wantOn = Boolean(cab.on);
     const wantName = cab.name ? String(cab.name).trim() : '';
 
@@ -687,6 +709,7 @@
     const capture = resolveCapture({ capture: preset.capture, pedal });
     const cab = resolveCab({ cab: preset.cab, pedal });
     if (capture.action === 'bypass-missing') warnings.push(capture.message + ' Capture will be switched off.');
+    if (!cab.tone) skipped.push('Cab level and filters were unread in the file, so the pedal’s own values were kept.');
     if (cab.action === 'bypass-missing') warnings.push(cab.message + ' Cab / IR will be switched off.');
     if (cab.micWarning) warnings.push(cab.micWarning);
     if (cab.micChange && cab.micChange.sharedSlotWarning) warnings.push(cab.micChange.sharedSlotWarning);
@@ -844,6 +867,9 @@
     let appliedCabMic = false;
     let cabSlotSucceeded = false;
     const persistentChanges = [];
+    const addCabToneStep = () => {   // unread in the file: nothing to send (planImport lists it as skipped)
+      if (plan.cab.tone) addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+    };
 
     const runCabSlotAndOptionalMic = async ({ bypassAfter }) => {
       const slotOk = await env.setCabSlot(plan.cab.slot);
@@ -888,7 +914,7 @@
 
       if (bypassAfter) {
         // Apply tone and ALWAYS restore the intended bypassed state even if the mic write failed.
-        const toneOk = await env.setCabTone(plan.cab.tone);
+        const toneOk = plan.cab.tone ? await env.setCabTone(plan.cab.tone) : true;
         if (env.isLocked()) return false;
         const offOk = await env.setCabSlot(0);
         if (env.isLocked()) return false;
@@ -900,18 +926,18 @@
     if (plan.cab.action === 'bypass') {
       appliedCab = true;
       addStep('Cab / IR off', () => env.setCabSlot(0));
-      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+      addCabToneStep();
     } else if (plan.cab.action === 'select-slot') {
       appliedCab = true;
       addStep('Cab slot ' + plan.cab.slot + ' (“' + plan.cab.name + '”)', () => runCabSlotAndOptionalMic({ bypassAfter: false }));
-      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+      addCabToneStep();
     } else if (plan.cab.action === 'select-then-bypass') {
       appliedCab = true;
       addStep('Cab slot ' + plan.cab.slot + ' (“' + plan.cab.name + '”) then off', () => runCabSlotAndOptionalMic({ bypassAfter: true }));
     } else if (plan.cab.action === 'bypass-missing') {
       appliedCab = true;
       addStep('Cab / IR off (missing bypassed “' + plan.cab.name + '”)', () => env.setCabSlot(0));
-      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+      addCabToneStep();
       skipped.push(plan.cab.message + ' Cab / IR was switched off.');
     } else if (plan.cab.action === 'missing') {
       if (missingCab === 'bypass') {
@@ -921,7 +947,7 @@
       } else {
         skipped.push('Cab / IR “' + plan.cab.name + '” is not on this pedal; kept the current cab.');
       }
-      addStep('Cab level & filters', () => env.setCabTone(plan.cab.tone));
+      addCabToneStep();
     }
 
     // All 5 FX slots — INCLUDING switched-off blocks (never querying off effects!)
@@ -1042,7 +1068,7 @@
     const expectOnFxSlots = SLOTS.filter((s) => plan.effects[s] && plan.effects[s].action === 'apply' && plan.effects[s].on && !plan.effects[s].unread);
     const rb = await env.readBack({
       expression: Boolean(applyExpression && plan.expression && plan.expression.action === 'apply'),
-      expectCabTone: Boolean(appliedCab && plan.cab.on && cabSlotSucceeded),
+      expectCabTone: Boolean(appliedCab && plan.cab.on && cabSlotSucceeded && plan.cab.tone),
       expectOnFxSlots,
     });
     const lockAfterRead = env.isLocked();
@@ -1155,7 +1181,9 @@
         }
       }
     }
-    if (wantCabOn && !actual.cab.toneKnown) {
+    if (!plan.cab.tone) {
+      // Unread in the file: nothing was sent, so there is nothing to compare.
+    } else if (wantCabOn && !actual.cab.toneKnown) {
       diffs.push('Cab level and filters could not be verified (no fresh cab settings reply from the pedal).');
     } else if (actual.cab.toneKnown) {
       if (Math.abs((actual.cab.levelDb || 0) - plan.cab.tone.levelDb) > 0.35) {
