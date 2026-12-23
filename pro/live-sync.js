@@ -331,22 +331,31 @@
   };
 
   // Every preset change (29) is answered with type 30: field 4 = 1 means taken. Without it the pedal refused and stays on
-  // its preset, which a state read asked for after the refusal names. `presetChange` is the latest one selectPreset sent:
-  // answered (resolves true / false; never without an answer), result ('taken' | 'refused' | 'unanswered', always
-  // resolves), refused, why (resolves the text, once refused) and unsafe (then: unsaved edits, or that read failed).
-  // Type 30 names no preset, so answers go to changes in order: one without an answer after hooks.answerMs is retired,
-  // else it would take the next change's.
-  let presetChange = null, unansweredChanges = [];
+  // its preset. Type 30 names no preset, so only one change is out at a time: the next one is sent once the one before it
+  // has its answer, or has gone hooks.answerMs without (retired). selectPreset's promise carries its own `change`:
+  // answered (resolves true / false; never without an answer), result ('taken' | 'refused' | 'unanswered' | 'unsent',
+  // always resolves), refused, why (resolves the text, once refused) and unsafe (unsaved edits may be on the pedal: it
+  // said so while the change was out, or nothing confirms where it is). `presetChange` is the latest one sent.
+  let presetChange = null, unansweredChanges = [], turn = null;   // turn: the result of the last change asked for
   // Never reset: a run that switches presets compares them with what they were when it started.
-  let dirtyReports = 0, unsafeRefusals = 0;
+  let dirtyReports = 0, unsafeSwitches = 0;
   const noteDirty = () => { if (state.presetDirty) dirtyReports++; };
-  function expectAnswer(preset, from) {
-    const change = { preset, from, refused: false, unsafe: false, why: null, sent: null };
+  const markUnsafe = (change) => { if (!change.unsafe) { change.unsafe = true; unsafeSwitches++; } };
+  // Marks a change the pedal reported unsaved edits during: a later clean report does not undo it.
+  const checkDirty = (change) => { if (dirtyReports > change.dirtyBase) markUnsafe(change); };
+  function newChange(preset) {
+    const change = { preset, from: null, refused: false, unsafe: false, why: null, sent: null, dirtyBase: 0, timer: null };
     change.answered = new Promise((resolve) => { change.answer = resolve; });
     change.result = new Promise((resolve) => { change.settle = resolve; });
+    return change;
+  }
+  function expectAnswer(change, from) {
+    change.from = from;
+    change.dirtyBase = dirtyReports;
     change.timer = setTimeout(() => {
       unansweredChanges = unansweredChanges.filter((c) => c !== change);
-      log('Preset change to preset ' + preset + ': no answer (type 30) from the pedal');
+      log('Preset change to preset ' + change.preset + ': no answer (type 30) from the pedal');
+      markUnsafe(change);
       change.settle('unanswered');
     }, hooks.answerMs);
     unansweredChanges.push(change);
@@ -358,6 +367,7 @@
     clearTimeout(change.timer);
     change.refused = varintOr(f, 4, 0) !== 1;
     if (change.refused) change.why = whyRefused(change);
+    else checkDirty(change);
     change.answer(!change.refused);
     change.settle(change.refused ? 'refused' : 'taken');
   }
@@ -365,17 +375,20 @@
     for (const c of unansweredChanges) { clearTimeout(c.timer); c.settle('unanswered'); }
     unansweredChanges = [];
     presetChange = null;
+    turn = null;
   }
   async function whyRefused(change) {
     const link = lists.link, gone = () => !state.connected || lists.link !== link;
     // Only a read asked for now says where the pedal is and what it holds: not one already on its way, not the load's own.
     await new Promise((r) => setTimeout(r, 0));
     await change.sent;
-    await waitUntil(() => gone() || (!presetLoading() && state.stateMode === 'idle'), 6000);
-    const read = !gone() && await readCurrentState(6000) && !gone() && state.selectedPreset !== change.preset;
-    const on = read ? state.selectedPreset : 0;
-    change.unsafe = !read || Boolean(state.presetDirty);
-    if (change.unsafe) unsafeRefusals++;
+    // No other read may be out, or its answer would be taken for this one's.
+    const quiet = () => !presetLoading() && state.stateMode === 'idle' && (!fxReads.kinds.state.asked.length || fxReads.overdue('state'));
+    const serial = await waitUntil(() => gone() || quiet(), 6000);
+    const read = !gone() && await readCurrentState(6000) && !gone();
+    const on = read && state.selectedPreset !== change.preset ? state.selectedPreset : 0;
+    if (!serial || !on || on !== change.from || state.presetDirty) markUnsafe(change);
+    checkDirty(change);
     const text = 'The pedal refused to switch to preset ' + change.preset + (on ? '; it is on preset ' + on + '.' : '; the preset it is on could not be read.');
     log('Preset change refused (type 30 without field 4 = 1): requested preset ' + change.preset + ', pedal reports ' + (on ? 'preset ' + on : 'nothing yet'));
     if (state.connected && lists.link === link) hooks.presetRefused(text);
@@ -398,18 +411,29 @@
   }
 
   const coreSelectPreset = window.selectPreset;
-  window.selectPreset = function () {
+  window.selectPreset = function (preset) {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
     presetChange = null;
     if (!known) { hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
-    noteLoadStarted();   // the core begins the load only once the pedal has taken the write
-    selecting++;
-    expectAnswer(Number(arguments[0]), loadedPreset);
-    if (Number(arguments[0]) === state.selectedPreset) forgetFxValues();   // loaded again: what was read or edited is gone
-    const done = coreSelectPreset.apply(this, arguments);
-    presetChange.sent = Promise.resolve(done).catch(() => {});
-    loadedPreset = state.selectedPreset;   // the core has set it by now
-    return Promise.resolve(done).finally(() => { selecting--; });
+    const self = this, args = arguments, link = lists.link, change = newChange(Number(preset)), before = turn;
+    const mine = turn = change.result;
+    mine.then(() => { if (turn === mine) turn = null; });
+    const send = () => {
+      noteLoadStarted();   // the core begins the load only once the pedal has taken the write
+      selecting++;
+      expectAnswer(change, loadedPreset);
+      if (change.preset === state.selectedPreset) forgetFxValues();   // loaded again: what was read or edited is gone
+      const done = coreSelectPreset.apply(self, args);
+      change.sent = Promise.resolve(done).catch(() => {});
+      loadedPreset = state.selectedPreset;   // the core has set it by now
+      return Promise.resolve(done).finally(() => { selecting--; });
+    };
+    const call = !before ? send() : before.then(() => {
+      if (state.connected && lists.link === link && known) return send();
+      change.settle('unsent');
+    });
+    call.change = change;
+    return call;
   };
 
   // ------------------------------------------------------------------ state reads
@@ -808,7 +832,8 @@
     saveFor, loadStarts, get readLate() { return readLate; },
     get presetChange() { return presetChange; },
     get dirtyReports() { return dirtyReports; },       // times the pedal said the preset has unsaved changes
-    get unsafeRefusals() { return unsafeRefusals; },   // refused changes that left unsaved edits, or an unconfirmed preset
+    get unsafeSwitches() { return unsafeSwitches; },   // changes that may have left unsaved edits, or an unconfirmed preset
+    checkDirty,
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,

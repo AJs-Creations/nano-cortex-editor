@@ -489,30 +489,30 @@
   // True from the first sign of unsaved edits after this call on, whatever a later read says: for runs that switch presets.
   // reports: false for a run that edits presets itself (a restore), where the pedal's mark is its own until the save.
   function unsavedLatch({ reports = true } = {}) {
-    const marks = NanoLive.dirtyReports, refusals = NanoLive.unsafeRefusals;
+    const marks = NanoLive.dirtyReports, switches = NanoLive.unsafeSwitches;
     let seen = false;
-    return () => seen || (seen = Boolean(isDirtyNow()) || NanoLive.unsafeRefusals > refusals || (reports && NanoLive.dirtyReports > marks));
+    return () => seen || (seen = Boolean(isDirtyNow()) || NanoLive.unsafeSwitches > switches || (reports && NanoLive.dirtyReports > marks));
   }
-  // Loads preset n for a caller that goes on with it. { refused: text, dirty } once the pedal has refused the change; else { ok },
-  // whether its state came within timeoutMs (demo mode: true, the caller fills the preset in with demo.load).
+  // Sends a preset change and waits for its own answer: 'taken' | 'refused' | 'unanswered' | 'unsent'.
+  async function switchResult(call) {
+    await call;
+    return call.change ? call.change.result : 'unsent';
+  }
+  // Loads preset n for a caller that goes on with it. { refused: text } once the pedal has refused the change,
+  // { unconfirmed: true } without an answer; else { ok }, whether its state came within timeoutMs (demo mode: true, the
+  // caller fills the preset in with demo.load). dirty: unsaved edits may be on the pedal, so nothing may follow.
   async function changePreset(n, timeoutMs) {
     const settled = ui.demo ? null : waitForPresetState(n, timeoutMs);
-    await selectPreset(n);
-    const change = NanoLive.presetChange;
-    const taken = change ? change.answered : new Promise(() => {});
-    let ok = true;   // demo mode: there is no state to wait for, only the answer
-    if (ui.demo) await Promise.race([taken, new Promise((r) => setTimeout(r, 1000))]);
-    else ok = await Promise.race([settled, taken.then((t) => (t ? settled : false))]);
-    if (!change || !change.refused) return { ok };
-    const refused = await change.why;
-    return { ok: false, refused, dirty: change.unsafe };
-  }
-  // True when the pedal refused the change just sent. No answer within the wait counts as taken: the state read tells.
-  async function presetChangeRefused() {
-    const change = NanoLive.presetChange;
-    if (!change) return false;
-    await Promise.race([change.answered, new Promise((r) => setTimeout(r, 1500))]);
-    return change.refused;
+    const call = selectPreset(n), change = call.change;
+    const result = await switchResult(call);
+    if (result === 'refused') {
+      const refused = await change.why;
+      return { ok: false, refused, dirty: change.unsafe };
+    }
+    if (result !== 'taken') return { ok: false, unconfirmed: true, dirty: true };
+    const ok = ui.demo || await settled;
+    NanoLive.checkDirty(change);
+    return { ok, dirty: change.unsafe };
   }
   function presetUnreadRefuses() {
     if (!state.connected || NanoLive.presetSettled()) return false;
@@ -692,8 +692,13 @@
     const n = state.selectedPreset;
     ui.lastAction = 'Discarding edits\u2026'; renderStatus();
     state.exp.loaded = false;   // the pedal reloads the saved set too; read it again
-    await selectPreset(n);
-    if (await presetChangeRefused()) { ui.lastAction = ''; render(); return false; }
+    const call = selectPreset(n), result = await switchResult(call);
+    if (result !== 'taken') {   // (a refusal says so itself)
+      ui.lastAction = '';
+      if (call.change && result !== 'refused') toast('The pedal did not confirm reloading preset ' + n + ', so the edits may still be there.');
+      render();
+      return false;
+    }
     if (ui.demo) demo.load(n);
     ui.lastAction = '';
     toast('Edits discarded; preset ' + n + ' reloaded');
@@ -793,9 +798,10 @@
     const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
       : !covers() ? 'What changed after that may not be in it, so the editor stays on preset ' + sound.n + '.' : '';
     if (stay) { toast(told + '. ' + stay); render(); return ''; }
-    await selectPreset(n);
+    const call = selectPreset(n);
+    await call;
     if (ui.demo) demo.load(n);
-    toast(told);
+    toast(await switchResult(call) === 'taken' ? told : told + '. The pedal did not confirm switching to it.');
     render();
     scrollPresetIntoView();
     return '';
@@ -827,7 +833,13 @@
     if (ui.demo) demo.erase(n);
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
-    if (n === state.selectedPreset) { state.exp.loaded = false; await selectPreset(n); if (ui.demo) demo.load(n); }
+    if (n === state.selectedPreset) {
+      state.exp.loaded = false;
+      const call = selectPreset(n);
+      await call;
+      if (ui.demo) demo.load(n);
+      if (await switchResult(call) !== 'taken') toast('Preset ' + n + ' deleted, but the pedal did not confirm reloading it.');
+    }
     render();
   }
   // The pedal is about to drop the sound on screen without a preset change (its preset is deleted, or its edits go with a
@@ -2786,7 +2798,7 @@
 
   async function switchForScan(n) {
     const change = await changePreset(n, 4000);
-    if (change.refused) return false;
+    if (change.refused || change.unconfirmed) return false;
     if (ui.demo) { demo.load(n); await new Promise(r => setTimeout(r, 40)); return true; }
     return change.ok;
   }
@@ -2927,14 +2939,14 @@
     if (!(await stopAnyAudition('the preset switch'))) { ui.sideSig = ''; render(); return; }
     if (dirty && movedAway(sound, undone) || !covered()) return;
     if (await otherPreset(seen, undone, () => pick !== picks)) return;
-    await selectPreset(n);
-    const change = NanoLive.presetChange;
+    const call = selectPreset(n);
+    await call;
     if (ui.demo) demo.load(n);
     render();
     scrollPresetIntoView();
-    if (!change) return;
-    const result = await change.result;   // 'taken' | 'refused' | 'unanswered'
-    if (result === 'refused') await change.why;
+    if (!call.change) return;
+    const result = await switchResult(call);
+    if (result === 'refused') await call.change.why;
     return result;
   }
   const goToPresetSoon = debounce(goToPreset, 220);
@@ -4616,8 +4628,8 @@
     const before = NanoLive.stateReads;
     state.exp.loaded = false;
     const reloading = selectPreset(current), reloaded = { ...sound, token: NanoLive.presetToken() };
-    await reloading;
-    if (await presetChangeRefused()) return false;
+    const result = await switchResult(reloading);
+    if (result !== 'taken') { if (result !== 'refused') toast('The pedal did not confirm reloading the saved preset.'); return false; }
     if (ui.demo) demo.load(current);
     if (!(await waitUntil(() => !state.protocol.presetLoad && NanoLive.stateReads > before, 7000))) {
       toast('The pedal did not confirm reloading the saved preset.');
@@ -4857,7 +4869,7 @@
             { label: 'Export preset\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doExportPreset() },
             { label: 'Import preset here\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doImportPreset() },
           ] : []),
-          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { if (i !== state.selectedPreset) await goToPreset(i, seen); if (state.selectedPreset === i) doRename(); } },
+          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { const r = i !== state.selectedPreset ? await goToPreset(i, seen) : undefined; if ((!r || r === 'taken') && state.selectedPreset === i) doRename(); } },
           '-',
           { label: empty ? 'Save current sound here\u2026' : 'Save current sound over this preset\u2026', disabled: !state.connected || i === state.selectedPreset, action: () => doSaveAs(i) },
           '-',
@@ -8647,6 +8659,7 @@
           const change = await changePreset(n, timeoutMs);
           if (!here()) return { ok: false, error: 'Pedal disconnected.' };
           if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };   // asked again it says the same
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
           if (ui.demo) {
             demo.load(n);
             NanoLive.presetKnown();
@@ -9633,6 +9646,7 @@
           const change = await changePreset(n, timeoutMs);
           if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
           if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
           if (ui.demo) {
             demo.load(n);
             NanoLive.presetKnown();
@@ -9800,6 +9814,7 @@
         const change = await changePreset(n, timeoutMs);
         if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
         if (change.refused) return { ok: false, refused: true, dirty: change.dirty, actual: null, error: change.refused };
+        if (change.dirty) return { ok: false, unconfirmed: true, dirty: true, actual: null, error: 'The pedal did not confirm a clean reload of Preset ' + n + '.' };
         if (ui.demo) {
           demo.load(n);
           NanoLive.presetKnown();
@@ -10848,7 +10863,10 @@
           // Test hook: the pedal holds unsaved edits then, and a later report already says it does not.
           if (hooks.dirtyOnRefuse) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
         } else if ((hooks.dropPresetAnswer || []).includes(v(4) + 1)) { refused = null;   // test hook: taken, but the answer gets lost
-        } else { refused = null; reply(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
+        } else { refused = null;
+          // Test hook hooks.dirtyOnSwitch [n, …]: unsaved edits are reported while the change is out, then "clean" again.
+          if ((hooks.dirtyOnSwitch || []).includes(v(4) + 1)) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
+          reply(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
       }
       else if (type === 3) {
         const f = framePayloadFields(bytes);

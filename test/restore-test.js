@@ -1349,6 +1349,14 @@ async function run() {
       check('a refused read-back is not followed by applying and saving that preset again',
         !rb.res.ok && rb.env.savedSlots.filter((s) => Number(s && s.slot !== undefined ? s.slot : s) === 2).length === 1 && rb.calls.applies === 2,
         { state: rb.res.state, saved: rb.env.savedSlots, applies: rb.calls.applies });
+
+      for (const [answer, what] of [[{ ok: false, actual: null, error: 'Could not read back.' }, 'a read-back that never came'], [{ ok: false, unconfirmed: true, actual: null, error: 'Not confirmed.' }, 'an unanswered reload']]) {
+        const u = await run1((env) => {
+          const read = env.reloadAndReadBackPreset;
+          env.reloadAndReadBackPreset = async (n, o) => { const r = await read.call(env, n, o); return n === 2 ? answer : r; };
+        });
+        check(what + ' is not followed by applying and saving that preset again', !u.res.ok && u.calls.applies === 2, { state: u.res.state, applies: u.calls.applies });
+      }
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

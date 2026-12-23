@@ -2289,8 +2289,8 @@
                 diffs: [(rb && rb.error) || ('Could not read back Preset ' + slotNum + ' after saving.')],
                 error: null,
               };
-              if (attempt === 0) continue;
-              break;
+              if (dirtyLatched) { pauseState = 'dirty'; pauseReason = (rb && rb.error) || 'The reload was not confirmed.'; }
+              break;   // an unconfirmed reload is not followed by applying and saving again
             }
 
             const cmp = compareRestoredPreset({

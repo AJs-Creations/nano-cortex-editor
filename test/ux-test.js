@@ -6936,6 +6936,31 @@ async function run() {
         await js(`__demo.hooks.refusePreset = [${other[1]}]; 0`);
         const next = await js(`(async () => { await selectPreset(${other[1]}); const c = NanoLive.presetChange; const r = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('none'), 2000))]); if (c.refused) await c.why; return { r, refused: c.refused }; })()`);
         check('… and the next change gets its own answer', next.r === 'refused' && next.refused === true, JSON.stringify(next));
+        // Back to back, without waiting: the second change is held until the first is retired, and gets its own refusal.
+        await js(`__demo.hooks.dropPresetAnswer = [${other[0]}]; __demo.hooks.refusePreset = [${other[1]}]; NanoLive.hooks.answerMs = 600; 0`);
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+        const m0 = await mark();
+        const both = await js(`(async () => {
+          const p1 = selectPreset(${other[0]}), c1 = p1.change || NanoLive.presetChange;
+          const p2 = selectPreset(${other[1]}), c2 = p2.change || NanoLive.presetChange;
+          const out = () => new Promise((x) => setTimeout(() => x('none'), 4000));
+          const r = [await Promise.race([c1.result, out()]), await Promise.race([c2.result, out()])];
+          if (c2.refused) await c2.why;
+          return r;
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a lost answer does not take the next refusal: one change is out at a time', both.join() === 'unanswered,refused' && sent.length === 2, JSON.stringify([both, sent.length]));
+        await js(`__demo.hooks.refusePreset = null; __demo.hooks.dropPresetAnswer = null; 0`);
+        await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+        // The same preset again (discard): the state read names it anyway, so only the answer counts.
+        await js(`__demo.hooks.dropPresetAnswer = [${here}]; 0`);
+        const discarded = await mc.call('discard_edits');
+        check('discard does not report success for a reload the pedal never answered', discarded.isError === true && /not discarded for sure/.test(discarded.text), JSON.stringify(discarded.text));
+        await js(`__demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = [${here}]; 0`);
+        const refusedDiscard = await mc.call('discard_edits');
+        check('… nor for a refused one', refusedDiscard.isError === true, JSON.stringify(refusedDiscard.text));
         await js(`NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = null; 0`);
         await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
         await settle();
@@ -8318,6 +8343,14 @@ async function run() {
       check('… and the slot usage scan stops there instead of switching back', /^TX Preset change 8:/.test(scanned.at(-1) || ''), JSON.stringify(scanned.slice(-3)));
       await js('__demo.hooks.refusePreset = null; __demo.hooks.dirtyOnRefuse = false; 0');
 
+      await js(`selectPreset(2).then(() => NanoLive.presetChange.result).then(() => { __demo.load(2); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await js('NanoLive.hooks.answerMs = 300; __demo.hooks.dropPresetAnswer = [8]; 0');
+      const lostRun = await backup(null);
+      check('a switch the pedal never answers stops the backup unconfirmed: nothing more switched, Mute stays ON',
+        lostRun.res.state !== 'DONE' && lostRun.after.muted === true && /^TX Preset change 8:/.test(lostRun.tx.at(-1) || ''),
+        JSON.stringify([lostRun.res.state, lostRun.after, lostRun.tx.slice(-2).map((x) => x.slice(0, 30))]));
+      await js('NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; 0');
+
       await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
       await settle();
       // Each of the runs that kept Mute on left its own recovery marker: dismiss them all.
@@ -9089,6 +9122,25 @@ async function run() {
         misRes && misRes.state === 'PARTIAL' && s2 && s2.status === 'mismatch' && s2.retries === 1
         && Array.isArray(s2.diffs) && s2.diffs.some((d) => /Amp gain raw/i.test(d)),
         JSON.stringify({ state: misRes && misRes.state, s2 }));
+    }
+
+    // D3b. Unsaved edits reported around a switch, then "clean" again: the restore still switches and unmutes nothing more.
+    for (const [hooks, what] of [['__demo.hooks.refusePreset = [4]; __demo.hooks.dirtyOnRefuse = true', 'a refused switch'], ['__demo.hooks.dirtyOnSwitch = [4]', 'a taken switch']]) {
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); ' + hooks + '; 0');
+      await settle();
+      const from = await mark();
+      const res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [4, 5] }, { skipReportModal: true })`);
+      const sw = (await txSince(from)).filter((x) => /^TX Preset change/.test(x)).map((x) => x.split(':')[0].slice(17));
+      const muted = await js('__devDemo.store.muteOutput');
+      await js('delete __demo.hooks.refusePreset; delete __demo.hooks.dirtyOnRefuse; delete __demo.hooks.dirtyOnSwitch; 0');
+      check('Phase D3b: dirty then clean during ' + what + ' pauses the restore: no other preset, no return home, Mute stays ON',
+        res && res.pauseState === 'dirty' && sw.join() === '4' && muted === true,
+        JSON.stringify({ state: res && res.state, pauseState: res && res.pauseState, sw, muted }));
+      const j = (await agentT.library.restoreJournalGet()).journal;
+      if (j) await agentT.library.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+      await js(`selectPreset(2).then(() => NanoLive.presetChange.result).then(() => { __demo.load(2); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await settle();
     }
 
     // D4. Settings unmute blocked during restore & immediately aborts restore with ZERO Mute OFF writes!

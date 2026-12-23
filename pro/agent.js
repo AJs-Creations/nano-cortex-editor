@@ -683,7 +683,7 @@
     async discard_edits() {
       const n = state.selectedPreset;
       if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
-      if (!(await U.discardNow())) refuseWith('The pedal did not confirm stopping the preview, so the edits were kept.');
+      if (!(await U.discardNow())) refuseWith('The edits were not discarded for sure: the pedal did not confirm stopping the preview or reloading the preset.');
       // Answer once the editor no longer counts the edits (the pedal's report comes back after the reload): a
       // select_preset right after this would be refused otherwise (hardware session 2026-11-24).
       await waitUntil(() => !U.isDirtyNow(), 3000);
