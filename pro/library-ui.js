@@ -1612,6 +1612,10 @@
       void refreshAll({ keepSelection: true });
     }
   });
+  // A backup that ends while the Library is open (opening it reads the list anyway).
+  window.addEventListener('nano-backup-ended', () => {
+    if (U.getViewTab() === 'library') void refreshAll({ keepSelection: true });
+  });
 
   // Settings → General → Local Library Folder
   U.addGeneralRows(() => {

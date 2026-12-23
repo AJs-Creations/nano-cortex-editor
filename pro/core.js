@@ -2439,9 +2439,20 @@ function parseCaptureRecord(payload) {
 
 const EMPTY_PRESET_RECORD = '0A 00 22 04 0A 00 12 00';
 
+function isEmptyPresetRecord(payload) {
+      if (hex(payload.slice(0, 8)) !== EMPTY_PRESET_RECORD) return false;
+      let i = 8;
+      while (i < payload.length) {
+        const size = [0x3A, 0x42, 0x4A, 0x52].includes(payload[i]) && readVarint(payload, i + 1);
+        if (!size) return false;
+        i = size.next + size.value;
+      }
+      return i === payload.length;
+    }
+
 function parsePresetRecord(payload) {
       const fields = parseProtoFields(payload), name = firstString(fields, 1);
-      return { name: name.length > 120 ? '' : name, empty: hex(payload) === EMPTY_PRESET_RECORD, captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
+      return { name: name.length > 120 ? '' : name, empty: isEmptyPresetRecord(payload), captureName: firstString(fields, 7), captureID: firstString(fields, 8), irShortName: firstString(fields, 9), irFullName: firstString(fields, 10) };
     }
 
 function parseIRRecord(payload) {

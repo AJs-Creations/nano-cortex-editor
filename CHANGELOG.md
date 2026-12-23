@@ -12,6 +12,8 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 
 - **Presets on footswitch IIA or IIB load again:** NanOS 2.3.0 refused the change the editor sent for them and stayed where it was. If the pedal refuses a preset change now, the editor says so at once, and backup and restore report it instead of waiting for an answer that never comes. If that leaves unsaved edits on the pedal, backup, restore and the slot usage scan stop switching presets and leave Mute Guitar Output on, so nothing is lost.
 - **Effect values are exported exactly:** preset files and backups hold the pedal's own effect values for everything you have not changed (a delay's Sync Note could come out one step off), and importing or restoring a file writes the values it holds.
+- **Deleted presets count as empty:** NanOS 2.3.0 keeps the old capture and cab names in the list entry of a preset you delete, so the editor went on treating it as in use: it wasn't offered as free, backups included it, and restore reported that deleting it had failed.
+- **The Library lists a new backup at once:** with the Library open, a backup that finished only appeared after you left the Library and came back.
 
 ## 1.3.1 — December 2026
 
