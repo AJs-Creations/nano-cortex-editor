@@ -194,7 +194,7 @@
     const notices = [];
     const allowPartialEff = Boolean(allowPartial || backupMode);
     const { byName } = indexEffects(effects);
-    const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0-draft.1';
+    const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0';
 
     // Name: never treat a preset named "Empty" as blank; fall back to "Preset N" only when empty/missing.
     let rawName = (!presetEmpty && presetName && String(presetName).trim()) ? String(presetName).trim() : ('Preset ' + (presetNumber || 1));

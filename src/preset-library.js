@@ -1050,6 +1050,13 @@ function createPresetLibrary({
     return null;
   }
 
+  // Every file written says the current format version, whatever 1.x or draft it was read from (FORMAT.md, "Versions").
+  // Only a version the check accepts is replaced: any other stays, so the check refuses it.
+  function asCurrentVersion(doc) {
+    if (doc && NanoPresetFormat.readsVersion(doc.formatVersion)) doc.formatVersion = NanoPresetFormat.VERSION;
+    return doc;
+  }
+
   function validatePresetSafety(bytes) {
     const checked = getChecker().check(bytes);
     if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
@@ -1255,7 +1262,7 @@ function createPresetLibrary({
           return { ok: false, error: 'backup must be a nano-backup JSON object.' };
         }
 
-        const json = JSON.stringify(doc, null, 2) + '\n';
+        const json = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
         const buf = Buffer.from(json, 'utf8');
         const safe = validateBackupSafety(buf);
         if (!safe.ok) return safe;
@@ -2329,7 +2336,7 @@ function createPresetLibrary({
     if (notes === undefined) return { ok: false, error: 'notes must be text of at most 2000 characters.' };
     const favorite = Boolean(arg.favorite);
 
-    const json = JSON.stringify(doc, null, 2) + '\n';
+    const json = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
     const buf = Buffer.from(json, 'utf8');
     if (buf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
 
@@ -2645,7 +2652,7 @@ function createPresetLibrary({
       const safe = validatePresetSafety(rd.bytes);
       if (!safe.ok) return safe;
 
-      const copyDoc = structuredClone(safe.checked.data);
+      const copyDoc = asCurrentVersion(structuredClone(safe.checked.data));
       const baseName = String(copyDoc.preset.name || 'Preset').trim();
       const suffix = ' Copy';
       const trimmedBase = trimUtf8Bytes(baseName, 64 - Buffer.byteLength(suffix, 'utf8')).trim() || 'Preset';
@@ -2988,7 +2995,7 @@ function createPresetLibrary({
           delete doc.preset.cab.wav;
         }
 
-        const cleanJson = JSON.stringify(doc, null, 2) + '\n';
+        const cleanJson = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
         const cleanBuf = Buffer.from(cleanJson, 'utf8');
         if (cleanBuf.length > MAX_PRESET_BYTES) {
           rejectedCount++;
@@ -3067,7 +3074,7 @@ function createPresetLibrary({
     const origin = backupDoc && backupDoc.origin && typeof backupDoc.origin === 'object' ? backupDoc.origin : {};
     return {
       format: 'nano-preset',
-      formatVersion: backupDoc.formatVersion || NanoPresetFormat.VERSION,
+      formatVersion: NanoPresetFormat.VERSION,
       origin: {
         app: origin.app || 'Nano Cortex Editor',
         appVersion: origin.appVersion !== undefined ? origin.appVersion : null,
@@ -3096,7 +3103,7 @@ function createPresetLibrary({
       return { ok: false, error: 'backup must be a nano-backup JSON object.' };
     }
 
-    const buf = Buffer.from(JSON.stringify(doc, null, 2) + '\n', 'utf8');
+    const buf = Buffer.from(JSON.stringify(asCurrentVersion(doc), null, 2) + '\n', 'utf8');
     const safe = validateBackupSafety(buf);
     if (!safe.ok) return safe;
     const validDoc = safe.checked.data;
@@ -3292,7 +3299,7 @@ function createPresetLibrary({
         irWavFile = 'irs/' + chosenName;
       }
 
-      const json = JSON.stringify(doc, null, 2) + '\n';
+      const json = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
       const outBuf = Buffer.from(json, 'utf8');
       if (outBuf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The exported preset exceeds the 256 KB limit.' };
       const recheck = getChecker().check(outBuf);
@@ -3330,7 +3337,7 @@ function createPresetLibrary({
     if (manifestErr) return manifestErr;
     const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
     if (pathErr) return { ok: false, error: pathErr };
-    const buf = Buffer.from(JSON.stringify(got.backup, null, 2) + '\n', 'utf8');
+    const buf = Buffer.from(JSON.stringify(asCurrentVersion(structuredClone(got.backup)), null, 2) + '\n', 'utf8');
     if (buf.length > MAX_BACKUP_BYTES) return { ok: false, error: 'The backup JSON exceeds the 4 MB limit.' };
     try { await fs.promises.mkdir(path.dirname(targetPath), { recursive: true }); }
     catch (err) { return { ok: false, error: 'Could not create target folder: ' + err.message }; }

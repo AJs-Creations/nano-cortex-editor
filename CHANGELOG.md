@@ -7,6 +7,7 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 ### Added
 
 - **Single-preset JSON export and import (`nano-preset`):** export the current preset to a `.nano-preset.json` file (referencing captures and cabs with factory microphone and position, never capture audio) and import a preset file as unsaved live edits (never auto-saving). Validates strictly against the shared `format/` schema, applies switched-off blocks without ever querying their values on the pedal, stops safely if the pedal switches presets or disconnects mid-import, warns without substituting when a referenced capture or cab is missing, and reads back the result to report any differences.
+- **The preset and backup file format is final (`1.0`):** everything the editor writes now says version `1.0`. Backups and library presets made with earlier builds (`1.0-draft.1`) still open and restore as before, and are left as they are. Files from a later `1.x` open with a warning.
 
 ### Fixed
 

@@ -885,7 +885,7 @@ async function run() {
         && indexJson.entries[s1.id].folder === 'Live Set'
         && indexJson.entries[s1.id].notes === 'Bridge pickup, roll tone back slightly'
         && !('tags' in savedFileRaw) && !('folder' in savedFileRaw) && !('favorite' in savedFileRaw) && !('notes' in savedFileRaw)
-        && savedFileRaw.formatVersion === '1.0-draft.1');
+        && savedFileRaw.formatVersion === '1.0');
 
       // Save strips cab.wav and rejects capture payloads / serials / oversized / invalid
       const cloudPreset = JSON.parse(fs.readFileSync(path.join(formatDir, 'examples', 'cloud-references.nano-preset.json'), 'utf8'));
@@ -894,7 +894,7 @@ async function run() {
       const rejCap = await lib.save({ preset: withCaptureBlob });
       const rejWeights = await lib.save({ preset: withWeights });
       const rejSerial = await lib.save({ preset: withSerial });
-      const rejBad = await lib.save({ preset: { format: 'nano-preset', formatVersion: '1.0-draft.1', preset: { name: 'Bad' } } });
+      const rejBad = await lib.save({ preset: { format: 'nano-preset', formatVersion: '1.0', preset: { name: 'Bad' } } });
       const bigPreset = structuredClone(baseDoc);
       bigPreset.meta = { description: 'x'.repeat(260 * 1024) };
       const rejHuge = await lib.save({ preset: bigPreset });

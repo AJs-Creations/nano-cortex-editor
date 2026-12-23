@@ -190,7 +190,7 @@
   }
 
   function buildBackupDocument({ formatVersion, appVersion, firmware, exportedAt, pedal, entriesByNumber }) {
-    const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0-draft.1';
+    const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0';
     const presets = [...entriesByNumber.values()].sort((a, b) => a.number - b.number);
     const complete = presets.length === 64 && presets.every((e) => e.status === 'ok' || e.status === 'empty');
     return {
@@ -630,7 +630,7 @@
 
         if (done < totalUsed && done % checkpointEvery === 0) {
           const partialDoc = buildBackupDocument({
-            formatVersion: checker && root.NanoPresetFormat ? root.NanoPresetFormat.VERSION : '1.0-draft.1',
+            formatVersion: checker && root.NanoPresetFormat ? root.NanoPresetFormat.VERSION : '1.0',
             appVersion,
             firmware,
             exportedAt: startedAt,
@@ -761,7 +761,7 @@
     // 7. FINALIZE & VALIDATE against format/backup.schema.json
     const finishedAt = isoNow();
     const backupDoc = buildBackupDocument({
-      formatVersion: root.NanoPresetFormat ? root.NanoPresetFormat.VERSION : '1.0-draft.1',
+      formatVersion: root.NanoPresetFormat ? root.NanoPresetFormat.VERSION : '1.0',
       appVersion,
       firmware,
       exportedAt: finishedAt,
