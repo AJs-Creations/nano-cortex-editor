@@ -1,0 +1,63 @@
+Preset changes never send field 9 = 2 or 3 (NanOS 2.3.0 refuses them), and every effect parameter keeps the
+pedal's own float beside the rounded value until it is edited. From hardware frames, firmware 2.3.0, 2026-12-22.
+
+--- a/editor/index.html	2026-12-22 16:46:49
++++ b/editor/index.html	2026-12-22 16:46:49
+@@ -4980,7 +4980,7 @@
+       const floats = new Array(block.params.length);
+       for (const param of block.params) {
+         const wireIndex = param.wireIndex === undefined ? param.index : param.wireIndex;
+-        floats[wireIndex] = paramValueToNormalized(param);
++        floats[wireIndex] = paramRaw(param);
+       }
+       if (floats.every(Number.isFinite)) saveFxParamCache(blockKey, floats);
+     }
+@@ -5172,6 +5172,9 @@
+         const param = block.params.find(p => (p.wireIndex === undefined ? p.index : p.wireIndex) === index);
+         if (!param) return;
+         param.value = normalizedToParamValue(param, normalized);
++        // The pedal's own float, which the value shown is a rounding of: kept for as long as that value stays.
++        param.pedalRaw = normalized;
++        param.pedalValue = param.value;
+       });
+     }
+ 
+@@ -5516,11 +5519,13 @@
+ 
+     // SetPresetSlotsRequestMessage for a preset change:
+     // 3 context=PlayMode, 4 currentPresetIndex, 5-8 footswitch slots = -1 (unchanged),
+-    // 9 currentSlot (which footswitch slot holds this preset, else OTHER).
++    // 9 currentSlot: 0 (IA) or 1 (IB) when that footswitch holds this preset, else OTHER. 2 and 3 (IIA, IIB) are never sent:
++    // NanOS 2.3.0 refuses them, answering type 30 without field 4 (06 C0 08 01 1E 00 00 00) and staying where it is,
++    // while the same change with 4 is taken (08 C0 08 01 20 01 1E 00 00 00). Seen for preset 8 on IIA and 16 on IIB.
+     function presetChangeFrame(presetIndex) {
+       const slots = state.presetSlots;
+       const slotIndex = [slots.a1, slots.b1, slots.a2, slots.b2].indexOf(presetIndex);
+-      const currentSlot = slotIndex === -1 ? PRESET_SLOT_OTHER : slotIndex;
++      const currentSlot = slotIndex === 0 || slotIndex === 1 ? slotIndex : PRESET_SLOT_OTHER;
+       return buildFrame([
+         0x18, 0x00,
+         0x20, ...encodeVarint(presetIndex),
+@@ -8408,6 +8413,11 @@
+       return readableValue(param.value, meta.unit, decimals);
+     }
+ 
++    // The float that stands for a parameter: the pedal's own while its value is untouched, else the value's.
++    function paramRaw(param) {
++      return Number.isFinite(param.pedalRaw) && param.value === param.pedalValue ? param.pedalRaw : paramValueToNormalized(param);
++    }
++
+     function paramValueToNormalized(param) {
+       const meta = param.meta || rangeMeta(0, 10, 0.1, '', 1);
+ 
+@@ -8426,7 +8436,9 @@
+ 
+       if (rawValue !== null && rawValue !== undefined) param.value = rawValue;
+ 
+-      const normalized = paramValueToNormalized(param);
++      const normalized = paramRaw(param);
++      // Edited: the pedal's float is gone for good, also when the value is turned back later.
++      if (param.value !== param.pedalValue) { delete param.pedalRaw; delete param.pedalValue; }
+ 
+       const payload = new Uint8Array([
+         0x0F, 0xC0,

@@ -1398,7 +1398,7 @@ async function run() {
   await click('[data-fk="fs-a2"]');
   tx = (await txWait(n0, tx => tx.some(t => /^TX Preset change \d+:/.test(t)))).filter(t => /^TX Preset change \d+:/.test(t));
   await waitFor(async () => (await js('state.selectedPreset')) === 7);
-  check('clicking footswitch IIA loads preset 7 (one preset change, slot byte 9:2)', tx.length === 1 && /^TX Preset change 7: .* 48 02 1D 00 00 00$/.test(tx[0]) && (await js('state.selectedPreset')) === 7, JSON.stringify(tx));
+  check('clicking footswitch IIA loads preset 7 (one preset change, slot byte 9:4: the pedal refuses 2)', tx.length === 1 && /^TX Preset change 7: .* 48 04 1D 00 00 00$/.test(tx[0]) && (await js('state.selectedPreset')) === 7, JSON.stringify(tx));
   await checkSoon('the current preset\'s footswitch cell is highlighted', async () => (await js('[...document.querySelectorAll(".fs-cell.active")].map(c => c.dataset.fk).join()')) === 'fs-a2');
   await rightClick('[data-fk="fs-b2"]');
   check('footswitch menu offers Assign current preset and Assign…', (await js('[...document.querySelectorAll(".ctx-item")].map(b => b.textContent).join("|")')) === 'Assign current preset|Assign…');
@@ -6843,6 +6843,35 @@ async function run() {
       await settle();
       await js('__demo.fx.bad.length = 0; 0');
 
+      // The pedal's own effect floats go out in exports as long as the value is untouched (2026-12-22: Analog Delay
+      // Sync Note 0.5 came out as 0.538). The reply goes through the real parameter parser.
+      {
+        const exported = async () => (await mc.call('export_current_preset', {})).data.preset.preset.effects.post2;
+        const sent = (n0) => txSince(n0).then((t) => t.filter((x) => /^TX .* param (Mix|Sync Note)=/.test(x)));
+        await js(`(() => {
+          const b = state.blocks.post2;
+          window.__wasPost2 = { on: b.on };
+          b.on = true;
+          const floats = b.params.map(() => 0.5);
+          floats[b.params.find((p) => p.name === 'Mix').wireIndex ?? b.params.find((p) => p.name === 'Mix').index] = 0.3333;
+          state.pendingParamBlock = 'post2';
+          const reply = [0, 0xC0, 0x08, 0x06, 0x22, floats.length * 4, ...floats.flatMap(float32LE), 0x8A, 0, 0, 0];
+          reply[0] = reply.length - 2;
+          window.handleFXParamRefreshResponse(Uint8Array.from(reply));
+        })()`);
+        const read = await exported();
+        const f32 = Math.fround(0.3333);
+        check('export keeps the pedal\u2019s exact effect floats: Analog Delay Sync Note 0.5 stays 0.5 (not 0.538)', read.model === 'Analog Delay' && read.params['Sync Note'].raw === 0.5 && read.params.Mix.raw === f32, JSON.stringify(read));
+        const shown = await js(`(() => { const p = state.blocks.post2.params.find((q) => q.name === 'Sync Note'); return p.value; })()`);
+        let n0 = await mark();
+        await js(`(async () => { const p = state.blocks.post2.params.find((q) => q.name === 'Sync Note'); p.value = ${shown} + 1; await setFXParam('post2', p); p.value = ${shown}; await setFXParam('post2', p); })()`);
+        await settle();
+        const back = await exported(), writes = await sent(n0);
+        check('… an edited parameter drops its float, also when turned back; the untouched one keeps it', back.params['Sync Note'].raw !== 0.5 && Math.abs(back.params['Sync Note'].raw - shown / 13) < 1e-6 && back.params.Mix.raw === f32 && writes.length === 2, JSON.stringify([back.params, writes]));
+        await js(`(() => { state.blocks.post2.on = window.__wasPost2.on; delete window.__wasPost2; })()`);
+        await mc.call('discard_edits'); await waitFor('!state.presetDirty'); await settle();
+      }
+
       // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
       const expRes = await mc.call('export_current_preset', { meta: { author: 'MCP Test', description: 'Clean test' } });
       const expNoRaw = await mc.call('export_current_preset', { include_raw: false, include_expression: false });
@@ -8141,6 +8170,75 @@ async function run() {
         && manifestRaw.relinkedWarningShown === true && manifestRaw.muteConfirmed === true && manifestRaw.muteRestored === true && manifestRaw.interrupted === false
         && manifestRaw.counts.ok === 24 && manifestRaw.counts.empty === 40 && manifestRaw.counts.partial === 0 && manifestRaw.counts.failed === 0,
         JSON.stringify({ errors: schemaChecked.errors, complete: doc && doc.complete, p3: p3 && { status: p3.status, name: p3.preset && p3.preset.name, pre1: p3.preset && p3.preset.effects.pre1 }, p26, counts: manifestRaw.counts }));
+    }
+
+    // B4b. NanOS 2.3.0 refuses a preset change with field 9 = 2 or 3 (preset 8 on IIA, 16 on IIB, 2026-12-22)
+    {
+      const slotsBefore = await js('({ ...state.presetSlots })');
+      await js(`__nanoAgentUI.assignFootswitch('a2', 7).then(() => __nanoAgentUI.assignFootswitch('b2', 15)).then(() => 0)`);
+      await settle();
+
+      const demoRefuses = await js(`(async () => {
+        const out = [];
+        for (const nine of [2, 3]) {
+          const n0 = __ui.logSeq;
+          await writeC304('Probe', buildFrame([0x18, 0x00, 0x20, 7, 0x28, ...encodeInt32(-1), 0x30, ...encodeInt32(-1), 0x38, ...encodeInt32(-1), 0x40, ...encodeInt32(-1), 0x48, nine], MSG.SetPresetSlotsRequest));
+          await new Promise((r) => setTimeout(r, 120));
+          out.push(__ui.logs.some((l) => l.seq > n0 && l.text === 'Preset change FAILED: 06 C0 08 01 1E 00 00 00'));
+        }
+        return out;
+      })()`);
+      check('(demo) the pedal refuses field 9 = 2 and 3 with its recorded bytes', demoRefuses.join() === 'true,true', JSON.stringify(demoRefuses));
+
+      for (const [key, n] of [['fs-a2', 8], ['fs-b2', 16]]) {
+        const n0 = await mark();
+        await click('[data-fk="' + key + '"]');
+        const tx = (await txWait(n0, (t) => t.some((x) => /^TX Preset change/.test(x)))).filter((x) => /^TX Preset change/.test(x));
+        await checkSoon('footswitch preset ' + n + ' loads with field 9 = 4', async () => tx.length === 1 && new RegExp('^TX Preset change ' + n + ': .* 48 04 1D 00 00 00$').test(tx[0]) && (await js('state.selectedPreset')) === n, () => Promise.resolve(JSON.stringify(tx)));
+        await settle();
+      }
+
+      const backup = async (refuse) => {
+        await js(`__demo.hooks.refusePreset = null; selectPreset(2).then(() => __demo.load(2)).then(() => { NanoLive.presetKnown(); state.presetDirty = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); render(); })`);
+        await settle();
+        await js(`__demo.hooks.refusePreset = ${JSON.stringify(refuse)}; 0`);
+        const m0 = await mark(), seq = await js('__ui.logSeq');
+        const pending = js('__backup.start()');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 25000);
+        const text = await js('document.querySelector(\'[data-fk="backup-result-modal"]\').textContent');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        const res = await pending;
+        await js('__demo.hooks.refusePreset = null; 0');
+        const manifest = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'backups', res.backupId || '', 'manifest.json'), 'utf8'));
+        const logs = await js(`__ui.logs.filter((l) => l.seq > ${seq} && /refused/.test(l.text)).map((l) => l.text)`);
+        const after = await js('({ preset: state.selectedPreset, muted: __devDemo.store.muteOutput })');
+        return { res, text, manifest, logs, after, tx: (await txSince(m0)).filter((x) => /^TX Preset change/.test(x)) };
+      };
+
+      const clean = await backup(null);
+      const slotByte = (r, n) => r.tx.filter((x) => x.startsWith('TX Preset change ' + n + ':')).map((x) => x.slice(-14, -12));
+      check('backup reads presets 8 (IIA) and 16 (IIB) with field 9 = 4, returns home and unmutes', clean.res.state === 'DONE' && clean.manifest.counts.failed === 0 && slotByte(clean, 8).join() === '04' && slotByte(clean, 16).join() === '04' && clean.after.preset === 2 && clean.after.muted === false, JSON.stringify([clean.res.state, clean.manifest.counts, slotByte(clean, 8), slotByte(clean, 16), clean.after]));
+
+      const refused = await backup([8]);
+      const errs = refused.manifest.errors;
+      check('a refused switch fails that preset at once with the refusal (no timeout text, not asked again), and the backup still returns home and unmutes',
+        refused.manifest.counts.failed === 1 && errs.length === 1 && errs[0].preset === 8 && /^The pedal refused to switch to preset 8; it is on preset \d+\.$/.test(errs[0].message) && !/in time/.test(errs[0].message)
+        && slotByte(refused, 8).length === 1 && refused.after.preset === 2 && refused.after.muted === false,
+        JSON.stringify([refused.manifest.counts, errs, slotByte(refused, 8), refused.after]));
+      check('… and the log names the requested and the reported preset', refused.logs.some((l) => /requested preset 8, pedal reports preset \d+$/.test(l)), JSON.stringify(refused.logs));
+
+      const home = await backup([2]);
+      check('a refused return home says so and keeps Mute Guitar Output on', home.after.muted === true && /Could not return to origin Preset 2.*The pedal refused to switch to preset 2; it is on preset \d+\./.test(home.text), JSON.stringify([home.after, home.text]));
+
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      await js('__backup.refreshRecoveryBanner()');
+      if (await js('!document.getElementById("backupRecoveryNotice").hidden')) await click('[data-fk="backup-recovery-dismiss"]');
+      await js(`selectPreset(2).then(() => __demo.load(2)).then(() => __nanoAgentUI.assignFootswitch('a2', ${slotsBefore.a2})).then(() => __nanoAgentUI.assignFootswitch('b2', ${slotsBefore.b2})).then(() => { state.presetDirty = false; render(); })`);
+      await settle();
     }
 
     // B5. Cancel mid-backup returns to origin preset, restores Mute OFF, marks partial backup cancelled/incomplete

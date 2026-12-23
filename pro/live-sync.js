@@ -25,6 +25,7 @@
     expressionMoved: () => {},                     // the pedal moved: local edits of expression targets give way
     afterExpression: () => false,                  // re-apply local edits after a position was applied; true = changed
     stateRead: () => {},                           // a current-state read completed
+    presetRefused: (_text) => {},                  // the pedal did not take a preset change
     unread: () => {},                              // a preset was chosen before the first state of this connection was read
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
@@ -328,12 +329,43 @@
     return coreRefreshLists.apply(this, arguments);
   };
 
+  // Every preset change (29) is answered with type 30: field 4 = 1 means taken. Without it the pedal refused and stays on
+  // its preset, which the state read that follows the change names. `presetChange` is the latest one selectPreset sent:
+  // answered (resolves true / false; never without an answer), refused, and why (resolves the text, once refused).
+  const ANSWER_MS = 10000;
+  let presetChange = null, unansweredChanges = [];
+  function expectAnswer(preset, from) {
+    const change = { preset, from, at: Date.now(), reads: stateReads, refused: false, why: null };
+    change.answered = new Promise((resolve) => { change.answer = resolve; });
+    unansweredChanges.push(change);
+    presetChange = change;
+  }
+  function onPresetAnswer(f) {
+    unansweredChanges = unansweredChanges.filter((c) => Date.now() - c.at < ANSWER_MS);
+    const change = unansweredChanges.shift();
+    if (!change) return;
+    change.refused = varintOr(f, 4, 0) !== 1;
+    if (change.refused) change.why = whyRefused(change);
+    change.answer(!change.refused);
+  }
+  async function whyRefused(change) {
+    const link = lists.link;
+    const read = await waitUntil(() => !state.connected || lists.link !== link || stateReads > change.reads, 6000);
+    const on = read && state.connected && lists.link === link ? state.selectedPreset : 0;
+    const text = 'The pedal refused to switch to preset ' + change.preset + (on ? '; it is on preset ' + on + '.' : '; the preset it is on could not be read.');
+    log('Preset change refused (type 30 without field 4 = 1): requested preset ' + change.preset + ', pedal reports ' + (on ? 'preset ' + on : 'nothing yet'));
+    if (state.connected && lists.link === link) hooks.presetRefused(text);
+    return text;
+  }
+
   const coreSelectPreset = window.selectPreset;
   window.selectPreset = function () {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
+    presetChange = null;
     if (!known) { hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
     noteLoadStarted();   // the core begins the load only once the pedal has taken the write
     selecting++;
+    expectAnswer(Number(arguments[0]), loadedPreset);
     const done = coreSelectPreset.apply(this, arguments);
     loadedPreset = state.selectedPreset;   // the core has set it by now
     return Promise.resolve(done).finally(() => { selecting--; });
@@ -474,7 +506,10 @@
       const n = travel(range, raw);
       if (target.block) {
         const p = expressionAmountParam(state.blocks[target.block]);
-        if (p) set(() => p.value, (v) => { p.value = v; }, normalizedToParamValue(p, n));
+        if (p) {
+          delete p.pedalRaw;   // the pedal moved it: its float is no longer the one last read
+          set(() => p.value, (v) => { p.value = v; }, normalizedToParamValue(p, n));
+        }
       } else if (['gain', 'bass', 'mid', 'treble'].includes(target.key)) {
         set(() => state.amp[target.key], (v) => { state.amp[target.key] = v; }, Math.round(n * 255));
       } else if (target.key === 'level') {
@@ -647,8 +682,11 @@
     recentFXParam = { raw, at: Date.now() };
     const next = normalizedToParamValue(p, raw / 255);
     if (p.value !== next && (!notEnum(p) || Math.abs(paramValueToNormalized(p) * 255 - raw) > 0.5)) edits.movedOnPedal();   // (not our own write, rounded)
-    if (p.value !== next) {
-      p.value = next;
+    const moved = p.value !== next;
+    p.value = next;
+    p.pedalRaw = raw / 255;
+    p.pedalValue = next;
+    if (moved) {
       if (block.paramsLoaded) {   // only this value is now known: a saved set stays marked as saved
         block.paramsPreset = state.selectedPreset;
         saveCurrentFxParamCache(FX_BLOCK_KEYS[s]);
@@ -708,6 +746,7 @@
         return true;
       }
     } catch (err) { log('ERROR: live report ' + type + ': ' + err.message); return true; }
+    if (type === MSG.SetPresetSlotsResponse) onPresetAnswer(framePayloadFields(data));
     pedalChanged = type === MSG.SetPresetSlotsRequest;
     try { return coreTyped.apply(this, arguments); } finally { pedalChanged = false; }
   };
@@ -719,6 +758,8 @@
     recentFXParam = null;
     noteLoadStarted();
     known = false;
+    presetChange = null;
+    unansweredChanges = [];
     Object.assign(lists, { change: 0, known: 0, asked: [], reading: false, link: lists.link + 1, moves: 0, placed: 0 });
     if (state.stateMode === 'lists') state.stateMode = 'idle';
   }
@@ -726,6 +767,7 @@
   window.NanoLive = {
     MSG: LIVE_MSG, hooks, edits, editKey, exactBytes, withExactBytes, gate, presetToken, presetSettled,
     saveFor, loadStarts, get readLate() { return readLate; },
+    get presetChange() { return presetChange; },
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,

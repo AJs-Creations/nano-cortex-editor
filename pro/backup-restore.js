@@ -703,7 +703,8 @@
           disconnected = true;
           interruptReason = 'Pedal disconnected while returning to preset ' + originPreset + '.';
         } else if (!originRestored) {
-          originRestoreWarning = 'Could not return to origin Preset ' + originPreset + '; Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing.';
+          originRestoreWarning = 'Could not return to origin Preset ' + originPreset + '; Mute Guitar Output was kept ON for safety. Switch back to your preset and check Mute before playing.'
+            + (backRes && backRes.refused ? ' ' + backRes.error : '');
           errors.push({ preset: originPreset, message: originRestoreWarning });
         }
       }
@@ -2388,7 +2389,8 @@
           }
         } else {
           originVerified = false;
-          originWarning = 'Could not confirm return to origin Preset ' + originPreset + ' (state_unconfirmed); Mute Guitar Output was kept ON for safety.';
+          originWarning = 'Could not confirm return to origin Preset ' + originPreset + ' (' + (backRes && backRes.refused ? 'refused' : 'state_unconfirmed') + '); Mute Guitar Output was kept ON for safety.'
+            + (backRes && backRes.refused ? ' ' + backRes.error : '');
         }
       }
 

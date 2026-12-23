@@ -8,6 +8,11 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 
 - **Single-preset JSON export and import (`nano-preset`):** export the current preset to a `.nano-preset.json` file (referencing captures and cabs with factory microphone and position, never capture audio) and import a preset file as unsaved live edits (never auto-saving). Validates strictly against the shared `format/` schema, applies switched-off blocks without ever querying their values on the pedal, stops safely if the pedal switches presets or disconnects mid-import, warns without substituting when a referenced capture or cab is missing, and reads back the result to report any differences.
 
+### Fixed
+
+- **Presets on footswitch IIA or IIB load again:** NanOS 2.3.0 refused the change the editor sent for them and stayed where it was. If the pedal refuses a preset change now, the editor says so at once, and backup and restore report it instead of waiting for an answer that never comes.
+- **Effect values are exported exactly:** preset files and backups hold the pedal's own effect values for everything you have not changed (a delay's Sync Note could come out one step off), and importing or restoring a file writes the values it holds.
+
 ## 1.3.1 — December 2026
 
 This release is about trust: the editor says that something is done only once the pedal has confirmed it, and a change

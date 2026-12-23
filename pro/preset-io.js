@@ -371,7 +371,9 @@
       for (const pSpec of def.params) {
         const cp = (b.params || []).find((x) => sameName(x.name, pSpec.name));
         const val = cp !== undefined ? cp.value : (pSpec.options ? pSpec.options.indexOf(pSpec.default) : pSpec.default);
-        const r = paramValueToRaw(pSpec, val);
+        // The pedal's own float when it was read and the value is untouched: the rounded value would not give it back.
+        const exact = cp !== undefined && Number.isFinite(cp.pedalRaw) && cp.value === cp.pedalValue;
+        const r = exact ? clamp01(cp.pedalRaw) : paramValueToRaw(pSpec, val);
         const s = shownParam(pSpec, r);
         if (pSpec.options) {
           paramsOut[pSpec.name] = { value: s, raw: r };
@@ -723,7 +725,7 @@
           const value = pSpec.options
             ? Math.round(r * (pSpec.options.length - 1))
             : clamp(roundStep(shownParam(pSpec, r), pSpec.step), pSpec.min, pSpec.max);
-          params.push({ name: pSpec.name, wireIndex: pSpec.wireIndex, raw: r, value, isEnum: Boolean(pSpec.options), spec: pSpec });
+          params.push({ name: pSpec.name, wireIndex: pSpec.wireIndex, raw: r, value, isEnum: Boolean(pSpec.options), spec: pSpec, exact: entry.raw !== undefined });
         } else {
           const r = paramValueToRaw(pSpec, pSpec.default);
           const value = pSpec.options ? pSpec.options.indexOf(pSpec.default) : pSpec.default;
