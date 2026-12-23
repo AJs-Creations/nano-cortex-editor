@@ -1398,7 +1398,7 @@ async function run() {
   await click('[data-fk="fs-a2"]');
   tx = (await txWait(n0, tx => tx.some(t => /^TX Preset change \d+:/.test(t)))).filter(t => /^TX Preset change \d+:/.test(t));
   await waitFor(async () => (await js('state.selectedPreset')) === 7);
-  check('clicking footswitch IIA loads preset 7 (one preset change, slot byte 9:2)', tx.length === 1 && /^TX Preset change 7: .* 48 02 1D 00 00 00$/.test(tx[0]) && (await js('state.selectedPreset')) === 7, JSON.stringify(tx));
+  check('clicking footswitch IIA loads preset 7 (one preset change, slot byte 9:4: the pedal refuses 2)', tx.length === 1 && /^TX Preset change 7: .* 48 04 1D 00 00 00$/.test(tx[0]) && (await js('state.selectedPreset')) === 7, JSON.stringify(tx));
   await checkSoon('the current preset\'s footswitch cell is highlighted', async () => (await js('[...document.querySelectorAll(".fs-cell.active")].map(c => c.dataset.fk).join()')) === 'fs-a2');
   await rightClick('[data-fk="fs-b2"]');
   check('footswitch menu offers Assign current preset and Assign…', (await js('[...document.querySelectorAll(".ctx-item")].map(b => b.textContent).join("|")')) === 'Assign current preset|Assign…');
@@ -6843,6 +6843,243 @@ async function run() {
       await settle();
       await js('__demo.fx.bad.length = 0; 0');
 
+      // The pedal's own effect floats go out in exports as long as the value is untouched (2026-12-22: Analog Delay
+      // Sync Note 0.5 came out as 0.538). The reply goes through the real parameter parser.
+      {
+        const exported = async () => (await mc.call('export_current_preset', {})).data.preset.preset.effects.post2;
+        const sent = (n0) => txSince(n0).then((t) => t.filter((x) => /^TX .* param (Mix|Sync Note)=/.test(x)));
+        await js(`(() => {
+          const b = state.blocks.post2;
+          window.__wasPost2 = { on: b.on };
+          b.on = true;
+          const floats = b.params.map(() => 0.5);
+          floats[b.params.find((p) => p.name === 'Mix').wireIndex ?? b.params.find((p) => p.name === 'Mix').index] = 0.3333;
+          state.pendingParamBlock = 'post2';
+          const reply = [0, 0xC0, 0x08, 0x06, 0x22, floats.length * 4, ...floats.flatMap(float32LE), 0x8A, 0, 0, 0];
+          reply[0] = reply.length - 2;
+          window.handleFXParamRefreshResponse(Uint8Array.from(reply));
+        })()`);
+        const read = await exported();
+        const f32 = Math.fround(0.3333);
+        check('export keeps the pedal\u2019s exact effect floats: Analog Delay Sync Note 0.5 stays 0.5 (not 0.538)', read.model === 'Analog Delay' && read.params['Sync Note'].raw === 0.5 && read.params.Mix.raw === f32, JSON.stringify(read));
+        const shown = await js(`(() => { const p = state.blocks.post2.params.find((q) => q.name === 'Sync Note'); return p.value; })()`);
+        let n0 = await mark();
+        await js(`(async () => { const p = state.blocks.post2.params.find((q) => q.name === 'Sync Note'); p.value = ${shown} + 1; await setFXParam('post2', p); p.value = ${shown}; await setFXParam('post2', p); })()`);
+        await settle();
+        const back = await exported(), writes = await sent(n0);
+        check('… an edited parameter drops its float, also when turned back; the untouched one keeps it', back.params['Sync Note'].raw !== 0.5 && Math.abs(back.params['Sync Note'].raw - shown / 13) < 1e-6 && back.params.Mix.raw === f32 && writes.length === 2, JSON.stringify([back.params, writes]));
+        // A change too small to show is still kept (and cached); an edit to the value already shown drops the float.
+        const sub = await js(`(() => {
+          const b = state.blocks.post2, p = b.params.find((q) => q.name === 'Mix'), i = p.wireIndex ?? p.index;
+          b.paramsLoaded = true;
+          const report = (raw) => { const d = buildFrame([0x08, 0x01, 0x18, 3, ...(i ? [0x20, i] : []), 0x2D, ...float32LE(raw)], 99); window.onC305({ target: { value: { buffer: d.buffer } } }); };
+          report(128);
+          const first = p.value;
+          report(128.02);
+          const cached = readFxParamCache()[fxParamCacheKey('post2', b)].floats[i];
+          return { same: p.value === first, raw: p.pedalRaw, cached, want: 128.02 / 255 };
+        })()`);
+        check('a pedal report too small to show still updates the kept and the cached float', sub.same && Math.abs(sub.raw - sub.want) < 1e-6 && Math.abs(sub.cached - sub.want) < 1e-6, JSON.stringify(sub));
+        const equal = await js(`(async () => {
+          const p = state.blocks.post2.params.find((q) => q.name === 'Mix');
+          await setFXParam('post2', p, p.value);
+          return { raw: p.pedalRaw === undefined, value: p.value };
+        })()`);
+        check('… and an edit to the value already shown drops it', equal.raw === true, JSON.stringify(equal));
+        const exact = await js(`(async () => {
+          const p = state.blocks.post2.params.find((q) => q.name === 'Mix');
+          p.pedalRaw = 0.501; p.pedalValue = p.value;
+          await setFXParam('post2', p, null, false, true);
+          return p.pedalRaw;
+        })()`);
+        check('… while an exact (imported) float is written and kept', exact === 0.501, JSON.stringify(exact));
+        await js(`(() => { state.blocks.post2.on = window.__wasPost2.on; delete window.__wasPost2; })()`);
+        await mc.call('discard_edits'); await waitFor('!state.presetDirty'); await settle();
+      }
+
+      // Loading the same preset again (discard): nothing counts as read, imported or the pedal's own until it arrives.
+      {
+        const again = await js(`(async () => {
+          const b = state.blocks.pre1, p = state.blocks.post2.params[0];
+          b.paramsLoaded = true; b.importedModel = b.model; b.importedPreset = state.selectedPreset; p.pedalRaw = 0.25; p.pedalValue = p.value;
+          const pending = selectPreset(state.selectedPreset);
+          const now = { loaded: b.paramsLoaded, imported: b.importedModel, at: b.importedPreset, raw: p.pedalRaw === undefined };
+          await pending;
+          await NanoLive.presetChange.result;
+          __demo.load(state.selectedPreset); NanoLive.presetKnown();
+          return now;
+        })()`);
+        check('selecting the loaded preset again forgets what was read, imported and kept of its effects', again.loaded === false && again.imported === '' && again.at === 0 && again.raw === true, JSON.stringify(again));
+        await settle();
+        const parsed = await js(`(() => {
+          const b = state.blocks.post2, id = b.models.find((m) => m.name === b.model).id;
+          b.paramsLoaded = true; b.paramsPreset = state.selectedPreset; b.importedModel = b.model; b.importedPreset = state.selectedPreset;
+          b.params[0].pedalRaw = 0.25; b.params[0].pedalValue = b.params[0].value;
+          const was = state.protocol.presetLoad;
+          state.protocol.presetLoad = true; state.protocol.skipFXModelApply = false;
+          applyFXModelsFromCurrentState({ 51: [{ raw: Uint8Array.from(id) }] });
+          state.protocol.presetLoad = was;
+          return { model: b.model, imported: b.importedModel, at: b.importedPreset, raw: b.params[0].pedalRaw, restored: b.paramsLoaded && !b.paramsFromCache };
+        })()`);
+        check('a state read that loads the same preset again starts its effects over', parsed.imported === '' && parsed.at === 0 && parsed.restored === false, JSON.stringify(parsed));
+        await js('__demo.load(state.selectedPreset); state.presetDirty = false; render()');
+        await settle();
+      }
+
+      // A preset change whose answer gets lost is not success, and does not take the next change's answer.
+      {
+        const here = await js('state.selectedPreset');
+        const other = [5, 6, 7].filter((n) => n !== here);
+        await js(`NanoLive.hooks.answerMs = 300; __demo.hooks.dropPresetAnswer = [${other[0]}]; 0`);
+        const lost = await mc.call('select_preset', { number: other[0] });
+        check('MCP select_preset does not report success for a change the pedal never answered', lost.isError === true && /did not confirm switching/.test(lost.text), JSON.stringify(lost.text));
+        await waitFor('!NanoLive.desynced', 5000);
+        await js(`__demo.hooks.refusePreset = [${other[1]}]; 0`);
+        const next = await js(`(async () => { await selectPreset(${other[1]}); const c = NanoLive.presetChange; const r = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('none'), 2000))]); if (c.refused) await c.why; return { r, refused: c.refused }; })()`);
+        check('… and the next change gets its own answer', next.r === 'refused' && next.refused === true, JSON.stringify(next));
+        // Back to back, without waiting: the second change is held until the first is retired, and gets its own refusal.
+        await js(`__demo.hooks.dropPresetAnswer = [${other[0]}]; __demo.hooks.refusePreset = [${other[1]}]; NanoLive.hooks.answerMs = 600; 0`);
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+        const m0 = await mark();
+        const both = await js(`(async () => {
+          const p1 = selectPreset(${other[0]}), c1 = p1.change || NanoLive.presetChange;
+          const p2 = selectPreset(${other[1]}), c2 = p2.change || NanoLive.presetChange;
+          const out = () => new Promise((x) => setTimeout(() => x('none'), 4000));
+          const r = [await Promise.race([c1.result, out()]), await Promise.race([c2.result, out()])];
+          if (c2.refused) await c2.why;
+          return r;
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a lost answer does not take the next refusal: the change queued behind it is not sent', both.join() === 'unanswered,unsent' && sent.length === 1, JSON.stringify([both, sent.length]));
+        await waitFor('!NanoLive.desynced', 5000);
+        await js(`__demo.hooks.refusePreset = null; __demo.hooks.dropPresetAnswer = null; 0`);
+        await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+        // The same preset again (discard): the state read names it anyway, so only the answer counts.
+        await js(`__demo.hooks.dropPresetAnswer = [${here}]; 0`);
+        const discarded = await mc.call('discard_edits');
+        check('discard does not report success for a reload the pedal never answered', discarded.isError === true && /not discarded for sure/.test(discarded.text), JSON.stringify(discarded.text));
+        await waitFor('!NanoLive.desynced', 5000);
+        await js(`__demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = [${here}]; 0`);
+        const refusedDiscard = await mc.call('discard_edits');
+        check('… nor for a refused one', refusedDiscard.isError === true, JSON.stringify(refusedDiscard.text));
+        await js(`NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = null; 0`);
+        await waitFor('!NanoLive.desynced', 5000);
+        await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
+      // Unsaved edits show up (a state read's field 41) while a second change waits for the first one's refusal.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const m0 = await mark();
+        await js(`__demo.hooks.refusePreset = [${a}]; __demo.hooks.stateDelay = 600; 0`);
+        const r = await js(`(async () => {
+          const p1 = selectPreset(${a}), c1 = p1.change || NanoLive.presetChange;
+          const p2 = selectPreset(${b}), c2 = p2.change || NanoLive.presetChange;
+          await c1.result;
+          const early = NanoLive.presetChange !== c1;   // sent before the refusal was verified
+          state.presetDirty = true; NanoLive.noteStateRead({ tempo: false });   // field 41 = 1
+          const out = () => new Promise((x) => setTimeout(() => x('none'), 8000));
+          const second = await Promise.race([c2.result, out()]);
+          await c1.why;
+          return { early, second };
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a change queued behind a refusal waits for its verification and is dropped when field 41 says unsaved', r.early === false && r.second === 'unsent' && sent.length === 1, JSON.stringify([r, sent.length]));
+        await js(`__demo.hooks.refusePreset = null; __demo.hooks.stateDelay = 0; state.presetDirty = false; 0`);
+        await settle();
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
+      // A write queue that is stuck: the answer's time starts when the change goes out on the link, not when it is asked for.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const stalled = await js(`(async () => {
+          NanoLive.hooks.answerMs = 300;
+          __demo.hooks.writeDelay = 900;
+          const blocker = writeC304('Probe', buildFrame([0x18, 0x01], 17));   // in flight for 900 ms
+          const p = selectPreset(${a}), c = p.change || NanoLive.presetChange;
+          const early = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('waiting'), 600))]);
+          __demo.hooks.writeDelay = 0;
+          const end = await c.result;
+          await blocker;
+          return { early, end };
+        })()`);
+        check('the answer timer starts at transmission: a change held in a stalled write queue is not retired unsent', stalled.early === 'waiting' && stalled.end === 'taken', JSON.stringify(stalled));
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+
+        // After a change that went unanswered, nothing is sent until the pedal answered a read asked for since.
+        const m0 = await mark();
+        const after = await js(`(async () => {
+          __demo.hooks.dropPresetAnswer = [${a}];
+          __demo.hooks.dropStateReads = false;
+          const p = selectPreset(${a}), c = p.change || NanoLive.presetChange;
+          await new Promise((x) => setTimeout(x, 100));
+          __demo.hooks.dropStateReads = true;   // the read that would resynchronise gets no answer
+          const first = await c.result;
+          const q = selectPreset(${b}), d = q.change || NanoLive.presetChange;
+          const second = await Promise.race([d.result, new Promise((x) => setTimeout(() => x('none'), 1000))]);
+          return { first, second, desynced: NanoLive.desynced };
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('after an unanswered change the next is rejected until resynchronised', after.first === 'unanswered' && after.second === 'unsent' && after.desynced === true && sent.length === 1, JSON.stringify([after, sent.length]));
+        await js(`__demo.hooks.dropStateReads = false; __demo.hooks.dropPresetAnswer = null; NanoLive.hooks.answerMs = 3000; refreshLists(); 0`);
+        const again = await waitFor('!NanoLive.desynced', 15000).then(() => true, () => false);
+        const resent = await js(`(async () => { const q = selectPreset(${here}), d = q.change || NanoLive.presetChange; const r = await d.result; __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); return r; })()`);
+        check('… and sent again once it is (Refresh)', again && resent === 'taken', JSON.stringify([again, resent]));
+        await settle();
+      }
+
+      // A change dropped at dispatch (unsaved edits show up while it waits in the write queue): not loaded, and the
+      // editor is back on the preset at once. A write the link fails half-way may still be answered: resync first.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const hold = () => js(`(() => { __demo.hooks.writeDelay = 3000; window.__blocker = writeC304('Probe', buildFrame([0x18, 0x01], 17)); setTimeout(() => { __demo.hooks.writeDelay = 0; }, 300); })()`);
+        const clean = async () => { await js(`__blocker`); await js('state.presetDirty = false; render()'); await settle(); };
+        let m0 = await mark();   // before the queue is held: it takes a while
+        await hold();
+        const dropped = await js(`(async () => {
+          const p = selectPreset(${a}), c = p.change;
+          state.presetDirty = true; NanoLive.noteStateRead({ tempo: false });   // field 41 = 1
+          const r = await c.result;
+          return { r, on: state.selectedPreset };
+        })()`);
+        let sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a change dropped at dispatch leaves the editor on the preset it was on, at once', dropped.r === 'unsent' && dropped.on === here && sent.length === 0, JSON.stringify([dropped, sent.length]));
+        await clean();
+        m0 = await mark();
+        await hold();
+        const asking = mc.call('select_preset', { number: a });
+        await waitFor(`NanoLive.presetChange && NanoLive.presetChange.preset === ${a} && !NanoLive.presetChange.held`, 5000);
+        await js('state.presetDirty = true; NanoLive.noteStateRead({ tempo: false })');
+        const told = await asking;
+        sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('MCP select_preset does not report a change dropped at dispatch as loaded', told.isError === true && /did not switch/.test(told.text) && sent.length === 0, JSON.stringify([told.text, sent.length]));
+        await clean();
+
+        const failed = await js(`(async () => {
+          __demo.hooks.dropStateReads = true;   // keeps the read that would resynchronise unanswered
+          __demo.hooks.refuseWrite = 'Preset change';
+          const p = selectPreset(${a}), c = p.change;
+          const first = await c.result, desynced = NanoLive.desynced;
+          __demo.hooks.refuseWrite = null;
+          const q = selectPreset(${b}), second = await Promise.race([q.change.result, new Promise((x) => setTimeout(() => x('none'), 1000))]);
+          return { first, desynced, second };
+        })()`);
+        check('a write that fails half-way retires the change like a lost answer: nothing sent until resynchronised', failed.first === 'unanswered' && failed.desynced === true && failed.second === 'unsent', JSON.stringify(failed));
+        await js(`__demo.hooks.dropStateReads = false; refreshLists(); 0`);
+        await waitFor('!NanoLive.desynced', 15000).catch(() => {});
+        await js(`selectPreset(${here}).change.result.then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
       // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
       const expRes = await mc.call('export_current_preset', { meta: { author: 'MCP Test', description: 'Clean test' } });
       const expNoRaw = await mc.call('export_current_preset', { include_raw: false, include_expression: false });
@@ -8143,6 +8380,105 @@ async function run() {
         JSON.stringify({ errors: schemaChecked.errors, complete: doc && doc.complete, p3: p3 && { status: p3.status, name: p3.preset && p3.preset.name, pre1: p3.preset && p3.preset.effects.pre1 }, p26, counts: manifestRaw.counts }));
     }
 
+    // B4b. NanOS 2.3.0 refuses a preset change with field 9 = 2 or 3 (preset 8 on IIA, 16 on IIB, 2026-12-22)
+    {
+      const slotsBefore = await js('({ ...state.presetSlots })');
+      await js(`__nanoAgentUI.assignFootswitch('a2', 7).then(() => __nanoAgentUI.assignFootswitch('b2', 15)).then(() => 0)`);
+      await settle();
+
+      const demoRefuses = await js(`(async () => {
+        const out = [];
+        for (const nine of [2, 3]) {
+          const n0 = __ui.logSeq;
+          await writeC304('Probe', buildFrame([0x18, 0x00, 0x20, 7, 0x28, ...encodeInt32(-1), 0x30, ...encodeInt32(-1), 0x38, ...encodeInt32(-1), 0x40, ...encodeInt32(-1), 0x48, nine], MSG.SetPresetSlotsRequest));
+          await new Promise((r) => setTimeout(r, 120));
+          out.push(__ui.logs.some((l) => l.seq > n0 && l.text === 'Preset change FAILED: 06 C0 08 01 1E 00 00 00'));
+        }
+        return out;
+      })()`);
+      check('(demo) the pedal refuses field 9 = 2 and 3 with its recorded bytes', demoRefuses.join() === 'true,true', JSON.stringify(demoRefuses));
+
+      for (const [key, n] of [['fs-a2', 8], ['fs-b2', 16]]) {
+        const n0 = await mark();
+        await click('[data-fk="' + key + '"]');
+        const tx = (await txWait(n0, (t) => t.some((x) => /^TX Preset change/.test(x)))).filter((x) => /^TX Preset change/.test(x));
+        await checkSoon('footswitch preset ' + n + ' loads with field 9 = 4', async () => tx.length === 1 && new RegExp('^TX Preset change ' + n + ': .* 48 04 1D 00 00 00$').test(tx[0]) && (await js('state.selectedPreset')) === n, () => Promise.resolve(JSON.stringify(tx)));
+        await settle();
+      }
+
+      const backup = async (refuse) => {
+        await js(`__demo.hooks.refusePreset = null; selectPreset(2).then(() => __demo.load(2)).then(() => { NanoLive.presetKnown(); state.presetDirty = false; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); render(); })`);
+        await settle();
+        await js(`__demo.hooks.refusePreset = ${JSON.stringify(refuse)}; 0`);
+        const m0 = await mark(), seq = await js('__ui.logSeq');
+        const pending = js('__backup.start()');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 25000);
+        const text = await js('document.querySelector(\'[data-fk="backup-result-modal"]\').textContent');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!document.querySelector(".modal-bg")');
+        const res = await pending;
+        await js('__demo.hooks.refusePreset = null; 0');
+        const manifest = JSON.parse(fs.readFileSync(path.join(agentT.libraryDir, 'backups', res.backupId || '', 'manifest.json'), 'utf8'));
+        const logs = await js(`__ui.logs.filter((l) => l.seq > ${seq} && /refused/.test(l.text)).map((l) => l.text)`);
+        const after = await js('({ preset: state.selectedPreset, muted: __devDemo.store.muteOutput })');
+        return { res, text, manifest, logs, after, tx: (await txSince(m0)).filter((x) => /^TX Preset change/.test(x)) };
+      };
+
+      const clean = await backup(null);
+      const slotByte = (r, n) => r.tx.filter((x) => x.startsWith('TX Preset change ' + n + ':')).map((x) => x.slice(-14, -12));
+      check('backup reads presets 8 (IIA) and 16 (IIB) with field 9 = 4, returns home and unmutes', clean.res.state === 'DONE' && clean.manifest.counts.failed === 0 && slotByte(clean, 8).join() === '04' && slotByte(clean, 16).join() === '04' && clean.after.preset === 2 && clean.after.muted === false, JSON.stringify([clean.res.state, clean.manifest.counts, slotByte(clean, 8), slotByte(clean, 16), clean.after]));
+
+      const refused = await backup([8]);
+      const errs = refused.manifest.errors;
+      check('a refused switch fails that preset at once with the refusal (no timeout text, not asked again), and the backup still returns home and unmutes',
+        refused.manifest.counts.failed === 1 && errs.length === 1 && errs[0].preset === 8 && /^The pedal refused to switch to preset 8; it is on preset \d+\.$/.test(errs[0].message) && !/in time/.test(errs[0].message)
+        && slotByte(refused, 8).length === 1 && refused.after.preset === 2 && refused.after.muted === false,
+        JSON.stringify([refused.manifest.counts, errs, slotByte(refused, 8), refused.after]));
+      check('… and the log names the requested and the reported preset', refused.logs.some((l) => /requested preset 8, pedal reports preset \d+$/.test(l)), JSON.stringify(refused.logs));
+
+      const home = await backup([2]);
+      check('a refused return home says so and keeps Mute Guitar Output on', home.after.muted === true && /Could not return to origin Preset 2.*The pedal refused to switch to preset 2; it is on preset \d+\./.test(home.text), JSON.stringify([home.after, home.text]));
+
+      // Unsaved edits after a refused switch stop the run, also when a later report says the preset is clean.
+      await js('__demo.hooks.dirtyOnRefuse = true; 0');
+      const unsaved = await backup([8]);
+      check('a refused switch that leaves unsaved edits stops the backup: no other preset, no return home, Mute stays ON',
+        unsaved.res.state !== 'DONE' && unsaved.after.muted === true && slotByte(unsaved, 8).length === 1
+        && /^TX Preset change 8:/.test(unsaved.tx.at(-1) || ''),
+        JSON.stringify([unsaved.res.state, unsaved.after, unsaved.tx.slice(-3)]));
+      await js(`__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __demo.hooks.refusePreset = null; selectPreset(2).then(() => __demo.load(2)).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await settle();
+      await js('__demo.hooks.refusePreset = [8]; 0');
+      const scanFrom = await mark();
+      await js('__scanUsage()');
+      const scanned = (await txSince(scanFrom)).filter((x) => /^TX Preset change/.test(x));
+      check('… and the slot usage scan stops there instead of switching back', /^TX Preset change 8:/.test(scanned.at(-1) || ''), JSON.stringify(scanned.slice(-3)));
+      await js('__demo.hooks.refusePreset = null; __demo.hooks.dirtyOnRefuse = false; 0');
+
+      await js(`selectPreset(2).then(() => NanoLive.presetChange.result).then(() => { __demo.load(2); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await js('NanoLive.hooks.answerMs = 300; __demo.hooks.dropPresetAnswer = [8]; 0');
+      const lostRun = await backup(null);
+      check('a switch the pedal never answers stops the backup unconfirmed: nothing more switched, Mute stays ON',
+        lostRun.res.state !== 'DONE' && lostRun.after.muted === true && /^TX Preset change 8:/.test(lostRun.tx.at(-1) || ''),
+        JSON.stringify([lostRun.res.state, lostRun.after, lostRun.tx.slice(-2).map((x) => x.slice(0, 30))]));
+      await js('NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; 0');
+      await waitFor('!NanoLive.desynced', 5000);
+
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
+      await settle();
+      // Each of the runs that kept Mute on left its own recovery marker: dismiss them all.
+      for (let i = 0; i < 5; i++) {
+        await js('__backup.refreshRecoveryBanner()');
+        if (await js('document.getElementById("backupRecoveryNotice").hidden')) break;
+        await click('[data-fk="backup-recovery-dismiss"]');
+        await settle();
+      }
+      await js(`selectPreset(2).then(() => __demo.load(2)).then(() => __nanoAgentUI.assignFootswitch('a2', ${slotsBefore.a2})).then(() => __nanoAgentUI.assignFootswitch('b2', ${slotsBefore.b2})).then(() => { state.presetDirty = false; render(); })`);
+      await settle();
+    }
+
     // B5. Cancel mid-backup returns to origin preset, restores Mute OFF, marks partial backup cancelled/incomplete
     {
       await js('__backup.setTiming({ muteTimeoutMs: 400, presetTimeoutMs: 3000, demoStepDelayMs: 60, checkpointEvery: 10 }); 0');
@@ -8901,6 +9237,25 @@ async function run() {
         misRes && misRes.state === 'PARTIAL' && s2 && s2.status === 'mismatch' && s2.retries === 1
         && Array.isArray(s2.diffs) && s2.diffs.some((d) => /Amp gain raw/i.test(d)),
         JSON.stringify({ state: misRes && misRes.state, s2 }));
+    }
+
+    // D3b. Unsaved edits reported around a switch, then "clean" again: the restore still switches and unmutes nothing more.
+    for (const [hooks, what] of [['__demo.hooks.refusePreset = [4]; __demo.hooks.dirtyOnRefuse = true', 'a refused switch'], ['__demo.hooks.dirtyOnSwitch = [4]', 'a taken switch']]) {
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); ' + hooks + '; 0');
+      await settle();
+      const from = await mark();
+      const res = await js(`__restore.runDirect(${JSON.stringify(seededBk.backupId)}, { mode: 'selected', selectedSlots: [4, 5] }, { skipReportModal: true })`);
+      const sw = (await txSince(from)).filter((x) => /^TX Preset change/.test(x)).map((x) => x.split(':')[0].slice(17));
+      const muted = await js('__devDemo.store.muteOutput');
+      await js('delete __demo.hooks.refusePreset; delete __demo.hooks.dirtyOnRefuse; delete __demo.hooks.dirtyOnSwitch; 0');
+      check('Phase D3b: dirty then clean during ' + what + ' pauses the restore: no other preset, no return home, Mute stays ON',
+        res && res.pauseState === 'dirty' && sw.join() === '4' && muted === true,
+        JSON.stringify({ state: res && res.state, pauseState: res && res.pauseState, sw, muted }));
+      const j = (await agentT.library.restoreJournalGet()).journal;
+      if (j) await agentT.library.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+      await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __restore.refreshRecoveryBanner(); 0');
+      await js(`selectPreset(2).then(() => NanoLive.presetChange.result).then(() => { __demo.load(2); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await settle();
     }
 
     // D4. Settings unmute blocked during restore & immediately aborts restore with ZERO Mute OFF writes!

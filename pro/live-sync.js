@@ -21,10 +21,14 @@
 
   // pro/ui.js fills these in.
   const hooks = {
+    answerMs: 3000,                                // the pedal answers a preset change at once; after this long it won't
+    editsPending: () => false,                     // edits on screen the pedal has not reported as unsaved yet
+    presetHeld: (_text) => {},                     // a preset change was not sent after all
     keepLocalBypass: (_key, _enabled) => false,   // a bypass click the pedal hasn't confirmed yet wins over an older report
     expressionMoved: () => {},                     // the pedal moved: local edits of expression targets give way
     afterExpression: () => false,                  // re-apply local edits after a position was applied; true = changed
     stateRead: () => {},                           // a current-state read completed
+    presetRefused: (_text) => {},                  // the pedal did not take a preset change
     unread: () => {},                              // a preset was chosen before the first state of this connection was read
     readMissing: () => {},                         // a preset's state has not come for readLateMs: the read got lost
     readLateMs: 7000,
@@ -248,7 +252,10 @@
       hooks.moved();
     }
     const key = editKey(payload, arguments[2]);
+    const change = type === MSG.SetPresetSlotsRequest ? sending : null;
+    if (change) outgoing.set(payload, change);   // armed when the core puts it on the link (fxReads.mayGo)
     const written = coreWrite.apply(this, arguments);
+    if (change) change.written = written;
     return key ? edits.write(key, written) : written;
   };
   // Every save passes here, right before its write: it goes out only for the sound it was asked for (`saveFor`), with no
@@ -328,15 +335,191 @@
     return coreRefreshLists.apply(this, arguments);
   };
 
+  // Every preset change (29) is answered with type 30: field 4 = 1 means taken. Without it the pedal refused and stays on
+  // its preset. Type 30 names no preset, so only one change is out at a time: the next one is sent once the one before it
+  // has its answer (and, refused, once that is verified). One without an answer hooks.answerMs after it went out on the
+  // link is retired, and no change is sent until a read asked for after that was answered (`desynced`): a late answer
+  // would have come before it. A change still to go out is dropped when unsaved edits show up after it was asked for.
+  // selectPreset's promise carries its own `change`:
+  // answered (resolves true / false; never without an answer), result ('taken' | 'refused' | 'unanswered' | 'unsent',
+  // always resolves), refused, why (resolves the text, once refused) and unsafe (unsaved edits may be on the pedal: it
+  // said so while the change was out, or nothing confirms where it is). `presetChange` is the latest one sent.
+  let presetChange = null, unansweredChanges = [], turn = null;   // turn: the result of the last change asked for
+  // Never reset: a run that switches presets compares them with what they were when it started.
+  let dirtyReports = 0, unsafeSwitches = 0;
+  const noteDirty = () => { if (state.presetDirty) dirtyReports++; };
+  const markUnsafe = (change) => { if (!change.unsafe) { change.unsafe = true; unsafeSwitches++; } };
+  // Marks a change the pedal reported unsaved edits during: a later clean report does not undo it.
+  const checkDirty = (change) => { if (dirtyReports > change.dirtyBase) markUnsafe(change); };
+
+  // What the pedal's answers can be tied to. `order` counts the requests and retirements; `askOrder`: when the oldest
+  // request of each kind still to be answered went out. A "certain" answer can only be the one to that request.
+  let order = 0, desyncedAt = 0, desynced = false, certainAnswers = 0, readsAtCertain = 0, sending = null;
+  const askOrder = { state: 0, lists: 0 }, outgoing = new WeakMap();
+  const coreMayGo = fxReads.mayGo;
+  fxReads.mayGo = function (payload) {   // the core calls it right before the packet goes out on the link
+    const change = outgoing.get(payload);
+    if (change && held(change)) { drop(change); return false; }
+    const kind = frameType(payload) === 1 ? (payload.length === 8 ? 'lists' : 'state') : null;
+    const first = kind && !fxReads.kinds[kind].asked.length;
+    const go = coreMayGo.apply(this, arguments);
+    if (go && first) askOrder[kind] = ++order;
+    if (go && change) arm(change);
+    return go;
+  };
+  const coreAnswered = fxReads.answered;
+  fxReads.answered = function (kind = 'state', whole = true) {
+    const k = fxReads.kinds[kind], certain = k.asked.length === 1 && k.clean && whole;
+    if (certain && desynced && askOrder[kind] > desyncedAt) desynced = false;
+    if (certain && kind === 'state') { certainAnswers++; readsAtCertain = stateReads; }
+    return coreAnswered.apply(this, arguments);
+  };
+  const held = (change) => desynced || unsafeSwitches > change.unsafeBase ||
+    (!change.consent && (Boolean(state.presetDirty) || dirtyReports > change.reportBase));
+  function drop(change) {
+    change.held = true;
+    unselect(change);
+    const text = 'Preset ' + change.preset + ' was not loaded: ' + (desynced ? 'the pedal did not answer the last preset change, so it is being read again. Try once more, or click Refresh.'
+      : 'unsaved edits may be on the pedal. Save or discard them, or choose it again.');
+    log(text);
+    change.settle('unsent');
+    hooks.presetHeld(text);
+  }
+  function arm(change) {
+    change.armed = true;
+    unansweredChanges.push(change);
+    change.timer = setTimeout(() => retire(change, 'no answer (type 30) from the pedal'), hooks.answerMs);
+  }
+  // It went out, or may have, and has no answer: one can still come, so nothing more is sent until resynchronised.
+  function retire(change, why) {
+    clearTimeout(change.timer);
+    unansweredChanges = unansweredChanges.filter((c) => c !== change);
+    log('Preset change to preset ' + change.preset + ': ' + why);
+    markUnsafe(change);
+    desynced = true;
+    desyncedAt = ++order;
+    change.settle('unanswered');
+    resync();
+  }
+  // A change that was never sent leaves the pedal where it was: so does the editor, without waiting for the read.
+  function unselect(change) {
+    if (change.previous === null || state.selectedPreset !== change.preset) return;   // (null: the core was not asked)
+    state.selectedPreset = loadedPreset = change.previous;
+    renderPresetSelect();
+  }
+
+  // Reads the state with no other read out before it; true when the answer can only be the one to this request.
+  async function readForSure(timeoutMs = 6000) {
+    const link = lists.link, gone = () => !state.connected || lists.link !== link;
+    const none = () => !fxReads.kinds.state.asked.length && !fxReads.kinds.lists.asked.length;
+    if (!(await waitUntil(() => gone() || (!presetLoading() && state.stateMode === 'idle' && none()), 6000)) || gone()) return false;
+    const before = certainAnswers;
+    requestCurrentPresetState();
+    const ok = await waitUntil(() => gone() || (certainAnswers > before && stateReads > readsAtCertain), timeoutMs);
+    if (ok && !gone()) return true;
+    if (state.stateMode === 'current' && !state.stateBytes.length) state.stateMode = 'idle';
+    return false;
+  }
+  let resyncing = false;
+  async function resync() {
+    if (resyncing || !state.connected) return;
+    resyncing = true;
+    try { await readForSure(); } finally { resyncing = false; }
+  }
+  function newChange(preset) {
+    const change = { preset, from: null, refused: false, unsafe: false, held: false, armed: false, previous: null, why: null, sent: null, written: null, timer: null,
+      dirtyBase: 0, reportBase: dirtyReports, unsafeBase: unsafeSwitches,
+      consent: Boolean(state.presetDirty) || edits.open() || hooks.editsPending() };   // asked for over edits already there
+    change.answered = new Promise((resolve) => { change.answer = resolve; });
+    change.result = new Promise((resolve) => { change.settle = resolve; });
+    return change;
+  }
+  function onPresetAnswer(f) {
+    const change = unansweredChanges.shift();
+    if (!change) return;
+    clearTimeout(change.timer);
+    change.refused = varintOr(f, 4, 0) !== 1;
+    if (change.refused) change.why = whyRefused(change);
+    else checkDirty(change);
+    change.answer(!change.refused);
+    change.settle(change.refused ? 'refused' : 'taken');
+  }
+  function dropPresetChanges() {
+    for (const c of unansweredChanges) { clearTimeout(c.timer); c.settle('unanswered'); }
+    unansweredChanges = [];
+    presetChange = null;
+    turn = null;
+    desynced = false;
+  }
+  async function whyRefused(change) {
+    const link = lists.link, gone = () => !state.connected || lists.link !== link;
+    // Only a read asked for now says where the pedal is and what it holds: not one already on its way, not the load's own.
+    await new Promise((r) => setTimeout(r, 0));
+    await change.sent;
+    let read = await readForSure();
+    // Without certainty the pedal is still read, to show where it is; it counts for nothing.
+    if (!read) { markUnsafe(change); read = !gone() && await readCurrentState(6000) && !gone(); }
+    const on = read && state.selectedPreset !== change.preset ? state.selectedPreset : 0;
+    if (!on || on !== change.from || state.presetDirty) markUnsafe(change);
+    checkDirty(change);
+    const text = 'The pedal refused to switch to preset ' + change.preset + (on ? '; it is on preset ' + on + '.' : '; the preset it is on could not be read.');
+    log('Preset change refused (type 30 without field 4 = 1): requested preset ' + change.preset + ', pedal reports ' + (on ? 'preset ' + on : 'nothing yet'));
+    if (state.connected && lists.link === link) hooks.presetRefused(text);
+    return text;
+  }
+
+  // Nothing of the effects' values counts as read, imported or the pedal's own until it arrives again.
+  function forgetFxValues() {
+    for (const key of FX_BLOCK_KEYS) {
+      const b = state.blocks[key];
+      if (!b) continue;
+      b.paramsLoaded = false;
+      b.paramsFromCache = false;
+      b.paramsFreshAt = 0;
+      b.paramsFreshByIndex = null;
+      b.importedModel = '';
+      b.importedPreset = 0;
+      for (const p of b.params || []) { delete p.pedalRaw; delete p.pedalValue; }
+    }
+  }
+
   const coreSelectPreset = window.selectPreset;
-  window.selectPreset = function () {
+  window.selectPreset = function (preset) {
     if (!state.connected) return coreSelectPreset.apply(this, arguments);
-    if (!known) { hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
-    noteLoadStarted();   // the core begins the load only once the pedal has taken the write
-    selecting++;
-    const done = coreSelectPreset.apply(this, arguments);
-    loadedPreset = state.selectedPreset;   // the core has set it by now
-    return Promise.resolve(done).finally(() => { selecting--; });
+    if (!known) { presetChange = null; hooks.unread(); return Promise.resolve(); }   // it may hold unsaved edits, which a change would drop
+    const self = this, args = arguments, link = lists.link, change = newChange(Number(preset)), before = turn;
+    const rejected = () => { const none = Promise.resolve(); none.change = change; drop(change); resync(); return none; };
+    if (desynced) return rejected();
+    // The next change waits for this one's answer, and for what a refusal turns out to have left.
+    const mine = turn = change.result.then((r) => (r === 'refused' ? change.why : r)).then(() => {});
+    mine.then(() => { if (turn === mine) turn = null; });
+    const send = () => {
+      noteLoadStarted();   // the core begins the load only once the pedal has taken the write
+      selecting++;
+      change.from = loadedPreset;
+      change.dirtyBase = dirtyReports;
+      presetChange = change;
+      if (change.preset === state.selectedPreset) forgetFxValues();   // loaded again: what was read or edited is gone
+      sending = change;
+      change.previous = state.selectedPreset;
+      const done = coreSelectPreset.apply(self, args);
+      sending = null;
+      change.sent = Promise.resolve(done).catch(() => {});
+      loadedPreset = state.selectedPreset;   // the core has set it by now
+      Promise.resolve(change.written).then((ok) => {
+        if (ok || change.held) return;
+        if (!change.armed) { unselect(change); change.settle('unsent'); return; }   // it never went out
+        if (unansweredChanges.includes(change)) retire(change, 'the Bluetooth write failed');   // the pedal may have it all the same
+      });
+      return Promise.resolve(done).finally(() => { selecting--; });
+    };
+    const call = !before ? send() : before.then(() => {
+      if (!state.connected || lists.link !== link || !known) { change.settle('unsent'); return; }
+      if (held(change)) { drop(change); return; }
+      return send();
+    });
+    call.change = change;
+    return call;
   };
 
   // ------------------------------------------------------------------ state reads
@@ -353,6 +536,7 @@
   };
   function noteStateRead({ models = true, tempo = true } = {}) {
     stateReads++;
+    noteDirty();
     if (awaited.asked) awaited.load = false;
     if (!awaited.load) {
       if (known && state.selectedPreset !== loadedPreset) { presetLoads++; dropQueuedEdits(); }   // the pedal is on another one than it last said
@@ -474,7 +658,10 @@
       const n = travel(range, raw);
       if (target.block) {
         const p = expressionAmountParam(state.blocks[target.block]);
-        if (p) set(() => p.value, (v) => { p.value = v; }, normalizedToParamValue(p, n));
+        if (p) {
+          delete p.pedalRaw;   // the pedal moved it: its float is no longer the one last read
+          set(() => p.value, (v) => { p.value = v; }, normalizedToParamValue(p, n));
+        }
       } else if (['gain', 'bass', 'mid', 'treble'].includes(target.key)) {
         set(() => state.amp[target.key], (v) => { state.amp[target.key] = v; }, Math.round(n * 255));
       } else if (target.key === 'level') {
@@ -647,14 +834,15 @@
     recentFXParam = { raw, at: Date.now() };
     const next = normalizedToParamValue(p, raw / 255);
     if (p.value !== next && (!notEnum(p) || Math.abs(paramValueToNormalized(p) * 255 - raw) > 0.5)) edits.movedOnPedal();   // (not our own write, rounded)
-    if (p.value !== next) {
-      p.value = next;
-      if (block.paramsLoaded) {   // only this value is now known: a saved set stays marked as saved
-        block.paramsPreset = state.selectedPreset;
-        saveCurrentFxParamCache(FX_BLOCK_KEYS[s]);
-      }
-      render();
+    const moved = p.value !== next, finer = p.pedalRaw !== raw / 255;   // (a step too small to show still counts)
+    p.value = next;
+    p.pedalRaw = raw / 255;
+    p.pedalValue = next;
+    if ((moved || finer) && block.paramsLoaded) {   // only this value is now known: a saved set stays marked as saved
+      block.paramsPreset = state.selectedPreset;
+      saveCurrentFxParamCache(FX_BLOCK_KEYS[s]);
     }
+    if (moved) render();
     return true;
   }
 
@@ -708,8 +896,9 @@
         return true;
       }
     } catch (err) { log('ERROR: live report ' + type + ': ' + err.message); return true; }
+    if (type === MSG.SetPresetSlotsResponse) onPresetAnswer(framePayloadFields(data));
     pedalChanged = type === MSG.SetPresetSlotsRequest;
-    try { return coreTyped.apply(this, arguments); } finally { pedalChanged = false; }
+    try { return coreTyped.apply(this, arguments); } finally { pedalChanged = false; if (type === MSG.PresetDirtyStateChanged) noteDirty(); }
   };
 
   // Disconnect (or demo stop): drop every timer and what the pedal last reported.
@@ -719,6 +908,7 @@
     recentFXParam = null;
     noteLoadStarted();
     known = false;
+    dropPresetChanges();
     Object.assign(lists, { change: 0, known: 0, asked: [], reading: false, link: lists.link + 1, moves: 0, placed: 0 });
     if (state.stateMode === 'lists') state.stateMode = 'idle';
   }
@@ -726,6 +916,11 @@
   window.NanoLive = {
     MSG: LIVE_MSG, hooks, edits, editKey, exactBytes, withExactBytes, gate, presetToken, presetSettled,
     saveFor, loadStarts, get readLate() { return readLate; },
+    get presetChange() { return presetChange; },
+    get dirtyReports() { return dirtyReports; },       // times the pedal said the preset has unsaved changes
+    get unsafeSwitches() { return unsafeSwitches; },   // changes that may have left unsaved edits, or an unconfirmed preset
+    checkDirty,
+    get desynced() { return desynced; },   // a change went unanswered and nothing asked since was answered yet
     presetKnown,   // demo mode fills the state in without a read
     readCurrentState, noteStateRead, get stateReads() { return stateReads; },
     scheduleStateRefresh, cancelStateRefresh,

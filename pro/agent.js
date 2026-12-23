@@ -674,15 +674,16 @@
         U.toast('An assistant asked to load preset ' + n + ': save or discard your edits first.');
         refuseWith(C.errors.unsavedEdits);
       }
-      await U.goToPreset(n);
-      if (state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
+      const outcome = await U.goToPreset(n);
+      if (outcome === 'unanswered') refuseWith('The pedal did not confirm switching to preset ' + n + '.');
+      if (outcome !== 'taken' || state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
       const lines = ['loaded preset ' + n + ' ' + quote(U.presetName(n))];
       return { line: lines[0], result: live(lines, { number: n, name: pname(n) }) };
     },
     async discard_edits() {
       const n = state.selectedPreset;
       if (U.ui.presetUnknown) refuseWith(U.presetUnknownWhy());
-      if (!(await U.discardNow())) refuseWith('The pedal did not confirm stopping the preview, so the edits were kept.');
+      if (!(await U.discardNow())) refuseWith('The edits were not discarded for sure: the pedal did not confirm stopping the preview or reloading the preset.');
       // Answer once the editor no longer counts the edits (the pedal's report comes back after the reload): a
       // select_preset right after this would be refused otherwise (hardware session 2026-11-24).
       await waitUntil(() => !U.isDirtyNow(), 3000);

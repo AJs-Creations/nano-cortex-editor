@@ -1516,12 +1516,15 @@ function applyFXModelsFromCurrentState(fields) {
         // only when this block has not been read for the selected preset.
         const modelChanged = block.model !== model.name;
         const presetChanged = block.paramsPreset !== state.selectedPreset;
-        if (modelChanged || (isPresetLoad && presetChanged)) {
+        // A load, also of the same preset again (discard, read-back), starts over: nothing of before counts as read.
+        if (modelChanged || isPresetLoad) {
           block.model = model.name;
           block.params = structuredClone(model.params || []);
           block.paramsLoaded = false;
           block.paramsFromCache = false;
           block.paramsPreset = state.selectedPreset;
+          block.importedModel = '';
+          block.importedPreset = 0;
           block.originalFloats = null;
           block.originalModel = null;
           block.originalPreset = null;
@@ -2085,7 +2088,7 @@ function saveCurrentFxParamCache(blockKey) {
       const floats = new Array(block.params.length);
       for (const param of block.params) {
         const wireIndex = param.wireIndex === undefined ? param.index : param.wireIndex;
-        floats[wireIndex] = paramValueToNormalized(param);
+        floats[wireIndex] = paramRaw(param);
       }
       if (floats.every(Number.isFinite)) saveFxParamCache(blockKey, floats);
     }
@@ -2276,6 +2279,9 @@ function applyFloatValuesToBlock(blockKey, floats) {
         const param = block.params.find(p => (p.wireIndex === undefined ? p.index : p.wireIndex) === index);
         if (!param) return;
         param.value = normalizedToParamValue(param, normalized);
+        // The pedal's own float, which the value shown is a rounding of: kept for as long as that value stays.
+        param.pedalRaw = normalized;
+        param.pedalValue = param.value;
       });
     }
 
@@ -2609,7 +2615,7 @@ function encodeInt32(value) {
 function presetChangeFrame(presetIndex) {
       const slots = state.presetSlots;
       const slotIndex = [slots.a1, slots.b1, slots.a2, slots.b2].indexOf(presetIndex);
-      const currentSlot = slotIndex === -1 ? PRESET_SLOT_OTHER : slotIndex;
+      const currentSlot = slotIndex === 0 || slotIndex === 1 ? slotIndex : PRESET_SLOT_OTHER;
       return buildFrame([
         0x18, 0x00,
         0x20, ...encodeVarint(presetIndex),
@@ -4506,6 +4512,10 @@ function paramDisplayValue(param) {
       return readableValue(param.value, meta.unit, decimals);
     }
 
+function paramRaw(param) {
+      return Number.isFinite(param.pedalRaw) && param.value === param.pedalValue ? param.pedalRaw : paramValueToNormalized(param);
+    }
+
 function paramValueToNormalized(param) {
       const meta = param.meta || rangeMeta(0, 10, 0.1, '', 1);
 
@@ -4517,14 +4527,16 @@ function paramValueToNormalized(param) {
       return shareToTravel(meta, clamp((Number(param.value) - meta.min) / (meta.max - meta.min), 0, 1));
     }
 
-async function setFXParam(blockKey, param, rawValue = null, fromPreset = false) {
+async function setFXParam(blockKey, param, rawValue = null, fromPreset = false, exact = false) {
       const cfg = blockSlotConfig[blockKey];
       if (!cfg) return;
       if (!fromPreset && state.blocks[blockKey]) state.blocks[blockKey].fxPresetActive = -1;   // changed by hand
 
       if (rawValue !== null && rawValue !== undefined) param.value = rawValue;
 
-      const normalized = paramValueToNormalized(param);
+      // An edit, also to the value already shown: the pedal's float is gone. `exact` writes param.pedalRaw as it is (a file's).
+      if (!exact || param.value !== param.pedalValue) { delete param.pedalRaw; delete param.pedalValue; }
+      const normalized = paramRaw(param);
 
       const payload = new Uint8Array([
         0x0F, 0xC0,

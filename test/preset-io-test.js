@@ -1345,6 +1345,28 @@ async function run() {
     }
   }
 
+  // ------------------------------------------------------------------ the pedal's own effect floats
+  {
+    const rawState = sampleState();
+    rawState.blocks.post2 = makeBlock('Analog Delay', true);
+    const sync = rawState.blocks.post2.params.find((p) => p.name === 'Sync Note');
+    Object.assign(sync, { value: 7, pedalValue: 7, pedalRaw: 0.5 });
+    const run = () => IO.serializePreset({
+      formatVersion: F.VERSION, state: rawState, presetNumber: 2, presetName: 'Raw floats', activeCaptureSlot: 1, activeIRSlot: 1,
+      selectedIRIsFactory: true, cabToneKnown: () => true, gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
+    });
+    const kept = run(), keptCheck = checker.check(kept.json);
+    check('the pedal’s Sync Note float 0.5 is exported as 0.5 and passes the format check without warnings',
+      kept.ok && keptCheck.ok && keptCheck.warnings.length === 0 && kept.data.preset.effects.post2.params['Sync Note'].raw === 0.5,
+      { err: kept.error, warnings: keptCheck.warnings, p: kept.data && kept.data.preset.effects.post2.params['Sync Note'] });
+    const plan = IO.planImport({ preset: kept.data.preset, pedal: {}, effects });
+    const planned = plan.effects.post2.params.find((p) => p.name === 'Sync Note');
+    check('… and an import plans that float as exact', planned.raw === 0.5 && planned.exact === true, planned);
+    sync.value = 8;
+    const edited = run().data.preset.effects.post2.params['Sync Note'];
+    check('… and an edited value is exported with its own raw', Math.abs(edited.raw - 8 / 13) < 1e-6, edited);
+  }
+
   console.log(`\n${passed}/${passed + failed} passed`);
   process.exitCode = failed ? 1 : 0;
 }

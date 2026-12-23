@@ -485,6 +485,36 @@
   const presetUnread = () => NanoLive.readLate ? PRESET_MISSING : 'This preset is still being read from the pedal.';
   NanoLive.hooks.readMissing = () => { toast(PRESET_MISSING); };
   NanoLive.hooks.unread = () => { toast(presetUnread()); ui.sideSig = ''; render(); };
+  NanoLive.hooks.presetRefused = (text) => { toast(text); ui.sideSig = ''; render(); };
+  NanoLive.hooks.presetHeld = NanoLive.hooks.presetRefused;
+  // True from the first sign of unsaved edits after this call on, whatever a later read says: for runs that switch presets.
+  // reports: false for a run that edits presets itself (a restore), where the pedal's mark is its own until the save.
+  function unsavedLatch({ reports = true } = {}) {
+    const marks = NanoLive.dirtyReports, switches = NanoLive.unsafeSwitches;
+    let seen = false;
+    return () => seen || (seen = Boolean(isDirtyNow()) || NanoLive.unsafeSwitches > switches || (reports && NanoLive.dirtyReports > marks));
+  }
+  // Sends a preset change and waits for its own answer: 'taken' | 'refused' | 'unanswered' | 'unsent'.
+  async function switchResult(call) {
+    await call;
+    return call.change ? call.change.result : 'unsent';
+  }
+  // Loads preset n for a caller that goes on with it. { refused: text } once the pedal has refused the change,
+  // { unconfirmed: true } without an answer; else { ok }, whether its state came within timeoutMs (demo mode: true, the
+  // caller fills the preset in with demo.load). dirty: unsaved edits may be on the pedal, so nothing may follow.
+  async function changePreset(n, timeoutMs) {
+    const settled = ui.demo ? null : waitForPresetState(n, timeoutMs);
+    const call = selectPreset(n), change = call.change;
+    const result = await switchResult(call);
+    if (result === 'refused') {
+      const refused = await change.why;
+      return { ok: false, refused, dirty: change.unsafe };
+    }
+    if (result !== 'taken') return { ok: false, unconfirmed: true, dirty: true };
+    const ok = ui.demo || await settled;
+    NanoLive.checkDirty(change);
+    return { ok, dirty: change.unsafe };
+  }
   function presetUnreadRefuses() {
     if (!state.connected || NanoLive.presetSettled()) return false;
     toast(presetUnread());
@@ -663,7 +693,13 @@
     const n = state.selectedPreset;
     ui.lastAction = 'Discarding edits\u2026'; renderStatus();
     state.exp.loaded = false;   // the pedal reloads the saved set too; read it again
-    await selectPreset(n);
+    const call = selectPreset(n), result = await switchResult(call);
+    if (result !== 'taken') {   // (a refusal says so itself)
+      ui.lastAction = '';
+      if (call.change && result !== 'refused') toast('The pedal did not confirm reloading preset ' + n + ', so the edits may still be there.');
+      render();
+      return false;
+    }
     if (ui.demo) demo.load(n);
     ui.lastAction = '';
     toast('Edits discarded; preset ' + n + ' reloaded');
@@ -763,9 +799,10 @@
     const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
       : !covers() ? 'What changed after that may not be in it, so the editor stays on preset ' + sound.n + '.' : '';
     if (stay) { toast(told + '. ' + stay); render(); return ''; }
-    await selectPreset(n);
-    if (ui.demo) demo.load(n);
-    toast(told);
+    const call = selectPreset(n);
+    await call;
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
+    toast(await switchResult(call) === 'taken' ? told : told + '. The pedal did not confirm switching to it.');
     render();
     scrollPresetIntoView();
     return '';
@@ -797,7 +834,13 @@
     if (ui.demo) demo.erase(n);
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
-    if (n === state.selectedPreset) { state.exp.loaded = false; await selectPreset(n); if (ui.demo) demo.load(n); }
+    if (n === state.selectedPreset) {
+      state.exp.loaded = false;
+      const call = selectPreset(n);
+      await call;
+      if (ui.demo && !(call.change && call.change.held)) demo.load(n);
+      if (await switchResult(call) !== 'taken') toast('Preset ' + n + ' deleted, but the pedal did not confirm reloading it.');
+    }
     render();
   }
   // The pedal is about to drop the sound on screen without a preset change (its preset is deleted, or its edits go with a
@@ -2183,6 +2226,7 @@
     return coreTypedForDirty.apply(this, arguments);
   };
   const editPending = () => NanoLive.edits.open() || (editWrites.lastSentAt > editWrites.lastReportAt && Date.now() - editWrites.lastSentAt < 300);
+  NanoLive.hooks.editsPending = editPending;
 
   // A preset switch drops unsaved edits on the pedal, a pending tempo commit included.
   const coreSelectPreset = window.selectPreset;
@@ -2755,10 +2799,10 @@
   }
 
   async function switchForScan(n) {
-    const settled = ui.demo ? null : waitForPresetState(n, 4000);
-    await selectPreset(n);
+    const change = await changePreset(n, 4000);
+    if (change.refused || change.unconfirmed) return false;
     if (ui.demo) { demo.load(n); await new Promise(r => setTimeout(r, 40)); return true; }
-    return settled;
+    return change.ok;
   }
   // Resolves true when the scan ran (completely or stopped part-way), false when it did not start.
   async function scanUsage() {
@@ -2782,12 +2826,13 @@
         else { const slot = activeIRSlot(); if (slot) add(res.cabs, slot, n); }
       }
     };
+    const unsaved = unsavedLatch();
     log('Slot usage scan: ' + todo.length + ' presets, starting from preset ' + origin);
     try {
       if (todo.includes(origin)) { note(origin); res.scanned++; }   // the preset we're on needs no switch
       for (const n of todo) {
         if (n === origin) continue;
-        if (ui.scanStop || !here() || isDirtyNow()) break;
+        if (ui.scanStop || !here() || unsaved()) break;
         ui.lastAction = 'Scanning presets ' + (res.scanned + 1) + '/' + todo.length + '\u2026';
         renderStatus(); refreshUsagePop();
         if (!(await switchForScan(n))) { log('Slot usage scan: preset ' + n + ' did not answer, stopping.'); break; }
@@ -2796,7 +2841,9 @@
         res.scanned++;
       }
     } finally {
-      if (here() && state.selectedPreset !== origin) {
+      if (here() && state.selectedPreset !== origin && unsaved()) {   // going back would drop them
+        toast('Unsaved edits on the pedal: the scan stayed on preset ' + state.selectedPreset + ' instead of going back to ' + origin + '.');
+      } else if (here() && state.selectedPreset !== origin) {
         ui.lastAction = 'Returning to preset ' + origin + '\u2026'; renderStatus();
         await switchForScan(origin);
       }
@@ -2894,10 +2941,15 @@
     if (!(await stopAnyAudition('the preset switch'))) { ui.sideSig = ''; render(); return; }
     if (dirty && movedAway(sound, undone) || !covered()) return;
     if (await otherPreset(seen, undone, () => pick !== picks)) return;
-    await selectPreset(n);
-    if (ui.demo) demo.load(n);
+    const call = selectPreset(n);
+    await call;
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
     render();
     scrollPresetIntoView();
+    if (!call.change) return;
+    const result = await switchResult(call);
+    if (result === 'refused') await call.change.why;
+    return result;
   }
   const goToPresetSoon = debounce(goToPreset, 220);
 
@@ -4578,7 +4630,8 @@
     const before = NanoLive.stateReads;
     state.exp.loaded = false;
     const reloading = selectPreset(current), reloaded = { ...sound, token: NanoLive.presetToken() };
-    await reloading;
+    const result = await switchResult(reloading);
+    if (result !== 'taken') { if (result !== 'refused') toast('The pedal did not confirm reloading the saved preset.'); return false; }
     if (ui.demo) demo.load(current);
     if (!(await waitUntil(() => !state.protocol.presetLoad && NanoLive.stateReads > before, 7000))) {
       toast('The pedal did not confirm reloading the saved preset.');
@@ -4818,7 +4871,7 @@
             { label: 'Export preset\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doExportPreset() },
             { label: 'Import preset here\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doImportPreset() },
           ] : []),
-          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { if (i !== state.selectedPreset) await goToPreset(i, seen); if (state.selectedPreset === i) doRename(); } },
+          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { const r = i !== state.selectedPreset ? await goToPreset(i, seen) : undefined; if ((!r || r === 'taken') && state.selectedPreset === i) doRename(); } },
           '-',
           { label: empty ? 'Save current sound here\u2026' : 'Save current sound over this preset\u2026', disabled: !state.connected || i === state.selectedPreset, action: () => doSaveAs(i) },
           '-',
@@ -7212,8 +7265,11 @@
         if (!p) return false;
         const prevValue = p.value;
         p.value = coerceParamValue(p, paramPlan.value);
+        // A file's raw value is exact: write that, not the rounded value's.
+        const exact = Boolean(paramPlan.exact);
+        if (exact) { p.pedalRaw = paramPlan.raw; p.pedalValue = p.value; }
         noteExpressionLocalOverride(slot, 'param', p);
-        const ok = await runTrackedWrite(() => setFXParam(slot, p));
+        const ok = await runTrackedWrite(() => setFXParam(slot, p, null, false, exact));
         if (env.isLocked()) return false;
         if (!ok) {
           p.value = prevValue;
@@ -8533,6 +8589,7 @@
 
     const backupEnv = {
       ...buildBackupPreflightEnv(),
+      isDirty: unsavedLatch(),
       isBusy: () => false,   // we already claimed ui.backupBusy above
       isStillConnected: () => here(),
       getAppVersion: () => LINKS.version || null,
@@ -8597,23 +8654,20 @@
       async loadAndSettlePreset(n, { timeoutMs = 5000, retries = 1, originRestore = false } = {}) {
         for (let attempt = 0; attempt <= retries; attempt++) {
           if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+          if (backupEnv.isDirty()) return { ok: false, dirty: true, error: 'Unsaved edits on the pedal: nothing more was switched.' };
           if (ui.demo && demo.hooks.failPresetLoad && (demo.hooks.failPresetLoad === n || (Array.isArray(demo.hooks.failPresetLoad) && demo.hooks.failPresetLoad.includes(n)))) {
             continue;
           }
+          const change = await changePreset(n, timeoutMs);
+          if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+          if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };   // asked again it says the same
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
           if (ui.demo) {
-            await selectPreset(n);
-            if (!here()) return { ok: false, error: 'Pedal disconnected.' };
             demo.load(n);
             NanoLive.presetKnown();
             await new Promise((r) => setTimeout(r, backupTiming.demoStepDelayMs !== undefined ? backupTiming.demoStepDelayMs : 25));
             if (!here()) return { ok: false, error: 'Pedal disconnected.' };
-          } else {
-            const settled = waitForPresetState(n, timeoutMs);
-            await selectPreset(n);
-            const okState = await settled;
-            if (!here()) return { ok: false, error: 'Pedal disconnected.' };
-            if (!okState || Number(state.selectedPreset) !== n || !NanoLive.presetSettled()) continue;
-          }
+          } else if (!change.ok || Number(state.selectedPreset) !== n || !NanoLive.presetSettled()) continue;
           if (originRestore) return { ok: true };
           const sRes = await settlePresetData(n, { timeoutMs });
           if (sRes.ok) return { ok: true };
@@ -9517,12 +9571,13 @@
 
     const isLiveMuteOn = () => Boolean(!muteLost && dev.restoreMuteConfirmedOn && dev.reportedMuteOutputRaw === 1);
 
+    const restoreUnsaved = unsavedLatch({ reports: false });
     const checkSwitchSafety = (extraGuard) => {
       if (!here()) return { ok: false, code: 'disconnected', error: 'Pedal disconnected.' };
       if (unmuteAborted) return { ok: false, code: 'unmute_aborted', error: 'Restore aborted due to Settings unmute attempt.' };
       if (cancelRequested) return { ok: false, code: 'cancelled', error: 'Restore cancelled before preset switch.' };
       if (!isLiveMuteOn()) return { ok: false, code: 'mute_lost', error: 'Mute Guitar Output ON is no longer confirmed; refusing preset switch.' };
-      if (isDirtyNow()) return { ok: false, code: 'dirty', error: 'Unsaved edits are present; refusing preset switch to avoid clearing edits.' };
+      if (restoreUnsaved()) return { ok: false, code: 'dirty', error: 'Unsaved edits are present; refusing preset switch to avoid clearing edits.' };
       if (typeof extraGuard === 'function') {
         const why = extraGuard();
         if (why) return { ok: false, code: why, error: 'Preset switch blocked (' + why + ').' };
@@ -9532,6 +9587,7 @@
 
     const restoreEnv = {
       ...buildRestorePreflightEnv(),
+      isDirty: restoreUnsaved,
       isBusy: () => false,   // already claimed ui.restoreBusy above
       isStillConnected: () => here(),
       isPresetEmpty: (n) => presetEmpty(n),
@@ -9589,20 +9645,18 @@
             }
             continue;
           }
+          const change = await changePreset(n, timeoutMs);
+          if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
+          if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
           if (ui.demo) {
-            await selectPreset(n);
-            if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
             demo.load(n);
             NanoLive.presetKnown();
             await new Promise((r) => setTimeout(r, restoreTiming.demoStepDelayMs !== undefined ? restoreTiming.demoStepDelayMs : 25));
             if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
             return { ok: Number(state.selectedPreset) === n };
           }
-          const settled = waitForPresetState(n, timeoutMs);
-          await selectPreset(n);
-          const okState = await settled;
-          if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
-          if (okState && Number(state.selectedPreset) === n && NanoLive.presetSettled()) return { ok: true };
+          if (change.ok && Number(state.selectedPreset) === n && NanoLive.presetSettled()) return { ok: true };
         }
         return { ok: false, error: 'Preset ' + n + ' did not respond in time.' };
       },
@@ -9659,19 +9713,19 @@
               return { ok: false, reason: 'origin_conflict' };
             }
           }
-          const ok = Number(state.selectedPreset) === originPreset && !isDirtyNow() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted;
+          const ok = Number(state.selectedPreset) === originPreset && !restoreUnsaved() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted;
           if (ok) originVerifiedRawSeq = lastRawStateSeq;
           return { ok, reason: ok ? '' : 'origin_changed' };
         }
         const rawCheck = checkRawWindow(true);
-        const ok = Boolean(rawCheck.ok && Number(state.selectedPreset) === originPreset && NanoLive.presetSettled() && !isDirtyNow() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted);
+        const ok = Boolean(rawCheck.ok && Number(state.selectedPreset) === originPreset && NanoLive.presetSettled() && !restoreUnsaved() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted);
         if (ok) originVerifiedRawSeq = lastRawStateSeq;
         return { ok, reason: ok ? '' : (rawCheck.reason || 'origin_changed') };
       },
       checkOriginStillUnanimous(originPreset) {
         if (!here()) return 'Pedal disconnected before restoring Mute OFF.';
         if (cancelRequested || unmuteAborted) return 'Restore cancelled before restoring Mute OFF.';
-        if (isDirtyNow()) return 'Unsaved edits appeared before restoring Mute OFF.';
+        if (restoreUnsaved()) return 'Unsaved edits appeared before restoring Mute OFF.';
         if (Number(state.selectedPreset) !== originPreset || state.emptyPresets.has(originPreset)) {
           return 'Origin preset changed or became empty before restoring Mute OFF.';
         }
@@ -9759,9 +9813,11 @@
         const beforeRawSeq = lastRawStateSeq;
         if (!ui.demo) cabTone.forget();
 
+        const change = await changePreset(n, timeoutMs);
+        if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
+        if (change.refused) return { ok: false, refused: true, dirty: change.dirty, actual: null, error: change.refused };
+        if (change.dirty) return { ok: false, unconfirmed: true, dirty: true, actual: null, error: 'The pedal did not confirm a clean reload of Preset ' + n + '.' };
         if (ui.demo) {
-          await selectPreset(n);
-          if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
           demo.load(n);
           NanoLive.presetKnown();
           if (readExpression) {
@@ -9773,10 +9829,7 @@
           await new Promise((r) => setTimeout(r, restoreTiming.demoStepDelayMs !== undefined ? restoreTiming.demoStepDelayMs : 25));
           if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
         } else {
-          const settled = waitForPresetState(n, timeoutMs);
-          await selectPreset(n);
-          const okState = await settled;
-          if (!okState || !here() || Number(state.selectedPreset) !== n || NanoLive.stateReads <= beforeReads) {
+          if (!change.ok || !here() || Number(state.selectedPreset) !== n || NanoLive.stateReads <= beforeReads) {
             return { ok: false, actual: null, error: 'Could not read back Preset ' + n + ' after saving.' };
           }
           if (expectCabTone && cabTone.freshAt < readStartedAt) {
@@ -10645,6 +10698,7 @@
     const field = (n, bytes) => [...encodeVarint((n << 3) | 2), ...encodeVarint(bytes.length), ...bytes];
     let running = false;
     let origWait = null;
+    let refused = null;   // the last preset change it refused: { preset, stays }
 
     // Test hooks for a newer pedal: ?demoFirmware=2.3.0 reports that firmware; ?demoUnknown=post2:7E makes that
     // slot report an effect id the tables don't have (on every preset), through the same model parse as a pedal's dump.
@@ -10758,6 +10812,7 @@
           if (state.stateMode === 'current') state.stateMode = 'idle';
           state.protocol.presetLoad = false;
           if (moved.current) { state.selectedPreset = moved.current; moved.current = 0; }   // field 13
+          if (refused && refused.stays && state.selectedPreset === refused.preset) state.selectedPreset = refused.stays;
           applyStateDump();   // the footswitches
           if (audition.capture) {   // the dump's capture, as the core's parse sets it
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
@@ -10802,7 +10857,18 @@
           // answer), hooks.ignoreAssign (not taken either).
           for (const k of FX_BLOCK_KEYS) fx.on[k] = storedOn(state.selectedPreset, k);
           if (!hooks.dropAssignReplies) { notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); }
-        } else { reply(buildFrame([0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
+        } else if (v(9) === 2 || v(9) === 3 || (hooks.refusePreset || []).includes(v(4) + 1)) {
+          // As NanOS 2.3.0 refuses: type 30 without field 4 (06 C0 08 01 1E 00 00 00), and it stays on its preset.
+          // Test hook: hooks.refusePreset [n, …] refuses those presets whatever is sent.
+          refused = { preset: v(4) + 1, stays: NanoLive.presetChange && NanoLive.presetChange.from };
+          reply(buildFrame([0x08, 0x01], MSG.SetPresetSlotsResponse));
+          // Test hook: the pedal holds unsaved edits then, and a later report already says it does not.
+          if (hooks.dirtyOnRefuse) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
+        } else if ((hooks.dropPresetAnswer || []).includes(v(4) + 1)) { refused = null;   // test hook: taken, but the answer gets lost
+        } else { refused = null;
+          // Test hook hooks.dirtyOnSwitch [n, …]: unsaved edits are reported while the change is out, then "clean" again.
+          if ((hooks.dirtyOnSwitch || []).includes(v(4) + 1)) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
+          reply(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
       }
       else if (type === 3) {
         const f = framePayloadFields(bytes);
@@ -11074,7 +11140,7 @@
       state.cabIR.libraryIndex = i + 2; // where the (demo) pedal's library keeps this cab
     }
     function load(n) {
-      if (!running) return;
+      if (!running || (refused && refused.preset === n)) return;
       audition.capture = ''; audition.presetCapture = null;
       if (saved.has(n)) applySnapshot(saved.get(n)); else if (origin[n - 1] <= 24) fromPreset(origin[n - 1]); else blank();
       for (const k of FX_BLOCK_KEYS) { fx.on[k] = state.blocks[k].on; delete fxReads.at[k]; fxReads.off[k] = !fx.on[k]; }
