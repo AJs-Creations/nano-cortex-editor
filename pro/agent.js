@@ -674,8 +674,9 @@
         U.toast('An assistant asked to load preset ' + n + ': save or discard your edits first.');
         refuseWith(C.errors.unsavedEdits);
       }
-      await U.goToPreset(n);
-      if (state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
+      const outcome = await U.goToPreset(n);
+      if (outcome === 'unanswered') refuseWith('The pedal did not confirm switching to preset ' + n + '.');
+      if (outcome === 'refused' || state.selectedPreset !== n) refuseWith('The pedal did not switch to preset ' + n + '.');
       const lines = ['loaded preset ' + n + ' ' + quote(U.presetName(n))];
       return { line: lines[0], result: live(lines, { number: n, name: pname(n) }) };
     },

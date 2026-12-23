@@ -542,6 +542,10 @@
     let cancelled = false;
     let disconnected = false;
     let interruptReason = '';
+    // Latched: once unsaved edits showed (or a refused switch left them unknown), this run switches and unmutes nothing.
+    let dirtyLatched = false;
+    const unsavedEdits = () => dirtyLatched || (dirtyLatched = Boolean(env.isDirty && env.isDirty()));
+    const UNSAVED_STOP = 'Unsaved edits are on the pedal (or could not be ruled out), so the backup stopped switching presets.';
     let storageFailureError = '';
     let lastCompletedPreset = null;
     let done = 0;
@@ -562,6 +566,8 @@
           interruptReason = 'The preset list changed on the pedal during backup.';
           break;
         }
+
+        if (unsavedEdits()) break;
 
         const presetLabel = (env.getPresetName && env.getPresetName(n)) || ('Preset ' + n);
         emitProgress({
@@ -590,6 +596,12 @@
         if (env.isListStillValid && !env.isListStillValid(listToken)) {
           disconnected = true;
           interruptReason = 'The preset list changed while reading preset ' + n + '.';
+          break;
+        }
+
+        if (readRes && readRes.dirty) dirtyLatched = true;
+        if (unsavedEdits()) {   // what is loaded now may hold them: not serialized either
+          if (readRes && readRes.refused) errors.push({ preset: n, message: readRes.error });
           break;
         }
 
@@ -682,6 +694,12 @@
     let muteRestored = !muteWasForcedOn;
     let muteRestoreWarning = '';
 
+    const dirtyStop = unsavedEdits() && !disconnected;
+    if (dirtyStop) {
+      interruptReason = UNSAVED_STOP;
+      errors.push({ preset: null, message: UNSAVED_STOP });
+    }
+
     if (!disconnected && env.isStillConnected()) {
       const currentAfter = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
       if (originIsEmpty) {
@@ -689,6 +707,10 @@
         originSkippedEmpty = true;
         originRestored = !switchedAny;
         originNote = 'Origin Preset ' + originPreset + ' is empty, so it was not reloaded after the backup.';
+      } else if (currentAfter !== originPreset && unsavedEdits()) {
+        originRestored = false;
+        originRestoreWarning = 'Unsaved edits are on the pedal, so it was not switched back to Preset ' + originPreset + ' and Mute Guitar Output was kept ON. Save or discard them, load your preset, then turn Mute off.';
+        errors.push({ preset: originPreset, message: originRestoreWarning });
       } else if (currentAfter !== originPreset) {
         emitProgress({
           phase: 'restore-origin',
@@ -699,6 +721,7 @@
         });
         const backRes = await env.loadAndSettlePreset(originPreset, { timeoutMs: presetTimeoutMs, retries: 1, originRestore: true });
         originRestored = Boolean(backRes && backRes.ok);
+        if (backRes && backRes.dirty) dirtyLatched = true;
         if (!env.isStillConnected()) {
           disconnected = true;
           interruptReason = 'Pedal disconnected while returning to preset ' + originPreset + '.';
@@ -714,6 +737,10 @@
           // Failed origin restore: DO NOT silently unmute onto the wrong preset!
           muteRestored = false;
           muteRestoreWarning = originRestoreWarning;
+        } else if (unsavedEdits()) {
+          muteRestored = false;
+          muteRestoreWarning = 'Unsaved edits are on the pedal, so Mute Guitar Output was kept ON. Save or discard them, then turn Mute off.';
+          errors.push({ preset: null, message: muteRestoreWarning });
         } else {
           emitProgress({
             phase: 'restore-mute',
@@ -722,7 +749,11 @@
             currentPreset: originPreset,
             message: 'Restoring Mute Guitar Output…',
           });
-          const unmuteRes = await env.setAndConfirmMuteOutput(false, { timeoutMs: muteTimeoutMs, retries: 1 });
+          const unmuteRes = await env.setAndConfirmMuteOutput(false, {
+            timeoutMs: muteTimeoutMs,
+            retries: 1,
+            guard: () => (unsavedEdits() ? 'Unsaved edits appeared before restoring Mute OFF.' : ''),
+          });
           if (unmuteRes && unmuteRes.confirmed && isFreshMuteRaw(unmuteRes, 0)) {
             muteRestored = true;
           } else {
@@ -813,7 +844,7 @@
         ? STATES.FAILED
         : cancelled
           ? STATES.CANCELLED
-          : (originFailed || (muteWasForcedOn && !muteRestored))
+          : (dirtyStop || originFailed || (muteWasForcedOn && !muteRestored))
             ? STATES.PARTIAL
             : backupDoc.complete
               ? STATES.DONE
@@ -824,7 +855,7 @@
         ? 'failed'
         : cancelled
           ? 'cancelled'
-          : (originFailed || (muteWasForcedOn && !muteRestored))
+          : (dirtyStop || originFailed || (muteWasForcedOn && !muteRestored))
             ? 'partial'
             : backupDoc.complete
               ? 'complete'
@@ -846,7 +877,7 @@
     const finalManifest = buildManifest({
       state: manifestState,
       inProgress: false,
-      interrupted: Boolean(disconnected || cancelled || originFailed || Boolean(storageFailureError)),
+      interrupted: Boolean(disconnected || cancelled || dirtyStop || originFailed || Boolean(storageFailureError)),
       incomplete: !backupDoc.complete || Boolean(storageFailureError),
       finishedAt,
       originSkippedEmpty,
@@ -894,13 +925,14 @@
       };
     }
 
-    const overallOk = !disconnected && !cancelled && !storageFailureError && !originFailed && !(muteWasForcedOn && !muteRestored);
+    const overallOk = !disconnected && !cancelled && !dirtyStop && !storageFailureError && !originFailed && !(muteWasForcedOn && !muteRestored);
     emitState(finalState);
     return {
       ok: overallOk,
       state: finalState,
       ...(storageFailureError ? { code: 'storage_write_failed', error: storageFailureError } : {}),
       ...(originFailed ? { code: 'origin_restore_failed', error: originRestoreWarning } : {}),
+      ...(dirtyStop ? { code: 'dirty', error: originRestoreWarning || muteRestoreWarning || UNSAVED_STOP } : {}),
       backupId,
       complete: backupDoc.complete,
       backup: backupDoc,
@@ -1900,6 +1932,9 @@
     };
 
     const listToken = env.getListToken ? env.getListToken() : 0;
+    // Latched: a later read that says clean does not undo it, so cleanup neither switches nor unmutes.
+    let dirtyLatched = false;
+    const unsavedEdits = () => dirtyLatched || (dirtyLatched = Boolean(env.isDirty && env.isDirty()));
     const canKeepGoing = () => {
       if (isUnmuteAborted && isUnmuteAborted()) return { ok: false, why: 'unmute_aborted' };
       if (isCancelRequested && isCancelRequested()) return { ok: false, why: 'cancelled' };
@@ -1941,7 +1976,7 @@
           if (!cs || !cs.name || !Number.isInteger(cs.slot)) continue;
           const curName = env.getCaptureSlotName ? env.getCaptureSlotName(cs.slot) : '';
           if (sameName(curName, cs.name)) continue;
-          if (env.isDirty && env.isDirty()) { pauseState = 'dirty'; pauseReason = 'Preset became dirty before restoring capture slot ' + cs.slot + '.'; break; }
+          if (unsavedEdits()) { pauseState = 'dirty'; pauseReason = 'Preset became dirty before restoring capture slot ' + cs.slot + '.'; break; }
           emitProgress({ phase: 'slots', done: completedCount(), total: totalSlots, message: 'Restoring capture slot ' + cs.slot + ' (“' + cs.name + '”)…' });
           const r = env.restoreCaptureSlot ? await env.restoreCaptureSlot(cs) : { ok: false, error: 'Capture slot restore unavailable.' };
           slotResults.push({ kind: 'capture', slot: cs.slot, name: cs.name, ok: Boolean(r && r.ok), warning: (r && r.warning) || null, error: (r && r.error) || null });
@@ -1959,7 +1994,7 @@
             const g = canKeepGoing();
             if (!g.ok) { pauseState = g.why; break; }
             if (!bs || !bs.name || !Number.isInteger(bs.slot)) continue;
-            if (env.isDirty && env.isDirty()) { pauseState = 'dirty'; pauseReason = 'Preset became dirty before restoring cab slot ' + bs.slot + '.'; break; }
+            if (unsavedEdits()) { pauseState = 'dirty'; pauseReason = 'Preset became dirty before restoring cab slot ' + bs.slot + '.'; break; }
             emitProgress({ phase: 'slots', done: completedCount(), total: totalSlots, message: 'Restoring cab slot ' + bs.slot + ' (“' + bs.name + '”)…' });
             const r = env.restoreCabSlot ? await env.restoreCabSlot(bs) : { ok: false, error: 'Cab slot restore unavailable.' };
             slotResults.push({ kind: 'cab', slot: bs.slot, name: bs.name, ok: Boolean(r && r.ok), warning: (r && r.warning) || null, error: (r && r.error) || null });
@@ -2002,7 +2037,7 @@
 
           // Guard against dirty state before switching/operating on a new slot!
           const curPresetBefore = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
-          if (env.isDirty && env.isDirty() && curPresetBefore !== slotNum) {
+          if (curPresetBefore !== slotNum && unsavedEdits()) {
             pauseState = 'dirty';
             pauseReason = 'Refused to switch away from dirty Preset ' + curPresetBefore + ' before restoring Preset ' + slotNum + '.';
             break;
@@ -2027,7 +2062,7 @@
               if (!(await persistChecked({ currentSlot: null })).ok) break;
               continue;
             }
-            if (env.isDirty && env.isDirty()) {
+            if (unsavedEdits()) {
               pauseState = 'dirty';
               pauseReason = 'Cannot delete Preset ' + slotNum + ' while unsaved edits are present.';
               break;
@@ -2096,8 +2131,8 @@
             if (!gAtt.ok) { pauseState = gAtt.why; break; }
             if (attempt > 0) {
               // Guard EVERY retry switch on live confirmed mute ON + !dirty + !cancelled!
-              if (!isLiveMuteConfirmedOn() || (env.isDirty && env.isDirty())) {
-                pauseState = env.isDirty && env.isDirty() ? 'dirty' : 'mute_lost';
+              if (!isLiveMuteConfirmedOn() || (unsavedEdits())) {
+                pauseState = unsavedEdits() ? 'dirty' : 'mute_lost';
                 pauseReason = 'Aborted retry of Preset ' + slotNum + ' because pedal state was dirty or Mute ON was not confirmed.';
                 break;
               }
@@ -2114,8 +2149,8 @@
             // 1. Load target slot i (P0-2: guard EVERY switch & retry on live confirmed mute ON + !dirty + !cancelled!)
             const curNow = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
             if (curNow !== slotNum) {
-              if (!isLiveMuteConfirmedOn() || (env.isDirty && env.isDirty())) {
-                pauseState = env.isDirty && env.isDirty() ? 'dirty' : 'mute_lost';
+              if (!isLiveMuteConfirmedOn() || (unsavedEdits())) {
+                pauseState = unsavedEdits() ? 'dirty' : 'mute_lost';
                 pauseReason = 'Refused to switch to Preset ' + slotNum + ' while dirty or unmuted.';
                 break;
               }
@@ -2126,7 +2161,7 @@
                 canSwitch: () => {
                   const gSw = canKeepGoing();
                   if (!gSw.ok) return gSw.why;
-                  if (env.isDirty && env.isDirty()) return 'dirty';
+                  if (unsavedEdits()) return 'dirty';
                   return '';
                 },
               });
@@ -2135,6 +2170,12 @@
               if (ld && ld.aborted) {
                 pauseState = ld.code || 'cancelled';
                 pauseReason = ld.error || ('Switch to Preset ' + slotNum + ' aborted.');
+                break;
+              }
+              if (ld && ld.dirty) {
+                dirtyLatched = true;
+                pauseState = 'dirty';
+                pauseReason = (ld.error || ('Could not load Preset ' + slotNum + '.')) + ' Unsaved edits may be on the pedal.';
                 break;
               }
               if (!ld || !ld.ok) {
@@ -2215,7 +2256,7 @@
               canSwitch: () => {
                 const gSw = canKeepGoing();
                 if (!gSw.ok) return gSw.why;
-                if (env.isDirty && env.isDirty()) return 'dirty';
+                if (unsavedEdits()) return 'dirty';
                 return '';
               },
             });
@@ -2224,6 +2265,19 @@
             if (rb && rb.aborted) {
               pauseState = rb.code || 'cancelled';
               pauseReason = rb.error || ('Reload of Preset ' + slotNum + ' aborted.');
+              break;
+            }
+
+            if (rb && rb.dirty) dirtyLatched = true;
+            if (rb && rb.refused) {   // asked again it says the same: nothing is applied or saved a second time
+              finalOutcome = {
+                status: 'failed',
+                name: targetPreset.name,
+                warnings: [],
+                diffs: [],
+                error: (rb.error || 'The pedal refused to reload the preset.') + ' Preset ' + slotNum + ' was saved but could not be verified.',
+              };
+              if (dirtyLatched) { pauseState = 'dirty'; pauseReason = finalOutcome.error; }
               break;
             }
 
@@ -2277,7 +2331,7 @@
           if (!Number.isInteger(want) || want < 1 || want > 64) continue;
           const cur = env.getFootswitchPreset ? env.getFootswitchPreset(fs.key) : null;
           if (cur === want) continue;
-          if (env.isDirty && env.isDirty()) { pauseState = 'dirty'; pauseReason = 'Preset dirty before footswitch ' + fs.label + ' restore.'; break; }
+          if (unsavedEdits()) { pauseState = 'dirty'; pauseReason = 'Preset dirty before footswitch ' + fs.label + ' restore.'; break; }
           emitProgress({ phase: 'footswitches', done: completedCount(), total: totalSlots, message: 'Assigning footswitch ' + fs.label + ' to Preset ' + want + '…' });
           const r = env.assignFootswitchQuiet ? await env.assignFootswitchQuiet(fs.key, want - 1) : { ok: false, error: 'Footswitch restore unavailable.' };
           footswitchResults.push({ label: fs.label, preset: want, ok: Boolean(r && r.ok), error: (r && r.error) || null });
@@ -2320,7 +2374,7 @@
       && !(isUnmuteAborted && isUnmuteAborted())
       && env.isStillConnected()
       && isLiveMuteConfirmedOn()
-      && !(env.isDirty && env.isDirty())
+      && !(unsavedEdits())
     );
 
     const verifyOriginUnanimous = async () => {
@@ -2339,7 +2393,7 @@
 
     const paused = Boolean(pauseState);
     if (!paused && env.isStillConnected() && isLiveMuteConfirmedOn() && !(isCancelRequested && isCancelRequested()) && !(isUnmuteAborted && isUnmuteAborted())) {
-      const dirtyNow = Boolean(env.isDirty && env.isDirty());
+      const dirtyNow = Boolean(unsavedEdits());
       const originEmptyNow = Boolean(env.isPresetEmpty && env.isPresetEmpty(originPreset));
       const curAfter = Number(env.getSelectedPreset ? env.getSelectedPreset() : 0);
 
@@ -2378,6 +2432,7 @@
           originRestore: true,
           canSwitch: () => (cleanupStillAllowed() ? '' : 'cleanup_blocked'),
         });
+        if (backRes && backRes.dirty) dirtyLatched = true;
         if (backRes && backRes.ok && cleanupStillAllowed()) {
           const vr = await verifyOriginUnanimous();
           if (vr.ok) {
@@ -2400,7 +2455,7 @@
         if (isCancelRequested && isCancelRequested()) return 'Restore was cancelled before restoring Mute OFF.';
         if (isUnmuteAborted && isUnmuteAborted()) return 'Restore was aborted before restoring Mute OFF.';
         if (!env.isStillConnected()) return 'Pedal disconnected before restoring Mute OFF.';
-        if (env.isDirty && env.isDirty()) return 'Unsaved edits appeared before restoring Mute OFF.';
+        if (unsavedEdits()) return 'Unsaved edits appeared before restoring Mute OFF.';
         if (Number(env.getSelectedPreset ? env.getSelectedPreset() : 0) !== originPreset) return 'Active preset changed away from origin before restoring Mute OFF.';
         if (env.isPresetEmpty && env.isPresetEmpty(originPreset)) return 'Origin preset became empty before restoring Mute OFF.';
         if (typeof env.checkOriginStillUnanimous === 'function') {

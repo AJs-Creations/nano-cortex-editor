@@ -1315,6 +1315,41 @@ async function run() {
         && !res2.ok && res2.state === B.RESTORE_STATES.PARTIAL && res2.slotResults.some((r) => r.kind === 'capture' && r.slot === 25 && !r.ok),
         { jSlotResults: jPaused && jPaused.slotResults, res2State: res2.state, res2Ok: res2.ok, res2Slots: res2.slotResults });
     }
+    // A refused switch with unsaved edits, and a refused read-back.
+    {
+      const run1 = async (arrange) => {
+        const doc = makeTestBackupDoc(new Map([[2, makeBackupPreset('Slot 2')], [3, makeBackupPreset('Slot 3')]]));
+        const imp = await lib.importBackup({ backup: doc, mode: 'add-backup' });
+        const got = await lib.backupGet({ backupId: imp.backupId });
+        const env = makeMockRestoreEnv({ lib, initialUsed: [1, 2, 3], originPreset: 1, initialMute: false });
+        const calls = { loads: [], applies: 0 };
+        const load = env.loadAndSettlePreset, apply = env.applyPresetPlan;
+        env.loadAndSettlePreset = async (n, o) => { calls.loads.push(n); return load.call(env, n, o); };
+        env.applyPresetPlan = async (o) => { calls.applies++; return apply.call(env, o); };
+        arrange(env);
+        const res = await B.runRestore({ validatedBackup: B.validateBackupForRestore({ ...got, checker }), env, presetIO: IO, effects, options: { mode: 'selected', selectedSlots: [2, 3] } });
+        const j = (await lib.restoreJournalGet()).journal;
+        if (j) await lib.restoreJournalClear({ backupId: j.backupId, runToken: j.runToken });
+        return { res, env, calls };
+      };
+      const muteOff = (env) => env.trace.filter((t) => t === 'mute:off').length;
+
+      const sw = await run1((env) => {
+        const load = env.loadAndSettlePreset;
+        env.loadAndSettlePreset = async (n, o) => { const r = await load(n, o); return n === 2 ? { ok: false, refused: true, dirty: true, error: 'Refused.' } : r; };
+      });
+      check('a refused switch that leaves unsaved edits pauses the restore: no other preset, no return home, Mute stays ON',
+        !sw.res.ok && sw.res.pauseState === 'dirty' && sw.calls.loads.join() === '2' && sw.calls.applies === 0 && muteOff(sw.env) === 0,
+        { state: sw.res.state, pauseState: sw.res.pauseState, loads: sw.calls.loads, muteOff: muteOff(sw.env) });
+
+      const rb = await run1((env) => {
+        const read = env.reloadAndReadBackPreset;
+        env.reloadAndReadBackPreset = async (n, o) => { const r = await read.call(env, n, o); return n === 2 ? { ok: false, refused: true, actual: null, error: 'Refused.' } : r; };
+      });
+      check('a refused read-back is not followed by applying and saving that preset again',
+        !rb.res.ok && rb.env.savedSlots.filter((s) => Number(s && s.slot !== undefined ? s.slot : s) === 2).length === 1 && rb.calls.applies === 2,
+        { state: rb.res.state, saved: rb.env.savedSlots, applies: rb.calls.applies });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

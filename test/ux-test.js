@@ -6868,8 +6868,77 @@ async function run() {
         await settle();
         const back = await exported(), writes = await sent(n0);
         check('… an edited parameter drops its float, also when turned back; the untouched one keeps it', back.params['Sync Note'].raw !== 0.5 && Math.abs(back.params['Sync Note'].raw - shown / 13) < 1e-6 && back.params.Mix.raw === f32 && writes.length === 2, JSON.stringify([back.params, writes]));
+        // A change too small to show is still kept (and cached); an edit to the value already shown drops the float.
+        const sub = await js(`(() => {
+          const b = state.blocks.post2, p = b.params.find((q) => q.name === 'Mix'), i = p.wireIndex ?? p.index;
+          b.paramsLoaded = true;
+          const report = (raw) => { const d = buildFrame([0x08, 0x01, 0x18, 3, ...(i ? [0x20, i] : []), 0x2D, ...float32LE(raw)], 99); window.onC305({ target: { value: { buffer: d.buffer } } }); };
+          report(128);
+          const first = p.value;
+          report(128.02);
+          const cached = readFxParamCache()[fxParamCacheKey('post2', b)].floats[i];
+          return { same: p.value === first, raw: p.pedalRaw, cached, want: 128.02 / 255 };
+        })()`);
+        check('a pedal report too small to show still updates the kept and the cached float', sub.same && Math.abs(sub.raw - sub.want) < 1e-6 && Math.abs(sub.cached - sub.want) < 1e-6, JSON.stringify(sub));
+        const equal = await js(`(async () => {
+          const p = state.blocks.post2.params.find((q) => q.name === 'Mix');
+          await setFXParam('post2', p, p.value);
+          return { raw: p.pedalRaw === undefined, value: p.value };
+        })()`);
+        check('… and an edit to the value already shown drops it', equal.raw === true, JSON.stringify(equal));
+        const exact = await js(`(async () => {
+          const p = state.blocks.post2.params.find((q) => q.name === 'Mix');
+          p.pedalRaw = 0.501; p.pedalValue = p.value;
+          await setFXParam('post2', p, null, false, true);
+          return p.pedalRaw;
+        })()`);
+        check('… while an exact (imported) float is written and kept', exact === 0.501, JSON.stringify(exact));
         await js(`(() => { state.blocks.post2.on = window.__wasPost2.on; delete window.__wasPost2; })()`);
         await mc.call('discard_edits'); await waitFor('!state.presetDirty'); await settle();
+      }
+
+      // Loading the same preset again (discard): nothing counts as read, imported or the pedal's own until it arrives.
+      {
+        const again = await js(`(async () => {
+          const b = state.blocks.pre1, p = state.blocks.post2.params[0];
+          b.paramsLoaded = true; b.importedModel = b.model; b.importedPreset = state.selectedPreset; p.pedalRaw = 0.25; p.pedalValue = p.value;
+          const pending = selectPreset(state.selectedPreset);
+          const now = { loaded: b.paramsLoaded, imported: b.importedModel, at: b.importedPreset, raw: p.pedalRaw === undefined };
+          await pending;
+          await NanoLive.presetChange.result;
+          __demo.load(state.selectedPreset); NanoLive.presetKnown();
+          return now;
+        })()`);
+        check('selecting the loaded preset again forgets what was read, imported and kept of its effects', again.loaded === false && again.imported === '' && again.at === 0 && again.raw === true, JSON.stringify(again));
+        await settle();
+        const parsed = await js(`(() => {
+          const b = state.blocks.post2, id = b.models.find((m) => m.name === b.model).id;
+          b.paramsLoaded = true; b.paramsPreset = state.selectedPreset; b.importedModel = b.model; b.importedPreset = state.selectedPreset;
+          b.params[0].pedalRaw = 0.25; b.params[0].pedalValue = b.params[0].value;
+          const was = state.protocol.presetLoad;
+          state.protocol.presetLoad = true; state.protocol.skipFXModelApply = false;
+          applyFXModelsFromCurrentState({ 51: [{ raw: Uint8Array.from(id) }] });
+          state.protocol.presetLoad = was;
+          return { model: b.model, imported: b.importedModel, at: b.importedPreset, raw: b.params[0].pedalRaw, restored: b.paramsLoaded && !b.paramsFromCache };
+        })()`);
+        check('a state read that loads the same preset again starts its effects over', parsed.imported === '' && parsed.at === 0 && parsed.restored === false, JSON.stringify(parsed));
+        await js('__demo.load(state.selectedPreset); state.presetDirty = false; render()');
+        await settle();
+      }
+
+      // A preset change whose answer gets lost is not success, and does not take the next change's answer.
+      {
+        const here = await js('state.selectedPreset');
+        const other = [5, 6, 7].filter((n) => n !== here);
+        await js(`NanoLive.hooks.answerMs = 300; __demo.hooks.dropPresetAnswer = [${other[0]}]; 0`);
+        const lost = await mc.call('select_preset', { number: other[0] });
+        check('MCP select_preset does not report success for a change the pedal never answered', lost.isError === true && /did not confirm switching/.test(lost.text), JSON.stringify(lost.text));
+        await js(`__demo.hooks.refusePreset = [${other[1]}]; 0`);
+        const next = await js(`(async () => { await selectPreset(${other[1]}); const c = NanoLive.presetChange; const r = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('none'), 2000))]); if (c.refused) await c.why; return { r, refused: c.refused }; })()`);
+        check('… and the next change gets its own answer', next.r === 'refused' && next.refused === true, JSON.stringify(next));
+        await js(`NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = null; 0`);
+        await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
       }
 
       // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
@@ -8233,10 +8302,31 @@ async function run() {
       const home = await backup([2]);
       check('a refused return home says so and keeps Mute Guitar Output on', home.after.muted === true && /Could not return to origin Preset 2.*The pedal refused to switch to preset 2; it is on preset \d+\./.test(home.text), JSON.stringify([home.after, home.text]));
 
+      // Unsaved edits after a refused switch stop the run, also when a later report says the preset is clean.
+      await js('__demo.hooks.dirtyOnRefuse = true; 0');
+      const unsaved = await backup([8]);
+      check('a refused switch that leaves unsaved edits stops the backup: no other preset, no return home, Mute stays ON',
+        unsaved.res.state !== 'DONE' && unsaved.after.muted === true && slotByte(unsaved, 8).length === 1
+        && /^TX Preset change 8:/.test(unsaved.tx.at(-1) || ''),
+        JSON.stringify([unsaved.res.state, unsaved.after, unsaved.tx.slice(-3)]));
+      await js(`__devDemo.store.muteOutput = false; __devDemo.emitSettings(); __demo.hooks.refusePreset = null; selectPreset(2).then(() => __demo.load(2)).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+      await settle();
+      await js('__demo.hooks.refusePreset = [8]; 0');
+      const scanFrom = await mark();
+      await js('__scanUsage()');
+      const scanned = (await txSince(scanFrom)).filter((x) => /^TX Preset change/.test(x));
+      check('… and the slot usage scan stops there instead of switching back', /^TX Preset change 8:/.test(scanned.at(-1) || ''), JSON.stringify(scanned.slice(-3)));
+      await js('__demo.hooks.refusePreset = null; __demo.hooks.dirtyOnRefuse = false; 0');
+
       await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
       await settle();
-      await js('__backup.refreshRecoveryBanner()');
-      if (await js('!document.getElementById("backupRecoveryNotice").hidden')) await click('[data-fk="backup-recovery-dismiss"]');
+      // Each of the runs that kept Mute on left its own recovery marker: dismiss them all.
+      for (let i = 0; i < 5; i++) {
+        await js('__backup.refreshRecoveryBanner()');
+        if (await js('document.getElementById("backupRecoveryNotice").hidden')) break;
+        await click('[data-fk="backup-recovery-dismiss"]');
+        await settle();
+      }
       await js(`selectPreset(2).then(() => __demo.load(2)).then(() => __nanoAgentUI.assignFootswitch('a2', ${slotsBefore.a2})).then(() => __nanoAgentUI.assignFootswitch('b2', ${slotsBefore.b2})).then(() => { state.presetDirty = false; render(); })`);
       await settle();
     }

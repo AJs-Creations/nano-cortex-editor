@@ -1516,12 +1516,15 @@ function applyFXModelsFromCurrentState(fields) {
         // only when this block has not been read for the selected preset.
         const modelChanged = block.model !== model.name;
         const presetChanged = block.paramsPreset !== state.selectedPreset;
-        if (modelChanged || (isPresetLoad && presetChanged)) {
+        // A load, also of the same preset again (discard, read-back), starts over: nothing of before counts as read.
+        if (modelChanged || isPresetLoad) {
           block.model = model.name;
           block.params = structuredClone(model.params || []);
           block.paramsLoaded = false;
           block.paramsFromCache = false;
           block.paramsPreset = state.selectedPreset;
+          block.importedModel = '';
+          block.importedPreset = 0;
           block.originalFloats = null;
           block.originalModel = null;
           block.originalPreset = null;
@@ -4524,16 +4527,16 @@ function paramValueToNormalized(param) {
       return shareToTravel(meta, clamp((Number(param.value) - meta.min) / (meta.max - meta.min), 0, 1));
     }
 
-async function setFXParam(blockKey, param, rawValue = null, fromPreset = false) {
+async function setFXParam(blockKey, param, rawValue = null, fromPreset = false, exact = false) {
       const cfg = blockSlotConfig[blockKey];
       if (!cfg) return;
       if (!fromPreset && state.blocks[blockKey]) state.blocks[blockKey].fxPresetActive = -1;   // changed by hand
 
       if (rawValue !== null && rawValue !== undefined) param.value = rawValue;
 
+      // An edit, also to the value already shown: the pedal's float is gone. `exact` writes param.pedalRaw as it is (a file's).
+      if (!exact || param.value !== param.pedalValue) { delete param.pedalRaw; delete param.pedalValue; }
       const normalized = paramRaw(param);
-      // Edited: the pedal's float is gone for good, also when the value is turned back later.
-      if (param.value !== param.pedalValue) { delete param.pedalRaw; delete param.pedalValue; }
 
       const payload = new Uint8Array([
         0x0F, 0xC0,

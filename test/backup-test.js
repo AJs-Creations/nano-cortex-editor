@@ -791,6 +791,48 @@ async function run() {
     }
   }
 
+  // Unsaved edits (or a refused switch that leaves them unknown) stop the run: no more switches, no return, no unmute.
+  {
+    const run1 = async (arrange) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-backup-dirty-'));
+      try {
+        const lib = createPresetLibrary({ dir: tmp, formatDir });
+        const env = makeMockBackupEnv({ lib, usedPresets: [1, 2, 3], originPreset: 1, initialMute: false });
+        arrange(env);
+        const res = await B.runBackup({ env, checker });
+        return { env, res };
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+    const held = ({ env, res }) => !res.ok && res.state !== B.STATES.DONE && res.muteRestored === false && env.muteOutput === true
+      && !env.trace.includes('mute:off') && !env.trace.includes('switch:3') && !env.trace.includes('restore-origin:1');
+    const seen = (o) => ({ state: o.res.state, ok: o.res.ok, muteRestored: o.res.muteRestored, trace: o.env.trace });
+
+    const blip = await run1((env) => {
+      let told = false;   // dirty once, then a later state read says clean
+      env.isDirty = () => { const d = !told && env.switchedPresets.includes(2); if (d) told = true; return d; };
+    });
+    check('dirty seen once during a backup is latched: no further switch, no return home, Mute stays ON', held(blip), seen(blip));
+
+    const refused = await run1((env) => {
+      const load = env.loadAndSettlePreset;
+      env.loadAndSettlePreset = async (n, o) => {
+        const r = await load.call(env, n, o);
+        return n === 2 ? { ok: false, refused: true, dirty: true, error: 'The pedal refused to switch to preset 2; it is on preset 1.' } : r;
+      };
+    });
+    check('a refused switch that leaves unsaved edits stops the backup: nothing more switched, Mute stays ON', held(refused), seen(refused));
+
+    const home = await run1((env) => {
+      const load = env.loadAndSettlePreset;
+      env.loadAndSettlePreset = async (n, o) => (o && o.originRestore
+        ? (await load.call(env, n, o), { ok: true, dirty: true })
+        : load.call(env, n, o));
+    });
+    check('unsaved edits found on the way home keep Mute ON', !home.res.ok && home.res.muteRestored === false && home.env.muteOutput === true && !home.env.trace.includes('mute:off'), seen(home));
+  }
+
   console.log(`\n${passed}/${passed + failed} passed`);
   process.exit(failed ? 1 : 0);
 }
