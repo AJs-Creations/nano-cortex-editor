@@ -1,6 +1,6 @@
 # Nano Cortex Editor: user manual
 
-Nano Cortex Editor is an unofficial desktop editor for the Neural DSP Nano Cortex. This manual covers version 1.0 of
+Nano Cortex Editor is an unofficial desktop editor for the Neural DSP Nano Cortex. This manual covers version 1.4 of
 the Electron edition for macOS, Windows and Linux. Every screenshot was taken in demo mode, so what you see is sample data.
 
 > Neural DSP and Nano Cortex are trademarks of Neural DSP Technologies Oy; this project is not affiliated with or
@@ -27,7 +27,8 @@ On Windows and Linux, read ⌘ as **Ctrl** and ⇧ as **Shift** throughout; the 
 15. [Troubleshooting](#15-troubleshooting)
 16. [FAQ](#16-faq)
 17. [AI assistants](#17-ai-assistants)
-18. [Trademark note](#18-trademark-note)
+18. [Preset files, Library, backup and restore](#18-preset-files-library-backup-and-restore)
+19. [Trademark note](#19-trademark-note)
 
 ## 1. Install and first launch
 
@@ -120,7 +121,8 @@ Connect) afterwards. When the computer wakes, the editor reconnects to the pedal
 
 ![The whole window in demo mode](images/hero.png)
 
-**Tabs.** The strip at the very top switches between the **Editor** and the **Cortex Cloud** website (⌘1 / ⌘2).
+**Tabs.** The strip at the very top switches between the **Editor**, your **Library**
+(⌘2, [section 18](#18-preset-files-library-backup-and-restore)) and the **Cortex Cloud** website (⌘1 / ⌘2 / ⌘3).
 **Reload** reloads the editor page (you then reconnect).
 
 **Header.**
@@ -537,7 +539,9 @@ manual. On Windows and Linux the keys are Ctrl for ⌘ and Shift for ⇧ (the in
 | ⌘S | Save to the current preset |
 | ⇧⌘S | Save as a new preset, in another slot |
 | ⌘, | Settings |
-| ⌘1 / ⌘2 | Editor / Cortex Cloud tab |
+| ⇧⌘E / ⇧⌘O | Export the current preset / import a preset file |
+| ⇧⌘B / ⇧⌘R | Back up the pedal / restore from a backup |
+| ⌘1 / ⌘2 / ⌘3 | Editor / Library / Cortex Cloud tab |
 | Right-click | A preset: load, rename, save here, assign to a footswitch, delete. A chain node: bypass, change effect, clear. A slot: load, put a library item here, capture info |
 | ⌘↑ / ⌘↓ | Previous / next preset |
 | 1–8 | Select a stage in the chain |
@@ -634,8 +638,8 @@ one before using the other.
 **Will it break my pedal?** It uses the same Bluetooth messages as the official app. Still, back up your presets
 first, and report anything odd.
 
-**Which firmware is supported?** It was developed and tested against Nano Cortex firmware 2.2.1. Other versions may
-work but are untested.
+**Which firmware is supported?** It is tested with Nano Cortex firmware 2.3.0. Other versions may work but are
+untested.
 
 **Does the app see my Cortex Cloud password?** No. You sign in on the website's own page; the app only uses the
 resulting session to fetch a capture or IR after you click a **Send to Nano** button.
@@ -688,7 +692,10 @@ Examples name artists only to describe a style: no artist and no one at Neural D
 - **Cortex Cloud**: it can search Neural Captures with your signed-in **Cortex Cloud** tab, open a capture's page,
   start a **Live Preview** (nothing is stored) and offer to send a capture (with the usual confirmation). If you aren't
   signed in, it tells you to sign in in the Cloud tab.
-- It can't run programs, read or write your files, or send anything to the pedal outside these actions.
+- **Preset files and the Library**: it can export the current preset, check a preset, and list, search, read and add
+  presets in your [Library](#18-preset-files-library-backup-and-restore), also without a pedal. Importing a preset needs
+  your click and arrives as unsaved live edits.
+- It can't run programs, read or write any other files, or send anything to the pedal outside these actions.
 
 **Which assistants work**
 
@@ -719,7 +726,8 @@ closes by itself and nothing is done (the assistant has given up waiting by then
 - **Claude Desktop**: click **Add to Claude Desktop…**. The editor shows the entry it will add to Claude Desktop's
   settings file and asks first; your other entries stay as they are, and the old file is kept as a backup. Restart
   Claude Desktop afterwards. Each release on GitHub also has a `nano-cortex-<version>.mcpb` file: open it to install
-  the same thing through Claude Desktop's own installer (it works with either edition of the editor). Claude Desktop
+  the same thing through Claude Desktop's own installer (it works with either edition of the editor). The bundle doesn't
+  update with the app: **if you installed one from 1.3.x, install the 1.4.0 one**, or the editor refuses the connection. Claude Desktop
   isn't available on Linux, so the button isn't shown there.
 - **ChatGPT desktop app**: click **Add to ChatGPT…**. The ChatGPT app shares its MCP servers with Codex, in
   `~/.codex/config.toml` (Windows: `%USERPROFILE%\.codex\config.toml`). The editor shows the
@@ -800,10 +808,42 @@ assistant's provider like anything else you type there. No password or key is wr
 - *"Another Nano Cortex Editor is already serving AI assistants."* (in Settings): the other edition of the editor is
   open with AI assistants on. Quit it, or turn its switch off; this one takes over within a few seconds.
 - *"This assistant's setup is from another version of Nano Cortex Editor."*: the entry points at an older or newer
-  copy of the app. Click the Add button again (Claude Desktop), or fix the paths in the entry by hand.
+  copy of the app, or the assistant still runs the helper from before an update. Restart the assistant first. If you
+  installed the `.mcpb` bundle, install the one from the current release. Otherwise click the Add button again (Claude
+  Desktop), or fix the paths in the entry by hand.
 - The assistant doesn't list the Nano Cortex tools: restart the assistant app after adding the entry.
 
-## 18. Trademark note
+## 18. Preset files, Library, backup and restore
+
+**What is saved.** Preset files and backups hold settings and refer to captures and cabs by name and ID. Capture audio is
+never saved, and WAV files aren't by default, so keep your captures and IRs on the pedal or on Cortex Cloud. The file
+format is open: [FORMAT.md](../format/FORMAT.md).
+
+**One preset.** **File → Export Preset…** (⇧⌘E) writes the current preset to a `.nano-preset.json` file.
+**File → Import Preset…** (⇧⌘O) checks a file, shows what it will do and applies it to the current preset as unsaved live
+edits; press **Save** to keep them. A missing capture or cab is reported, never replaced by another one.
+
+**Library** (⌘2) keeps any number of presets on your computer and works without a pedal. Sort them with folders, tags,
+notes and favorites, search and filter them, and select one to see its whole chain. Drop preset files, a backup or a
+folder of presets on it to import them. **Send to Pedal** applies a preset to the current one as unsaved live edits.
+The files are in `Documents/Nano Cortex Library`, which the Mac edition uses too; Settings → General changes the folder.
+
+**Back up the pedal.** **File → Back Up Pedal…** (⇧⌘B) reads all 64 presets, the footswitch assignments and the slot
+references. The pedal has to load each preset for that, so the editor mutes **Outputs 1L/2R** first and sets the mute
+back at the end. **HP OUT is not muted**: take your headphones off or turn down whatever is connected there. Backups
+are listed in the Library under **Pedal Backups**, where you can also take single presets out of one.
+
+**Restore.** **File → Restore from Backup…** (⇧⌘R) restores the full backup or only the presets you select. **It overwrites
+presets on the pedal**, so make a fresh backup first (the dialog has a button for it). You first see the differences and
+decide what happens where a capture or cab is missing. Capture and cab slots and expression pedal assignments are only
+restored if you turn those options on; changing a slot affects every preset that uses it. Every preset is read back and
+compared, and a report lists the result.
+
+**If a backup or restore is interrupted**, the outputs may still be muted. A banner says so. Connect
+again, then choose **Restore Mute Output** after a backup; after a restore choose **Resume Remaining** or **Restore Mute & Stop**. The switch itself is in Settings → Device →
+[Monitoring](#monitoring).
+
+## 19. Trademark note
 
 Neural DSP and Nano Cortex are trademarks of Neural DSP Technologies Oy; this project is not affiliated with or
 endorsed by Neural DSP. Quad Cortex, Neural Capture and Cortex Cloud are also Neural DSP trademarks, named only to

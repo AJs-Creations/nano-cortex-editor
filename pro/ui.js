@@ -6349,7 +6349,7 @@
       ['\u21e7' + m + 'B', 'Back up all 64 presets (muted)'],
       ['\u21e7' + m + 'R', 'Restore from a pedal backup (muted)'],
       [m + ',', 'Settings'],
-      [m + '1  /  ' + m + '2', 'Editor / Cortex Cloud tab'],
+      [m + '1  /  ' + m + '2  /  ' + m + '3', 'Editor / Library / Cortex Cloud tab'],
       ['Right-click', 'A preset: load, rename, save here, delete. A chain node: bypass, change effect, clear. A slot: load, put a library item here, capture info'],
       [m + '↑  /  ' + m + '↓', 'Previous / next preset'],
       ['1 – 8', 'Select a stage in the chain'],
