@@ -19,6 +19,8 @@
     loaded: false,
     loading: false,
     loadError: '',
+    presetsFailed: true,       // which list loadError is about: the other one still shows
+    backupsFailed: true,
     presets: [],
     folders: [],
     backups: [],
@@ -90,21 +92,29 @@
     }
     uiState.loading = true;
     uiState.loadError = '';
+    uiState.presetsFailed = true;
+    uiState.backupsFailed = true;
     renderLibrary();
     try {
       await ensureEffectsTable();
       const [bRes, bkRes] = await Promise.all([
         bridge.browse ? bridge.browse() : Promise.resolve({ ok: false, error: 'Library browse unavailable.' }),
-        bridge.backupList ? bridge.backupList() : Promise.resolve({ ok: true, backups: [] }),
+        (async () => (bridge.backupList ? bridge.backupList() : { ok: true, backups: [] }))()
+          .catch((err) => ({ ok: false, error: err && err.message })),   // the presets still load
       ]);
       if (!bRes || !bRes.ok) {
         uiState.loadError = (bRes && bRes.error) || 'Could not load the local library.';
       } else {
         uiState.presets = Array.isArray(bRes.presets) ? bRes.presets : [];
         uiState.folders = Array.isArray(bRes.folders) ? bRes.folders : [];
+        uiState.presetsFailed = false;
       }
       if (bkRes && bkRes.ok && Array.isArray(bkRes.backups)) {
         uiState.backups = bkRes.backups;
+        uiState.backupsFailed = false;
+      } else {
+        uiState.backups = [];
+        uiState.loadError = uiState.loadError || (bkRes && bkRes.error) || 'Could not load the pedal backups.';
       }
       if (uiState.selectedFolder && !uiState.folders.some((f) => f.toLowerCase() === uiState.selectedFolder.toLowerCase())) {
         uiState.selectedFolder = null;
@@ -797,7 +807,7 @@
     const totalCount = uiState.presets.length;
     const favCount = uiState.presets.filter((p) => p.favorite).length;
     const recentCount = C.filterAndSortPresets(uiState.presets, { view: 'recent' }).length;
-    const backupCount = uiState.backups.length;
+    const backupCount = uiState.loadError && uiState.backupsFailed ? '–' : uiState.backups.length;
 
     const navItem = (id, label, count, active, onClick) => el('button', {
       type: 'button',
@@ -1047,6 +1057,10 @@
 
   function renderBackupsList() {
     if (!browserListHost) return;
+    if (uiState.loadError && uiState.backupsFailed) {
+      browserListHost.replaceChildren(el('div', { class: 'lib-empty err' }, el('p', { text: uiState.loadError })));
+      return;
+    }
     if (!uiState.backups.length) {
       browserListHost.replaceChildren(
         el('div', { class: 'lib-empty', dataset: { fk: 'lib-empty' } },
@@ -1083,7 +1097,7 @@
 
   function renderBrowserListOnly() {
     if (!browserListHost || uiState.quickView === 'backups') return;
-    if (uiState.loadError) {
+    if (uiState.loadError && uiState.presetsFailed) {
       browserListHost.replaceChildren(el('div', { class: 'lib-empty err' }, el('p', { text: uiState.loadError })));
       return;
     }
@@ -1611,6 +1625,10 @@
     if (e && e.detail && e.detail.tab === 'library') {
       void refreshAll({ keepSelection: true });
     }
+  });
+  // A backup that ends while the Library is open (opening it reads the list anyway).
+  window.addEventListener('nano-backup-ended', () => {
+    if (U.getViewTab() === 'library') void refreshAll({ keepSelection: true });
   });
 
   // Settings → General → Local Library Folder

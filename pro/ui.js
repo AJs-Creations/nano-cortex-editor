@@ -8729,6 +8729,7 @@
       ui.backupBusy = false;
       ui.lastAction = '';
       render();
+      window.dispatchEvent(new CustomEvent('nano-backup-ended'));   // the Library lists it, if it is open
       await refreshBackupRecoveryBanner();
     }
 

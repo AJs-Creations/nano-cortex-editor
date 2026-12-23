@@ -283,12 +283,7 @@ function makeMockBackupEnv({
 }
 
 async function run() {
-  // 1. Authoritative emptyPresetEntry byte check (NEVER name "Empty")
-  check('isEmptyPresetEntryBytes matches exact 8-byte emptyPresetEntry only',
-    B.isEmptyPresetEntryBytes([0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]) === true
-    && B.isEmptyPresetEntryBytes([0x0A, 0x05, 0x45, 0x6D, 0x70, 0x74, 0x79]) === false   // "Empty" name bytes!
-    && B.isEmptyPresetEntryBytes([]) === false
-    && B.isEmptyPresetEntryBytes(null) === false);
+  // 1. Which presets are empty is the core's rule: test/empty-preset-test.js
 
   // 2. Pre-flight refusal checks
   {

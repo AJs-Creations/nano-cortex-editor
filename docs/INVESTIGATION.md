@@ -447,11 +447,12 @@ outstanding and takes the dirty state from the state read after it. Observed mov
 assignments and the current preset follow a move is read from the pedal afterwards, not assumed.
 
 **Preset list entries** (field 18 of the metadata reply, always 64, the same form on 2.2.1 and 2.3.0; two real lists,
-2026-12-18). An empty preset is exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. One in use has 1 name,
+2026-12-18). A preset that was never used is exactly `0A 00 22 04 0A 00 12 00` = `{1: "", 4: {1: "", 2: ""}}`. After a delete, 2.3.0
+keeps the old 7–10 behind those eight bytes and drops 5 and 6 (two deleted presets, 139 bytes each, 2026-12-23). One in use has 1 name,
 4 author, 5 capture slot from 0, 6 cab slot from 1 (−1: straight from the library), 7 capture name, 8 its hash, 9 cab name,
 10 `name/mic/position − 1`; without a capture and a cab 5–10 are left out, so a named preset can be as short as an empty one.
-The editor counts a preset as free only when its entry is those eight bytes (`state.emptyPresets`,
-`editor/patches/0004-empty-presets.patch`), never by its name. An entry that can't be read keeps its place and counts as used.
+The editor counts a preset as free only when its entry is those eight bytes, alone or followed by nothing but the texts 7–10,
+each at most once and in order (`state.emptyPresets`, `editor/patches/0004-empty-presets.patch` and `0010-deleted-presets-are-empty.patch`), never by its name. An entry that can't be read keeps its place and counts as used.
 Empty does not mean a blank sound: an emptied preset can still load the names of an old capture and cab, bypassed (seen on a
 pedal, 2026-12-18). It is free to offer, but don't call it blank.
 

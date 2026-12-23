@@ -20,7 +20,6 @@
 ((root) => {
   'use strict';
 
-  const EMPTY_PRESET_ENTRY_BYTES = Object.freeze([0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00]);
   const CAB_RELINK_WARNING = 'Loading a preset whose cab slot differs from what it was saved with can cause the Nano Cortex firmware to relink that preset\'s cab slot (for example, from unlinked -1 to a matching cab slot such as slot 1, or updating cab-mic linkage). The preset\'s sound stays the same, but its stored cab-slot metadata may change.';
   const RESTORE_CAB_RELINK_WARNING = 'Loading or saving Preset 1 or any preset with an unlinked cab slot (-1) can cause Nano Cortex firmware to normalize cabSlot -1 to a matching cab slot (N). If that occurs during read-back verification, it is recorded as verified with a warning rather than a fatal error.';
   const INTERRUPTED_BANNER_TEXT = 'A backup was interrupted — Mute Guitar Output may still be ON. Check/restore Mute before playing.';
@@ -79,15 +78,6 @@
     return UUID_RE.test(s) ? s : null;
   };
   const isoNow = (d = new Date()) => (d instanceof Date ? d : new Date(d)).toISOString().replace(/\.\d{3}Z$/, 'Z');
-
-  // Authoritative check for an empty preset entry in the pedal's FE metadata list (NEVER by name "Empty").
-  function isEmptyPresetEntryBytes(bytes) {
-    if (!bytes || bytes.length !== EMPTY_PRESET_ENTRY_BYTES.length) return false;
-    for (let i = 0; i < EMPTY_PRESET_ENTRY_BYTES.length; i++) {
-      if (bytes[i] !== EMPTY_PRESET_ENTRY_BYTES[i]) return false;
-    }
-    return true;
-  }
 
   function checkPreflight(env) {
     if (!env || !env.isConnected || !env.isConnected()) {
@@ -2635,7 +2625,6 @@
   }
 
   const NanoBackupRestore = Object.freeze({
-    EMPTY_PRESET_ENTRY_BYTES,
     CAB_RELINK_WARNING,
     RESTORE_CAB_RELINK_WARNING,
     INTERRUPTED_BANNER_TEXT,
@@ -2644,7 +2633,6 @@
     TEMPO_TOLERANCE_23,
     STATES,
     RESTORE_STATES,
-    isEmptyPresetEntryBytes,
     checkPreflight,
     buildPedalSection,
     buildBackupDocument,
