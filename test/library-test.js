@@ -3,15 +3,18 @@
 // backup import/extract, IR WAV import/export, and invalid manifest flagging.
 'use strict';
 
+const TEMP_HOME = require('./temp-home');   // first: never the user's own library
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 
 const NanoLibraryCore = require('../pro/library-core');
 const NanoPresetFormat = require('../pro/preset-format');
 const {
   createPresetLibrary,
+  defaultLibraryDir,
   CAPTURE_REJECT_MESSAGE,
 } = require('../src/preset-library');
 
@@ -207,6 +210,9 @@ async function run() {
     check('computeLoudnessNotices flags amp, capture, and cab loudness jumps',
       loud.length === 3 && /Amp Level rises/.test(loud[0]) && /Capture volume rises/.test(loud[1]) && /Cab level rises/.test(loud[2]), loud);
   }
+
+  check('the library’s own default folder is inside this test’s temporary home',
+    os.homedir() === TEMP_HOME && defaultLibraryDir().startsWith(TEMP_HOME + path.sep), defaultLibraryDir());
 
   // 5. Backend Phase C operations on a temporary library directory
   const tmpRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'nano-lib-c-'));
@@ -515,6 +521,120 @@ async function run() {
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // The format version: files say 1.0, and 1.0-draft.1 (what editors before 1.0 wrote) is still read. Whatever is written
+  // new says 1.0; a stored draft file is never touched.
+  {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-library-draft-'));
+    try {
+      const DRAFT = '1.0-draft.1', FINAL = '1.0';
+      const libRoot = path.join(tmpRoot, 'library'), presetsDir = path.join(libRoot, 'presets');
+      const lib = createPresetLibrary({ dir: libRoot, formatDir: FORMAT_DIR });
+      if (lib.currentDir() !== libRoot) throw new Error('This test must only use its temp folder, not ' + lib.currentDir());
+      const versionOf = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).formatVersion;
+      const storedVersion = (id) => versionOf(path.join(presetsDir, fs.readdirSync(presetsDir).find((f) => f.includes(id.slice(2)))));
+      const draftPreset = { ...structuredClone(EXAMPLE_PRESET), formatVersion: DRAFT };
+      const draftBackup = { ...structuredClone(EXAMPLE_BACKUP), formatVersion: DRAFT };
+      const reads = [FINAL, DRAFT, '1.1', '1.10'], refuses = ['1.01', '1.0.0', '1.0-draft.2', '1.1-draft.1', '2.0', '1.', '1.0 ', '1.0\n', '', 1, 1.1, null, undefined, [FINAL], {}];
+      check('the format version is 1.0; every 1.x and 1.0-draft.1 are read, nothing else',
+        NanoPresetFormat.VERSION === FINAL && reads.every(NanoPresetFormat.readsVersion) && !refuses.some(NanoPresetFormat.readsVersion),
+        [reads.filter((v) => !NanoPresetFormat.readsVersion(v)), refuses.filter(NanoPresetFormat.readsVersion)]);
+
+      // A draft file and a draft backup already on disk, as an earlier editor left them.
+      const oldFile = path.join(presetsDir, 'old-one-0a1b2c3d.nano-preset.json');
+      const oldBackupDir = path.join(libRoot, 'backups', '2026-12-23-080646');
+      const oldBytes = Buffer.from(JSON.stringify(draftPreset, null, 2) + '\n'), oldBackupBytes = Buffer.from(JSON.stringify(draftBackup, null, 2) + '\n');
+      fs.mkdirSync(presetsDir, { recursive: true }); fs.mkdirSync(oldBackupDir, { recursive: true });
+      fs.writeFileSync(oldFile, oldBytes);
+      fs.writeFileSync(path.join(oldBackupDir, 'backup.nano-backup.json'), oldBackupBytes);
+      fs.writeFileSync(path.join(oldBackupDir, 'manifest.json'), JSON.stringify({
+        schemaVersion: 1, backupId: '2026-12-23-080646', state: 'complete', inProgress: false, interrupted: false, incomplete: false,
+        startedAt: '2026-12-23T08:06:46Z', finishedAt: '2026-12-23T08:10:00Z', counts: { ok: 0, empty: 0, partial: 0, failed: 0 },
+        backupSha256: crypto.createHash('sha256').update(oldBackupBytes).digest('hex'),
+      }, null, 2) + '\n');
+
+      const listed = await lib.list();
+      const got = await lib.get({ library_id: 'p_0a1b2c3d' });
+      const gotBackup = await lib.backupGet({ backupId: '2026-12-23-080646' });
+      check('a stored 1.0-draft.1 preset and backup load, and still say so',
+        got.ok && got.preset.formatVersion === DRAFT && gotBackup.ok && gotBackup.digestVerified && gotBackup.backup.formatVersion === DRAFT,
+        { listed, got, backup: [gotBackup.ok, gotBackup.error, gotBackup.manifestError] });
+
+      const saved = await lib.save({ preset: draftPreset });
+      const dup = await lib.duplicate({ library_id: 'p_0a1b2c3d' });
+      const imported = await lib.importPayloads({ files: [{ name: 'old.nano-preset.json', bytes: oldBytes }] });
+      const one = await lib.extractBackupPreset({ backupId: '2026-12-23-080646', presetNumber: 1 });
+      const all = await lib.extractBackupAll({ backupId: '2026-12-23-080646' });
+      const later = await lib.save({ preset: { ...structuredClone(EXAMPLE_PRESET), formatVersion: '1.1' } });
+      const ids = [later.id, saved.id, dup.id, imported.ok && imported.results[0].id, one.id, ...(all.extractedIds || [])];
+      check('save, duplicate, import and extract write 1.0 from a 1.0-draft.1 or 1.1 source',
+        ids.length > 5 && ids.every((id) => id && storedVersion(id) === FINAL), ids);
+
+      const outPreset = path.join(tmpRoot, 'out.nano-preset.json'), outBackup = path.join(tmpRoot, 'out.nano-backup.json');
+      const expP = await lib.exportPresetToPath({ library_id: 'p_0a1b2c3d', targetPath: outPreset });
+      const expB = await lib.exportBackupToPath({ backupId: '2026-12-23-080646', targetPath: outBackup });
+      const added = await lib.importBackup({ backup: draftBackup, mode: 'add-backup' });
+      const created = await lib.backupCreate({ startedAt: '2026-12-23T09:00:00Z' });
+      const written = await lib.backupSave({ backupId: created.backupId, backup: draftBackup, manifest: { state: 'complete', startedAt: '2026-12-23T09:00:00Z' } });
+      const readBack = [added, written].map((r) => r.ok && versionOf(path.join(libRoot, 'backups', r.backupId, 'backup.nano-backup.json')));
+      const addedGot = added.ok && await lib.backupGet({ backupId: added.backupId });
+      check('exports and new backup files say 1.0, and the checksum in the manifest fits them',
+        expP.ok && versionOf(outPreset) === FINAL && expB.ok && versionOf(outBackup) === FINAL
+        && readBack.every((v) => v === FINAL) && addedGot.ok && addedGot.digestVerified,
+        { expP, expB, readBack, written: written.error });
+      const { formatVersion: _a, ...before } = draftBackup, { formatVersion: _b, ...after } = JSON.parse(fs.readFileSync(outBackup, 'utf8'));
+      check('only the version differs between the draft and what is written from it', JSON.stringify(before) === JSON.stringify(after));
+      check('the stored 1.0-draft.1 files keep their exact bytes',
+        fs.readFileSync(oldFile).equals(oldBytes) && fs.readFileSync(path.join(oldBackupDir, 'backup.nano-backup.json')).equals(oldBackupBytes));
+      // A later 1.x: written as 1.0, but the warning about the file as it came reaches the caller.
+      const NEWER = /^formatVersion: The file has version 1\.1 of the format/;
+      const newerPreset = { ...structuredClone(EXAMPLE_PRESET), formatVersion: '1.1' }, newerBackup = { ...structuredClone(EXAMPLE_BACKUP), formatVersion: '1.1' };
+      const warned = (r) => Boolean(r && r.ok && r.warnings && r.warnings.filter((w) => NEWER.test(w)).length === 1);
+      const quiet = (r) => Boolean(r && r.ok && !(r.warnings || []).some((w) => NEWER.test(w)));
+      const saved11 = await lib.save({ preset: newerPreset }), import11 = await lib.importPayloads({ files: [{ name: 'new.nano-preset.json', bytes: Buffer.from(JSON.stringify(newerPreset)) }] });
+      const added11 = await lib.importBackup({ backup: newerBackup, mode: 'add-backup' }), taken11 = await lib.importBackup({ backup: newerBackup, mode: 'extract-presets' });
+      const created11 = await lib.backupCreate({ startedAt: '2026-12-23T10:00:00Z' });
+      const written11 = await lib.backupSave({ backupId: created11.backupId, backup: newerBackup, manifest: { state: 'complete', startedAt: '2026-12-23T10:00:00Z' } });
+      check('format.newer of a 1.1 file survives save, import, both backup imports and backupSave',
+        warned(saved11) && warned({ ...import11.results[0], ok: import11.ok }) && warned(added11) && warned(taken11)
+        && written11.ok && written11.warnings.some((w) => w.code === 'format.newer' && w.path === 'formatVersion'),
+        { saved11, import11, added11: added11.warnings, taken11: taken11.warnings, written11: written11.warnings });
+      check('… and all of it is stored as 1.0, in the index too; 1.0 and 1.0-draft.1 bring no such warning',
+        storedVersion(saved11.id) === FINAL && taken11.extractedIds.every((id) => storedVersion(id) === FINAL)
+        && [added11, written11].every((r) => versionOf(path.join(libRoot, 'backups', r.backupId, 'backup.nano-backup.json')) === FINAL)
+        && JSON.parse(fs.readFileSync(path.join(libRoot, 'index.json'), 'utf8')).entries[saved11.id].summary.formatVersion === FINAL
+        && [saved, dup, one, added].every(quiet));
+
+      // A 1.1 preset and backup lying in the library, put there by a later editor.
+      fs.writeFileSync(path.join(presetsDir, 'later-0a1b2c4e.nano-preset.json'), JSON.stringify(newerPreset));
+      const laterDir = path.join(libRoot, 'backups', '2026-12-23-101010'), laterBytes = Buffer.from(JSON.stringify(newerBackup));
+      fs.mkdirSync(laterDir);
+      fs.writeFileSync(path.join(laterDir, 'backup.nano-backup.json'), laterBytes);
+      fs.writeFileSync(path.join(laterDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, backupId: '2026-12-23-101010', state: 'complete', inProgress: false, backupSha256: crypto.createHash('sha256').update(laterBytes).digest('hex') }));
+      const from11 = [await lib.duplicate({ library_id: 'p_0a1b2c4e' }), await lib.extractBackupPreset({ backupId: '2026-12-23-101010', presetNumber: 1 }), await lib.extractBackupAll({ backupId: '2026-12-23-101010' })];
+      check('format.newer survives duplicate and extract from stored 1.1 files', from11.every(warned), from11.map((r) => [r.ok, r.error, r.warnings]));
+
+      // The assistants' save_preset_to_library: the page's own code (pro/agent.js) on this library.
+      const contract = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp', 'tools.json'), 'utf8'));
+      const page = {
+        console, setTimeout, clearTimeout, setInterval, clearInterval, structuredClone,
+        log() {}, state: { connected: false }, NanoLive: { presetToken: () => null },
+        document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+        nanoLibrary: lib, __nanoAgentUI: { ui: { links: 0 }, addGeneralRows() {} },
+        nanoAgent: { contract: async () => contract, status: async () => null, onCall() {}, onStatus() {}, onConnected() {}, onCancel() {} },
+      };
+      page.window = page;
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'pro', 'agent.js'), 'utf8'), page, { filename: 'agent.js' });
+      const mcp11 = await page.__agent.run('save_preset_to_library', { preset: newerPreset }), mcp10 = await page.__agent.run('save_preset_to_library', { preset: EXAMPLE_PRESET });
+      check('MCP save_preset_to_library passes format.newer of a 1.1 preset on, stores 1.0, and says nothing for 1.0',
+        warned({ ok: mcp11.ok, ...mcp11.result }) && storedVersion(mcp11.result.id) === FINAL && quiet({ ok: mcp10.ok, ...mcp10.result }), [mcp11, mcp10]);
+
+      const other = await Promise.all(['1.01', '1.0-draft.2', '2.0'].map((v) => lib.save({ preset: { ...draftPreset, formatVersion: v } })));
+      check('any other version is refused, not turned into 1.0', other.every((r) => !r.ok && r.errors.some((e) => e.code === 'format.version')), other);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   }
 
   console.log(`library-test: ${passed}/${passed + failed} passed`);

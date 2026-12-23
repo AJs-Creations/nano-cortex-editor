@@ -6,6 +6,7 @@
 // fail-closed digest & mute verification, resume journal identity protection, and verified local IR lookup.
 // Runs in plain Node without Electron: npm run test:restore (also part of npm run test:preset).
 
+require('./temp-home');   // first: never the user's own library
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');

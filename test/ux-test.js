@@ -7083,9 +7083,9 @@ async function run() {
       // 1. export_current_preset (with meta, raw, expression, and zero off-FX reads)
       const expRes = await mc.call('export_current_preset', { meta: { author: 'MCP Test', description: 'Clean test' } });
       const expNoRaw = await mc.call('export_current_preset', { include_raw: false, include_expression: false });
-      check('MCP export_current_preset exports valid nano-preset v1.0-draft.1 with zero off-FX reads and supports include_raw:false',
+      check('MCP export_current_preset exports valid nano-preset v1.0 with zero off-FX reads and supports include_raw:false',
         !expRes.isError && expRes.data.preset && expRes.data.preset.format === 'nano-preset'
-        && expRes.data.preset.formatVersion === '1.0-draft.1'
+        && expRes.data.preset.formatVersion === '1.0'
         && expRes.data.preset.meta && expRes.data.preset.meta.author === 'MCP Test'
         && !('wav' in expRes.data.preset.preset.cab)
         && Array.isArray(expRes.data.unread_slots)
@@ -7117,7 +7117,7 @@ async function run() {
 
       // 3. inspect_preset (connected -> enriched pedal_check) + invalid preset + both/neither args refusal
       const inspConn = await mc.call('inspect_preset', { library_id: save1.data.id });
-      const inspBad = await mc.call('inspect_preset', { preset: { format: 'nano-preset', formatVersion: '1.0-draft.1', preset: { name: 'Bad' } } });
+      const inspBad = await mc.call('inspect_preset', { preset: { format: 'nano-preset', formatVersion: '1.0', preset: { name: 'Bad' } } });
       const inspBoth = await mc.call('inspect_preset', { preset: expRes.data.preset, library_id: save1.data.id });
       check('MCP inspect_preset validates library_id with pedal_check when connected, reports errors on invalid JSON, and refuses both args',
         !inspConn.isError && inspConn.data.ok === true && inspConn.data.pedal_check && inspConn.data.pedal_check.connected === true
@@ -7217,7 +7217,7 @@ async function run() {
       const offGet = await mc.call('get_library_preset', { library_id: save1.data.id, include_raw: false });
       const offSearch = await mc.call('search_library_presets', { tag: 'live', favorite: true });
       const offInspect = await mc.call('inspect_preset', { library_id: save1.data.id });
-      const offSaveInline = await mc.call('save_preset_to_library', { preset: expRes.data.preset, name: 'Offline Added', tags: ['Offline'] });
+      const offSaveInline = await mc.call('save_preset_to_library', { preset: { ...expRes.data.preset, formatVersion: '1.1' }, name: 'Offline Added', tags: ['Offline'] });
       const offSaveLive = await mc.call('save_preset_to_library', { from_current: true });
       const offExport = await mc.call('export_current_preset', {});
       const offImport = await mc.call('import_preset', { library_id: save1.data.id });
@@ -7227,6 +7227,7 @@ async function run() {
         && !offSearch.isError && offSearch.data.total === 1 && offSearch.data.presets[0].id === save1.data.id
         && !offInspect.isError && offInspect.data.ok === true && offInspect.data.pedal_check === null
         && !offSaveInline.isError && offSaveInline.data.saved === true && offSaveInline.data.name === 'Offline Added'
+        && offSaveInline.data.warnings.some((w) => /^formatVersion: The file has version 1\.1 /.test(w))   // stored as 1.0, but said
         && offSaveLive.isError && offSaveLive.text === ERR.notConnected
         && offExport.isError && offExport.text === ERR.notConnected
         && offImport.isError && offImport.text === ERR.notConnected,
@@ -9032,7 +9033,7 @@ async function run() {
     };
     const restoreBackupDoc = {
       format: 'nano-backup',
-      formatVersion: '1.0-draft.1',
+      formatVersion: '1.0',
       origin: { app: 'Nano Cortex Editor', appVersion: '1.3.1', firmware: '2.3.0', exportedAt: '2026-12-21T17:15:00Z' },
       complete: true,
       pedal: {

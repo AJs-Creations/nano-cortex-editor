@@ -167,7 +167,6 @@
   // A cab tone the pedal doesn't report (cab bypassed; in a backup also a cab played straight from the library) is
   // marked `x-toneUnread: true`, as the native edition does: placeholders without raw, which import and restore skip.
   function serializePreset({
-    formatVersion,
     state,
     presetNumber,
     presetName,
@@ -194,7 +193,7 @@
     const notices = [];
     const allowPartialEff = Boolean(allowPartial || backupMode);
     const { byName } = indexEffects(effects);
-    const version = formatVersion || (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0-draft.1';
+    const version = (root.NanoPresetFormat && root.NanoPresetFormat.VERSION) || '1.0';
 
     // Name: never treat a preset named "Empty" as blank; fall back to "Preset N" only when empty/missing.
     let rawName = (!presetEmpty && presetName && String(presetName).trim()) ? String(presetName).trim() : ('Preset ' + (presetNumber || 1));

@@ -1050,6 +1050,15 @@ function createPresetLibrary({
     return null;
   }
 
+  // Every file written says the current format version, whatever 1.x or draft it was read from (FORMAT.md, "Versions").
+  // Only for a document the check has passed as it came: checked after this, a later 1.x would lose its format.newer.
+  function asCurrentVersion(checkedDoc) {
+    checkedDoc.formatVersion = NanoPresetFormat.VERSION;
+    return checkedDoc;
+  }
+  const jsonBytes = (doc) => Buffer.from(JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  const warningText = (w) => (w.path ? w.path + ': ' : '') + w.message;
+
   function validatePresetSafety(bytes) {
     const checked = getChecker().check(bytes);
     if (!checked.ok || checked.kind !== 'preset' || !checked.data) {
@@ -1255,11 +1264,10 @@ function createPresetLibrary({
           return { ok: false, error: 'backup must be a nano-backup JSON object.' };
         }
 
-        const json = JSON.stringify(doc, null, 2) + '\n';
-        const buf = Buffer.from(json, 'utf8');
-        const safe = validateBackupSafety(buf);
+        const safe = validateBackupSafety(jsonBytes(doc));
         if (!safe.ok) return safe;
 
+        const buf = jsonBytes(asCurrentVersion(safe.checked.data));
         backupBuf = buf;
         sha256 = crypto.createHash('sha256').update(buf).digest('hex');
         bytesWritten = buf.length;
@@ -2329,12 +2337,12 @@ function createPresetLibrary({
     if (notes === undefined) return { ok: false, error: 'notes must be text of at most 2000 characters.' };
     const favorite = Boolean(arg.favorite);
 
-    const json = JSON.stringify(doc, null, 2) + '\n';
-    const buf = Buffer.from(json, 'utf8');
-    if (buf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
+    const given = jsonBytes(doc);
+    if (given.length > MAX_PRESET_BYTES) return { ok: false, error: 'The preset JSON exceeds the 256 KB limit.' };
 
-    const safe = validatePresetSafety(buf);
+    const safe = validatePresetSafety(given);
     if (!safe.ok) return safe;
+    const buf = jsonBytes(asCurrentVersion(safe.checked.data));
 
     return withLockedLibrary(async (loaded) => {
       const id = newPresetId(loaded.index.entries);
@@ -2645,7 +2653,7 @@ function createPresetLibrary({
       const safe = validatePresetSafety(rd.bytes);
       if (!safe.ok) return safe;
 
-      const copyDoc = structuredClone(safe.checked.data);
+      const copyDoc = asCurrentVersion(structuredClone(safe.checked.data));
       const baseName = String(copyDoc.preset.name || 'Preset').trim();
       const suffix = ' Copy';
       const trimmedBase = trimUtf8Bytes(baseName, 64 - Buffer.byteLength(suffix, 'utf8')).trim() || 'Preset';
@@ -2689,7 +2697,7 @@ function createPresetLibrary({
       }
       const cachedIrs = await listCachedIrMd5s(loaded.rootDir);
       log('Duplicated preset ' + id + ' -> ' + newId + ' “' + copyDoc.preset.name + '”');
-      return { ok: true, id: newId, name: copyDoc.preset.name, entry: toBrowseItem(newId, newEntry, cachedIrs) };
+      return { ok: true, id: newId, name: copyDoc.preset.name, entry: toBrowseItem(newId, newEntry, cachedIrs), warnings: safe.checked.warnings.map(warningText) };
     });
   }
 
@@ -2988,7 +2996,7 @@ function createPresetLibrary({
           delete doc.preset.cab.wav;
         }
 
-        const cleanJson = JSON.stringify(doc, null, 2) + '\n';
+        const cleanJson = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
         const cleanBuf = Buffer.from(cleanJson, 'utf8');
         if (cleanBuf.length > MAX_PRESET_BYTES) {
           rejectedCount++;
@@ -3067,7 +3075,7 @@ function createPresetLibrary({
     const origin = backupDoc && backupDoc.origin && typeof backupDoc.origin === 'object' ? backupDoc.origin : {};
     return {
       format: 'nano-preset',
-      formatVersion: backupDoc.formatVersion || NanoPresetFormat.VERSION,
+      formatVersion: NanoPresetFormat.VERSION,
       origin: {
         app: origin.app || 'Nano Cortex Editor',
         appVersion: origin.appVersion !== undefined ? origin.appVersion : null,
@@ -3096,10 +3104,11 @@ function createPresetLibrary({
       return { ok: false, error: 'backup must be a nano-backup JSON object.' };
     }
 
-    const buf = Buffer.from(JSON.stringify(doc, null, 2) + '\n', 'utf8');
-    const safe = validateBackupSafety(buf);
+    const safe = validateBackupSafety(jsonBytes(doc));
     if (!safe.ok) return safe;
-    const validDoc = safe.checked.data;
+    const validDoc = asCurrentVersion(safe.checked.data);
+    const buf = jsonBytes(validDoc);
+    const warnings = safe.checked.warnings.map(warningText);
 
     if (mode === 'add-backup') {
       return withLockedRoot(async (rootDir) => {
@@ -3134,7 +3143,7 @@ function createPresetLibrary({
           return mWr;
         }
         log('Imported backup into backups/' + alloc.backupId);
-        return { ok: true, mode: 'add-backup', backupId: alloc.backupId, counts, manifest };
+        return { ok: true, mode: 'add-backup', backupId: alloc.backupId, counts, manifest, warnings };
       });
     }
 
@@ -3161,6 +3170,7 @@ function createPresetLibrary({
       rejectedCount: res.rejectedCount,
       extractedIds: res.results.filter((r) => r.status === 'imported').map((r) => r.id),
       results: res.results,
+      warnings,
     };
   }
 
@@ -3190,7 +3200,10 @@ function createPresetLibrary({
     const slot = (got.backup.presets || []).find((p) => p && p.number === presetNumber);
     if (!slot || !slot.preset) return { ok: false, error: 'Preset ' + presetNumber + ' in backup ' + backupId + ' is empty or unavailable.' };
     const presetDoc = wrapBackupSlotAsPresetDoc(got.backup, slot);
-    return save({ preset: presetDoc, folder: arg.folder });
+    const saved = await save({ preset: presetDoc, folder: arg.folder });
+    // The version belongs to the backup, not to the preset taken out of it.
+    const newer = got.warnings.filter((w) => w.code === 'format.newer').map(warningText);
+    return saved.ok ? { ...saved, warnings: [...newer, ...saved.warnings] } : saved;
   }
 
   async function extractBackupAll(arg = {}) {
@@ -3292,7 +3305,7 @@ function createPresetLibrary({
         irWavFile = 'irs/' + chosenName;
       }
 
-      const json = JSON.stringify(doc, null, 2) + '\n';
+      const json = JSON.stringify(asCurrentVersion(doc), null, 2) + '\n';
       const outBuf = Buffer.from(json, 'utf8');
       if (outBuf.length > MAX_PRESET_BYTES) return { ok: false, error: 'The exported preset exceeds the 256 KB limit.' };
       const recheck = getChecker().check(outBuf);
@@ -3330,7 +3343,7 @@ function createPresetLibrary({
     if (manifestErr) return manifestErr;
     const pathErr = await checkSafePath(targetPath, { allowMissingTarget: true });
     if (pathErr) return { ok: false, error: pathErr };
-    const buf = Buffer.from(JSON.stringify(got.backup, null, 2) + '\n', 'utf8');
+    const buf = Buffer.from(JSON.stringify(asCurrentVersion(structuredClone(got.backup)), null, 2) + '\n', 'utf8');
     if (buf.length > MAX_BACKUP_BYTES) return { ok: false, error: 'The backup JSON exceeds the 4 MB limit.' };
     try { await fs.promises.mkdir(path.dirname(targetPath), { recursive: true }); }
     catch (err) { return { ok: false, error: 'Could not create target folder: ' + err.message }; }

@@ -4,6 +4,7 @@
 // Unit tests for single-preset JSON export and import (pro/preset-io.js + src/preset-files.js).
 // Runs in plain Node without Electron: npm run test:preset.
 
+require('./temp-home');   // first: never the user's own library
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -176,7 +177,7 @@ async function run() {
   // ------------------------------------------------------------------ 2. serializePreset & lossy export refusal (Finding 5)
   const st = sampleState();
   const exp = IO.serializePreset({
-    formatVersion: F.VERSION,
+    formatVersion: '1.1',   // ignored: a preset is always written as 1.0
     state: st,
     presetNumber: 2,
     presetName: 'Blues Club',
@@ -199,9 +200,9 @@ async function run() {
   check('exported preset passes NanoPresetFormat checker with 0 errors and 0 warnings',
     exp.ok && checked.ok && checked.errors.length === 0 && checked.warnings.length === 0 && exp.notices.length === 0,
     { ok: exp.ok, err: exp.error, errors: checked.errors, warnings: checked.warnings, notices: exp.notices });
+  check('a preset is always written as 1.0, whatever version a caller names', F.VERSION === '1.0' && exp.data.formatVersion === '1.0', exp.data && exp.data.formatVersion);
   check('exported preset references capture only (no audio, no wav, no serial/pedal name) and keeps cab mic + position',
     exp.data.format === 'nano-preset'
-    && exp.data.formatVersion === F.VERSION
     && exp.data.preset.capture.name === 'Silver Jubilee Ch1'
     && exp.data.preset.capture.hash === 'a'.repeat(64)
     && exp.data.preset.capture.source === 'factory'
@@ -217,23 +218,23 @@ async function run() {
   // Finding 5: refuse lossy exports when gate, cab tone, or tempo are unknown; warn on fractional gate raw rounding
   {
     const noGate = IO.serializePreset({
-      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'No Gate',
+      state: st, presetNumber: 2, presetName: 'No Gate',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
       gateRaw: null, gatePercent: null, isDemo: false, effects, checker,
     });
     const noCabTone = IO.serializePreset({
-      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'No Cab Tone',
+      state: st, presetNumber: 2, presetName: 'No Cab Tone',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: (k) => k !== 'level',
       gateRaw: 148, gatePercent: 40, isDemo: false, effects, checker,
     });
     const stNoTempo = { ...sampleState(), presetTempo: null };
     const noTempo = IO.serializePreset({
-      formatVersion: F.VERSION, state: stNoTempo, presetNumber: 2, presetName: 'No Tempo',
+      state: stNoTempo, presetNumber: 2, presetName: 'No Tempo',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
       gateRaw: 148, gatePercent: 40, isDemo: false, effects, checker,
     });
     const fracGate = IO.serializePreset({
-      formatVersion: F.VERSION, state: st, presetNumber: 2, presetName: 'Frac Gate',
+      state: st, presetNumber: 2, presetName: 'Frac Gate',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
       gateRaw: 128, gatePercent: 20, gateExactRaw: 128.42, isDemo: false, effects, checker,
     });
@@ -252,7 +253,7 @@ async function run() {
     const stale = sampleState();
     Object.assign(stale.cabIR, { on: true, fromLibrary: false, levelDb: -3, highPassHz: 120, lowPassHz: 6000 });
     const base = {
-      formatVersion: F.VERSION, state: stale, presetNumber: 2, presetName: 'Slot Cab',
+      state: stale, presetNumber: 2, presetName: 'Slot Cab',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
       gateRaw: 148, gatePercent: 40, isDemo: false, backupMode: true, effects, checker,
     };
@@ -280,7 +281,7 @@ async function run() {
     const stUnread = sampleState();
     stUnread.blocks.post2 = makeBlock('Analog Delay', false, {}, { paramsLoaded: false });
     const r = IO.serializePreset({
-      formatVersion: F.VERSION, state: stUnread, presetNumber: 2, presetName: 'Unread Off FX',
+      state: stUnread, presetNumber: 2, presetName: 'Unread Off FX',
       activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
       gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
     });
@@ -296,7 +297,7 @@ async function run() {
     stEdge.blocks.pre2 = { model: 'None', unknownId: '7E', on: true, params: [] };
     stEdge.currentIR = { shortName: 'OwnHammer 412 Mix', fullName: 'OwnHammer 412 Mix' };
     const rNamedEmpty = IO.serializePreset({
-      formatVersion: F.VERSION, state: stEdge, presetNumber: 5, presetName: 'Empty', presetEmpty: false,
+      state: stEdge, presetNumber: 5, presetName: 'Empty', presetEmpty: false,
       activeCaptureSlot: 1, activeIRSlot: null, selectedIRIsFactory: false, cabToneKnown: () => true,
       gateRaw: 82, gatePercent: null, isDemo: true, effects, checker,
     });
@@ -315,7 +316,7 @@ async function run() {
       { err: rNamedEmpty.error, errors: cEdge.errors, preset: rNamedEmpty.data && rNamedEmpty.data.preset });
 
     const rEmptySlot = IO.serializePreset({
-      formatVersion: F.VERSION, state: stEdge, presetNumber: 30, presetName: null, presetEmpty: true,
+      state: stEdge, presetNumber: 30, presetName: null, presetEmpty: true,
       activeCaptureSlot: 1, activeIRSlot: null, selectedIRIsFactory: false, cabToneKnown: () => true,
       gateRaw: 128, gatePercent: 20, isDemo: true, effects, checker,
     });
@@ -689,7 +690,6 @@ async function run() {
   // ------------------------------------------------------------------ 7. Phase A serializePreset & applyExpression=false options
   {
     const expNoRaw = IO.serializePreset({
-      formatVersion: F.VERSION,
       state: sampleState(),
       presetNumber: 2,
       presetName: 'Hand Readable',
@@ -718,7 +718,6 @@ async function run() {
 
     // Out-of-range gate raw=82 (value:null) preserves raw even when includeRaw:false so schema stays valid
     const expRawGate = IO.serializePreset({
-      formatVersion: F.VERSION,
       state: sampleState(),
       presetNumber: 2,
       presetName: 'Out Of Range Gate',
@@ -885,7 +884,7 @@ async function run() {
         && indexJson.entries[s1.id].folder === 'Live Set'
         && indexJson.entries[s1.id].notes === 'Bridge pickup, roll tone back slightly'
         && !('tags' in savedFileRaw) && !('folder' in savedFileRaw) && !('favorite' in savedFileRaw) && !('notes' in savedFileRaw)
-        && savedFileRaw.formatVersion === '1.0-draft.1');
+        && savedFileRaw.formatVersion === '1.0');
 
       // Save strips cab.wav and rejects capture payloads / serials / oversized / invalid
       const cloudPreset = JSON.parse(fs.readFileSync(path.join(formatDir, 'examples', 'cloud-references.nano-preset.json'), 'utf8'));
@@ -894,7 +893,7 @@ async function run() {
       const rejCap = await lib.save({ preset: withCaptureBlob });
       const rejWeights = await lib.save({ preset: withWeights });
       const rejSerial = await lib.save({ preset: withSerial });
-      const rejBad = await lib.save({ preset: { format: 'nano-preset', formatVersion: '1.0-draft.1', preset: { name: 'Bad' } } });
+      const rejBad = await lib.save({ preset: { format: 'nano-preset', formatVersion: '1.0', preset: { name: 'Bad' } } });
       const bigPreset = structuredClone(baseDoc);
       bigPreset.meta = { description: 'x'.repeat(260 * 1024) };
       const rejHuge = await lib.save({ preset: bigPreset });
@@ -1307,19 +1306,19 @@ async function run() {
         const stUndecodable = sampleState();
         stUndecodable.blocks.pre2 = { model: 'None', unknownId: 'ZZZ-NOT-HEX', on: true, params: [] };
         const resUndec = IO.serializePreset({
-          formatVersion: F.VERSION, state: stUndecodable, presetNumber: 2, presetName: 'Undecodable FX',
+          state: stUndecodable, presetNumber: 2, presetName: 'Undecodable FX',
           activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
           gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
         });
         const stActiveUnread = sampleState();
         stActiveUnread.blocks.post2 = makeBlock('Analog Delay', true, {}, { paramsLoaded: false });
         const resActiveUnread = IO.serializePreset({
-          formatVersion: F.VERSION, state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread FX',
+          state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread FX',
           activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
           gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
         });
         const resActivePartial = IO.serializePreset({
-          formatVersion: F.VERSION, state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread Partial',
+          state: stActiveUnread, presetNumber: 2, presetName: 'Active Unread Partial',
           activeCaptureSlot: 1, activeIRSlot: 1, selectedIRIsFactory: true, cabToneKnown: () => true,
           gateRaw: 128, gatePercent: 20, isDemo: false, allowPartial: true, effects, checker,
         });
@@ -1403,7 +1402,7 @@ async function run() {
     const sync = rawState.blocks.post2.params.find((p) => p.name === 'Sync Note');
     Object.assign(sync, { value: 7, pedalValue: 7, pedalRaw: 0.5 });
     const run = () => IO.serializePreset({
-      formatVersion: F.VERSION, state: rawState, presetNumber: 2, presetName: 'Raw floats', activeCaptureSlot: 1, activeIRSlot: 1,
+      state: rawState, presetNumber: 2, presetName: 'Raw floats', activeCaptureSlot: 1, activeIRSlot: 1,
       selectedIRIsFactory: true, cabToneKnown: () => true, gateRaw: 128, gatePercent: 20, isDemo: false, effects, checker,
     });
     const kept = run(), keptCheck = checker.check(kept.json);

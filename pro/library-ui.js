@@ -1464,7 +1464,7 @@
     const overview = el('div', { class: 'lib-overview' },
       el('span', { class: 'lib-pill', text: (preset.tempo ? preset.tempo.value + ' BPM' : 'No tempo') }),
       el('span', { class: 'lib-pill', text: 'Expression: ' + expCounts.total + (expCounts.total ? ' (' + expCounts.sweeps + 's/' + expCounts.switches + 'sw)' : '') }),
-      el('span', { class: 'lib-pill subtle', text: 'v' + (doc.formatVersion || '1.0-draft.1') }),
+      el('span', { class: 'lib-pill subtle', text: 'v' + (doc.formatVersion || '1.0') }),
       detail.has_local_ir ? el('span', { class: 'lib-badge ir', text: 'Local IR WAV' }) : null,
       ...incompleteList.map((inc) => el('span', { class: 'lib-badge warn', title: 'Not exposed over BLE on current firmware', text: 'Incomplete: ' + inc })));
 
