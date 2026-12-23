@@ -6933,6 +6933,7 @@ async function run() {
         await js(`NanoLive.hooks.answerMs = 300; __demo.hooks.dropPresetAnswer = [${other[0]}]; 0`);
         const lost = await mc.call('select_preset', { number: other[0] });
         check('MCP select_preset does not report success for a change the pedal never answered', lost.isError === true && /did not confirm switching/.test(lost.text), JSON.stringify(lost.text));
+        await waitFor('!NanoLive.desynced', 5000);
         await js(`__demo.hooks.refusePreset = [${other[1]}]; 0`);
         const next = await js(`(async () => { await selectPreset(${other[1]}); const c = NanoLive.presetChange; const r = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('none'), 2000))]); if (c.refused) await c.why; return { r, refused: c.refused }; })()`);
         check('… and the next change gets its own answer', next.r === 'refused' && next.refused === true, JSON.stringify(next));
@@ -6950,7 +6951,8 @@ async function run() {
           return r;
         })()`);
         const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
-        check('a lost answer does not take the next refusal: one change is out at a time', both.join() === 'unanswered,refused' && sent.length === 2, JSON.stringify([both, sent.length]));
+        check('a lost answer does not take the next refusal: the change queued behind it is not sent', both.join() === 'unanswered,unsent' && sent.length === 1, JSON.stringify([both, sent.length]));
+        await waitFor('!NanoLive.desynced', 5000);
         await js(`__demo.hooks.refusePreset = null; __demo.hooks.dropPresetAnswer = null; 0`);
         await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
         await settle();
@@ -6958,11 +6960,79 @@ async function run() {
         await js(`__demo.hooks.dropPresetAnswer = [${here}]; 0`);
         const discarded = await mc.call('discard_edits');
         check('discard does not report success for a reload the pedal never answered', discarded.isError === true && /not discarded for sure/.test(discarded.text), JSON.stringify(discarded.text));
+        await waitFor('!NanoLive.desynced', 5000);
         await js(`__demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = [${here}]; 0`);
         const refusedDiscard = await mc.call('discard_edits');
         check('… nor for a refused one', refusedDiscard.isError === true, JSON.stringify(refusedDiscard.text));
         await js(`NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; __demo.hooks.refusePreset = null; 0`);
+        await waitFor('!NanoLive.desynced', 5000);
         await js(`selectPreset(${here}).then(() => __demo.load(${here})).then(() => { NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
+      // Unsaved edits show up (a state read's field 41) while a second change waits for the first one's refusal.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const m0 = await mark();
+        await js(`__demo.hooks.refusePreset = [${a}]; __demo.hooks.stateDelay = 600; 0`);
+        const r = await js(`(async () => {
+          const p1 = selectPreset(${a}), c1 = p1.change || NanoLive.presetChange;
+          const p2 = selectPreset(${b}), c2 = p2.change || NanoLive.presetChange;
+          await c1.result;
+          const early = NanoLive.presetChange !== c1;   // sent before the refusal was verified
+          state.presetDirty = true; NanoLive.noteStateRead({ tempo: false });   // field 41 = 1
+          const out = () => new Promise((x) => setTimeout(() => x('none'), 8000));
+          const second = await Promise.race([c2.result, out()]);
+          await c1.why;
+          return { early, second };
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('a change queued behind a refusal waits for its verification and is dropped when field 41 says unsaved', r.early === false && r.second === 'unsent' && sent.length === 1, JSON.stringify([r, sent.length]));
+        await js(`__demo.hooks.refusePreset = null; __demo.hooks.stateDelay = 0; state.presetDirty = false; 0`);
+        await settle();
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+      }
+
+      // A write queue that is stuck: the answer's time starts when the change goes out on the link, not when it is asked for.
+      {
+        const here = await js('state.selectedPreset');
+        const [a, b] = [5, 6, 7].filter((n) => n !== here);
+        const stalled = await js(`(async () => {
+          NanoLive.hooks.answerMs = 300;
+          __demo.hooks.writeDelay = 900;
+          const blocker = writeC304('Probe', buildFrame([0x18, 0x01], 17));   // in flight for 900 ms
+          const p = selectPreset(${a}), c = p.change || NanoLive.presetChange;
+          const early = await Promise.race([c.result, new Promise((x) => setTimeout(() => x('waiting'), 600))]);
+          __demo.hooks.writeDelay = 0;
+          const end = await c.result;
+          await blocker;
+          return { early, end };
+        })()`);
+        check('the answer timer starts at transmission: a change held in a stalled write queue is not retired unsent', stalled.early === 'waiting' && stalled.end === 'taken', JSON.stringify(stalled));
+        await js(`selectPreset(${here}).then(() => NanoLive.presetChange.result).then(() => { __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); })`);
+        await settle();
+
+        // After a change that went unanswered, nothing is sent until the pedal answered a read asked for since.
+        const m0 = await mark();
+        const after = await js(`(async () => {
+          __demo.hooks.dropPresetAnswer = [${a}];
+          __demo.hooks.dropStateReads = false;
+          const p = selectPreset(${a}), c = p.change || NanoLive.presetChange;
+          await new Promise((x) => setTimeout(x, 100));
+          __demo.hooks.dropStateReads = true;   // the read that would resynchronise gets no answer
+          const first = await c.result;
+          const q = selectPreset(${b}), d = q.change || NanoLive.presetChange;
+          const second = await Promise.race([d.result, new Promise((x) => setTimeout(() => x('none'), 1000))]);
+          return { first, second, desynced: NanoLive.desynced };
+        })()`);
+        const sent = (await txSince(m0)).filter((x) => /^TX Preset change/.test(x));
+        check('after an unanswered change the next is rejected until resynchronised', after.first === 'unanswered' && after.second === 'unsent' && after.desynced === true && sent.length === 1, JSON.stringify([after, sent.length]));
+        await js(`__demo.hooks.dropStateReads = false; __demo.hooks.dropPresetAnswer = null; NanoLive.hooks.answerMs = 3000; refreshLists(); 0`);
+        const again = await waitFor('!NanoLive.desynced', 15000).then(() => true, () => false);
+        const resent = await js(`(async () => { const q = selectPreset(${here}), d = q.change || NanoLive.presetChange; const r = await d.result; __demo.load(${here}); NanoLive.presetKnown(); state.presetDirty = false; render(); return r; })()`);
+        check('… and sent again once it is (Refresh)', again && resent === 'taken', JSON.stringify([again, resent]));
         await settle();
       }
 
@@ -8350,6 +8420,7 @@ async function run() {
         lostRun.res.state !== 'DONE' && lostRun.after.muted === true && /^TX Preset change 8:/.test(lostRun.tx.at(-1) || ''),
         JSON.stringify([lostRun.res.state, lostRun.after, lostRun.tx.slice(-2).map((x) => x.slice(0, 30))]));
       await js('NanoLive.hooks.answerMs = 3000; __demo.hooks.dropPresetAnswer = null; 0');
+      await waitFor('!NanoLive.desynced', 5000);
 
       await js('__devDemo.store.muteOutput = false; __devDemo.emitSettings(); 0');
       await settle();

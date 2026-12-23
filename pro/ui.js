@@ -486,6 +486,7 @@
   NanoLive.hooks.readMissing = () => { toast(PRESET_MISSING); };
   NanoLive.hooks.unread = () => { toast(presetUnread()); ui.sideSig = ''; render(); };
   NanoLive.hooks.presetRefused = (text) => { toast(text); ui.sideSig = ''; render(); };
+  NanoLive.hooks.presetHeld = NanoLive.hooks.presetRefused;
   // True from the first sign of unsaved edits after this call on, whatever a later read says: for runs that switch presets.
   // reports: false for a run that edits presets itself (a restore), where the pedal's mark is its own until the save.
   function unsavedLatch({ reports = true } = {}) {
@@ -800,7 +801,7 @@
     if (stay) { toast(told + '. ' + stay); render(); return ''; }
     const call = selectPreset(n);
     await call;
-    if (ui.demo) demo.load(n);
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
     toast(await switchResult(call) === 'taken' ? told : told + '. The pedal did not confirm switching to it.');
     render();
     scrollPresetIntoView();
@@ -837,7 +838,7 @@
       state.exp.loaded = false;
       const call = selectPreset(n);
       await call;
-      if (ui.demo) demo.load(n);
+      if (ui.demo && !(call.change && call.change.held)) demo.load(n);
       if (await switchResult(call) !== 'taken') toast('Preset ' + n + ' deleted, but the pedal did not confirm reloading it.');
     }
     render();
@@ -2225,6 +2226,7 @@
     return coreTypedForDirty.apply(this, arguments);
   };
   const editPending = () => NanoLive.edits.open() || (editWrites.lastSentAt > editWrites.lastReportAt && Date.now() - editWrites.lastSentAt < 300);
+  NanoLive.hooks.editsPending = editPending;
 
   // A preset switch drops unsaved edits on the pedal, a pending tempo commit included.
   const coreSelectPreset = window.selectPreset;
@@ -2941,7 +2943,7 @@
     if (await otherPreset(seen, undone, () => pick !== picks)) return;
     const call = selectPreset(n);
     await call;
-    if (ui.demo) demo.load(n);
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
     render();
     scrollPresetIntoView();
     if (!call.change) return;
