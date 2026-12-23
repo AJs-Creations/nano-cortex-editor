@@ -8324,11 +8324,13 @@ async function run() {
 
     // B4. Full happy-path muted 64-preset backup:
     //     - preset #3 literally named "Empty" via real FE wire bytes (non-empty entry!) IS backed up
-    //     - empty slot #26 has hidden leftovers planted (__demo.store(26)) yet is NEVER loaded and recorded empty
+    //     - empty slot #26 has hidden leftovers planted (__demo.store(26)) and its list entry still names the old capture and
+    //       cab, as a deleted preset's does on 2.3.0, yet is NEVER loaded and recorded empty
     //     - switched-off FX marked unread:true with ZERO type-137 reads (__demo.fx.bad empty) AND still status:"ok"
     //     - returns to origin preset, restores Mute OFF, passes schema check, zero serials/captures, complete:true!
     {
-      await js('__demo.hooks.presetEntries = { 3: [0x0A, 0x05, 0x45, 0x6D, 0x70, 0x74, 0x79] }; __demo.store(26); selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); state.presetDirty = false; __demo.fx.reads.length = 0; __demo.fx.bad.length = 0; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); render(); 0');
+      await js('__demo.hooks.presetEntries = { 3: [0x0A, 0x05, 0x45, 0x6D, 0x70, 0x74, 0x79],'
+        + ' 26: [0x0A, 0x00, 0x22, 0x04, 0x0A, 0x00, 0x12, 0x00, 0x3A, 0x03, 0x41, 0x6D, 0x70, 0x4A, 0x03, 0x43, 0x61, 0x62] }; __demo.store(26); selectPreset(2).then(() => __demo.load(2)); NanoLive.presetKnown(); state.presetDirty = false; __demo.fx.reads.length = 0; __demo.fx.bad.length = 0; __devDemo.store.muteOutput = false; __devDemo.emitSettings(); render(); 0');
       await settle();
 
       const m0 = await mark();
@@ -8946,6 +8948,36 @@ async function run() {
     // Discard unsaved live edits cleanly before Phase D
     await js('__nanoAgentUI.discardNow()');
     await settle();
+
+    // A backup that finishes shows up in the Library, open the whole time or opened afterwards
+    {
+      const shown = () => js(`({ count: document.querySelector('[data-fk="lib-view-backups"] .cnt')?.textContent, ids: __libraryUI.state.backups.map((b) => b.backupId), tab: __nanoAgentUI.getViewTab() })`);
+      const backUp = async () => {
+        const p = js('__backup.start()');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-preflight-modal"]\')', 5000);
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('!!document.querySelector(\'[data-fk="backup-result-modal"]\')', 25000);
+        await click('.modal-bg .modal .row button.primary');
+        return p;
+      };
+      const before = await js('window.nanoLibrary.backupList().then((r) => r.backups.length)');
+      await js('__libraryUI.open(); 0');
+      await waitFor(async () => (await shown()).ids.length === before, 5000);
+      const openRes = await backUp();
+      await waitFor(async () => (await shown()).ids.length === before + 1, 5000);
+      const whileOpen = await shown();
+      check('Library open while a backup runs: the new backup is listed when it finishes',
+        openRes && openRes.ok && whileOpen.tab === 'library' && whileOpen.ids.includes(openRes.backupId) && whileOpen.count === String(before + 1), JSON.stringify({ before, whileOpen, id: openRes && openRes.backupId }));
+      await js('__libraryUI.close(); 0');
+      const closedRes = await backUp();
+      await js('__libraryUI.open(); 0');
+      await waitFor(async () => (await shown()).ids.length === before + 2, 5000);
+      const reopened = await shown();
+      check('… and one made in the editor is listed when the Library is opened',
+        closedRes && closedRes.ok && reopened.ids.includes(closedRes.backupId) && reopened.count === String(before + 2), JSON.stringify({ before, reopened, id: closedRes && closedRes.backupId }));
+      await js('__libraryUI.close(); 0');
+      await settle();
+    }
   }
 
   // ---------------------------------------------------------------- Phase D: Full & Selected-Preset Restore
