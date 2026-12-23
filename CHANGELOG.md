@@ -14,6 +14,7 @@ All notable changes to Nano Cortex Editor (Electron edition). Versions follow [S
 - **Effect values are exported exactly:** preset files and backups hold the pedal's own effect values for everything you have not changed (a delay's Sync Note could come out one step off), and importing or restoring a file writes the values it holds.
 - **Deleted presets count as empty:** NanOS 2.3.0 keeps the old capture and cab names in the list entry of a preset you delete, so the editor went on treating it as in use: it wasn't offered as free, backups included it, and restore reported that deleting it had failed.
 - **The Library lists a new backup at once:** with the Library open, a backup that finished only appeared after you left the Library and came back. If the backups can't be read, Pedal Backups says so instead of showing the old list.
+- **The level and filters of a cab played from the library are no longer made up:** the pedal doesn't report them, and a backup held those of the preset before it. Backups now mark them as unread, as the Mac edition does, and importing or restoring such a preset (also from a Mac backup) leaves the pedal's own level and filters alone instead of writing 0 dB or another preset's values. Backups made with an earlier build don't have the mark: make a new one before you restore.
 
 ## 1.3.1 — December 2026
 

@@ -1405,7 +1405,9 @@
     }
 
     // Cab tone float32 0..1 controls (±1e-4 tolerance!)
-    if (wantCabOn && !(actual.cab && actual.cab.toneKnown)) {
+    if (!plan.cab.tone) {   // unread in the backup: nothing was sent, so there is nothing to compare
+      warnings.push('Cab level and filters were unread in the backup, so they were not restored; the pedal’s own values were kept.');
+    } else if (wantCabOn && !(actual.cab && actual.cab.toneKnown)) {
       diffs.push('Cab level and filters could not be verified (no fresh cab settings reply).');
     } else if (actual.cab && actual.cab.toneKnown) {
       const gotLvlRaw = actual.cab.levelRaw !== undefined && actual.cab.levelRaw !== null
@@ -2237,7 +2239,7 @@
 
             // 4. Reload & read back preset i from flash, then compare with exact tolerances
             const expectOnFxSlots = presetIO.SLOTS.filter((s) => plan.effects[s] && plan.effects[s].action === 'apply' && plan.effects[s].on && !plan.effects[s].unread);
-            const expectCabTone = Boolean(plan.cab.action === 'select-slot' && plan.cab.on);
+            const expectCabTone = Boolean(plan.cab.action === 'select-slot' && plan.cab.on && plan.cab.tone);
             const rb = await env.reloadAndReadBackPreset(slotNum, {
               timeoutMs: presetTimeoutMs,
               expectCabTone,

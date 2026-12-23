@@ -186,6 +186,17 @@ async function run() {
       && cabInsp.rows.some((r) => r.label === 'Low Pass' && /Hz/.test(r.value))
       && cabInsp.rows.some((r) => r.label === 'Level' && /dB/.test(r.value)), cabInsp);
 
+    const unreadDoc = structuredClone(doc);
+    const unreadPreset = unreadDoc.preset || unreadDoc;
+    Object.assign(unreadPreset.cab, { level: { value: 0, unit: 'dB' }, 'x-toneUnread': true });
+    const unreadInsp = NanoLibraryCore.inspectOfflineBlock(unreadDoc, 'cab', EFFECTS);
+    const unreadLoud = NanoLibraryCore.computeLoudnessNotices({
+      plan: { amp: { level: 0 }, capture: { volumeDb: 0 }, cab: { tone: null } }, currentCabLevelDb: -30, cabLevelKnown: true,
+    });
+    check('an unread cab tone shows as Unread, not as its placeholders, and raises no loudness notice',
+      ['Level', 'High Pass', 'Low Pass'].every((l) => unreadInsp.rows.some((r) => r.label === l && r.value === 'Unread' && r.raw === null))
+      && unreadInsp.notes.length === 1 && unreadLoud.length === 0, { unreadInsp, unreadLoud });
+
     const loud = NanoLibraryCore.computeLoudnessNotices({
       plan: { amp: { level: 230 }, capture: { volumeDb: 9.0 }, cab: { tone: { levelDb: 5.0 } } },
       currentAmpLevelRaw: 100,
