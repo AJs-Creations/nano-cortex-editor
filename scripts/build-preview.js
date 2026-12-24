@@ -16,9 +16,14 @@ const transfer = read('pro/transfer.js');
 const ui = read('pro/ui.js');
 const links = read('pro/links.js');
 const text = read('pro/capture-text.js');
+const presetFormat = read('pro/preset-format.js');
+const presetIO = read('pro/preset-io.js');
+const libraryCore = read('pro/library-core.js');
+const backupRestore = read('pro/backup-restore.js');
 const agent = read('pro/agent.js');   // inert without the desktop shell's bridge
+const libraryUI = read('pro/library-ui.js');
 
-for (const [name, src] of [['core.js', core], ['live-sync.js', live], ['links.js', links], ['capture-text.js', text], ['transfer.js', transfer], ['ui.js', ui], ['agent.js', agent]]) {
+for (const [name, src] of [['core.js', core], ['live-sync.js', live], ['links.js', links], ['capture-text.js', text], ['preset-format.js', presetFormat], ['preset-io.js', presetIO], ['library-core.js', libraryCore], ['backup-restore.js', backupRestore], ['transfer.js', transfer], ['ui.js', ui], ['agent.js', agent], ['library-ui.js', libraryUI]]) {
   if (/<\/script/i.test(src)) throw new Error(name + ' contains "</script", which would break inlining');
 }
 
@@ -50,6 +55,18 @@ ${links}
 ${text}
 </script>
 <script>
+${presetFormat}
+</script>
+<script>
+${presetIO}
+</script>
+<script>
+${libraryCore}
+</script>
+<script>
+${backupRestore}
+</script>
+<script>
 ${transfer}
 </script>
 <script>
@@ -57,6 +74,9 @@ ${ui}
 </script>
 <script>
 ${agent}
+</script>
+<script>
+${libraryUI}
 </script>
 `;
 

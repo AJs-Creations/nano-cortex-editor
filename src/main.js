@@ -204,7 +204,7 @@ const cloudIRTransfers = new Map();
 // remembered pedal, Developer tools (for the menu) and the update settings (checked at launch). Everything else
 // lives in the editor page's localStorage.
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
-let shellSettings = { accent: DEFAULT_ACCENT, dockFollowsAccent: true, pedal: null, devTools: false, autoUpdate: true, skippedVersion: null, ai: false };
+let shellSettings = { accent: DEFAULT_ACCENT, dockFollowsAccent: true, pedal: null, devTools: false, autoUpdate: true, skippedVersion: null, ai: false, libraryDir: null };
 function loadShellSettings() {
   try { Object.assign(shellSettings, JSON.parse(fs.readFileSync(SETTINGS_FILE(), 'utf8'))); } catch { /* defaults */ }
 }
@@ -246,12 +246,17 @@ function layout() {
 
 // cloudURL: a page to load in the Cloud tab as it is shown (capture Info → "Open in Cortex Cloud").
 function show(tab, cloudURL = '') {
+  tab = tab === 'cloud' ? 'cloud' : tab === 'library' ? 'library' : 'editor';
   active = tab;
-  editor.setVisible(tab === 'editor');
+  if (tab === 'library' && editorFlavor === 'classic') loadEditor('pro');
+  editor.setVisible(tab === 'editor' || tab === 'library');
   cloud.setVisible(tab === 'cloud');
   if (tab === 'cloud' && cloudURL) cloud.webContents.loadURL(cloudURL).catch(() => {});
   else if (tab === 'cloud' && cloud.webContents.getURL() === '') cloud.webContents.loadURL(CLOUD_URL);
-  toolbar.webContents.send('tab-changed', tab);
+  if ((tab === 'editor' || tab === 'library') && editor && !editor.webContents.isDestroyed()) {
+    editor.webContents.send('view-tab', tab);
+  }
+  if (toolbar && !toolbar.webContents.isDestroyed()) toolbar.webContents.send('tab-changed', tab);
 }
 
 // ---------- Bluetooth device picking ----------
@@ -329,7 +334,12 @@ function createWindow() {
   });
   grantDevicePermissions(editor.webContents.session);
   wireBluetooth(editor.webContents);
-  editor.webContents.on('did-finish-load', () => { if (pendingUpdate && editorFlavor === 'pro') editor.webContents.send('update-event', pendingUpdate); });
+  editor.webContents.on('did-finish-load', () => {
+    if (editorFlavor === 'pro') {
+      if (pendingUpdate) editor.webContents.send('update-event', pendingUpdate);
+      editor.webContents.send('view-tab', active === 'library' ? 'library' : 'editor');
+    }
+  });
   // A page that reloads, navigates or crashes auditions nothing any more (a new page reports changes from false on).
   editor.webContents.on('did-start-navigation', (details) => { if (details && details.isMainFrame && !details.isSameDocument) { auditionActive = false; if (agent) agent.pageGone(); } });
   editor.webContents.on('render-process-gone', () => { auditionActive = false; if (agent) agent.pageGone(); });
@@ -417,7 +427,8 @@ function startDevRemote() {
         } else if (url.pathname === '/send-capture') {
           res.end(JSON.stringify(await sendCaptureToNano(url.searchParams.get('id'))));
         } else if (url.pathname === '/show') {
-          show(url.searchParams.get('tab') === 'cloud' ? 'cloud' : 'editor');
+          const t = url.searchParams.get('tab');
+          show(t === 'cloud' ? 'cloud' : t === 'library' ? 'library' : 'editor');
           res.end(JSON.stringify({ ok: true, url: cloud.webContents.getURL() }));
         } else if (url.pathname === '/shot') {
           const file = devShotPath(url.searchParams.get('file') || path.join(app.getPath('temp'), 'nano-shot.png'), path.join(__dirname, '..'));
@@ -455,8 +466,12 @@ function loadEditor(flavor) {
 }
 
 // ---------- toolbar IPC ----------
-ipcMain.on('show-tab', (_e, tab) => show(tab === 'cloud' ? 'cloud' : 'editor'));
-ipcMain.on('cloud-cmd', (_e, cmd) => {
+ipcMain.on('show-tab', (e, tab) => {
+  if (!fromToolbar(e) && !fromEditor(e)) return;
+  show(tab === 'cloud' ? 'cloud' : tab === 'library' ? 'library' : 'editor');
+});
+ipcMain.on('cloud-cmd', (e, cmd) => {
+  if (!fromToolbar(e)) return;
   const wc = cloud.webContents;
   if (cmd === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
   if (cmd === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
@@ -464,7 +479,7 @@ ipcMain.on('cloud-cmd', (_e, cmd) => {
   if (cmd === 'home') wc.loadURL(CLOUD_URL);
   if (cmd === 'irs') wc.loadURL(CLOUD_URL + 'profile/impulses');
 });
-ipcMain.on('editor-reload', () => editor.webContents.reload());
+ipcMain.on('editor-reload', (e) => { if (fromToolbar(e)) editor.webContents.reload(); });
 
 // ---------- editor settings IPC (src/editor-preload.js → window.nanoShell) ----------
 const fromEditor = (e) => editor && e.sender === editor.webContents;
@@ -472,7 +487,7 @@ const fromCloud = (e) => cloud && e.sender === cloud.webContents;
 const fromToolbar = (e) => toolbar && e.sender === toolbar.webContents;
 ipcMain.handle('settings-get', (e) => (fromEditor(e) ? {
   platform: process.platform, accent: shellSettings.accent, dockFollowsAccent: shellSettings.dockFollowsAccent,
-  pedal: shellSettings.pedal, recordingsDir: recordingsDir(), version: app.getVersion(), devTools: shellSettings.devTools,
+  pedal: shellSettings.pedal, recordingsDir: recordingsDir(), libraryDir: libraryDir(), version: app.getVersion(), devTools: shellSettings.devTools,
   logFile: activityLog().file, autoUpdate: shellSettings.autoUpdate !== false, updates: !!updates,
 } : null));
 // Developer tools (Settings → General → Advanced): the page sends it on every change and at launch; the menu follows.
@@ -569,6 +584,158 @@ ipcMain.handle('metro-sample', (e, op, role) => {
   }
   return metroSamples.handle(String(op), String(role));
 });
+// Single-preset JSON export/import (src/preset-files.js): the schemas and native Save / Open dialogs live here;
+// the page never passes a file path.
+const { createPresetFiles, sanitizePresetFilename } = require('./preset-files');
+const { createPresetLibrary, defaultLibraryDir, checkSafeDir } = require('./preset-library');
+let presetFiles = null;
+let presetLibrary = null;
+let presetLastDir = '';
+function libraryDir() {
+  if (typeof shellSettings.libraryDir === 'string' && shellSettings.libraryDir.trim() && path.isAbsolute(shellSettings.libraryDir.trim())) {
+    return shellSettings.libraryDir.trim();
+  }
+  let docs = null;
+  try { docs = app.getPath('documents'); } catch { /* fallback */ }
+  return defaultLibraryDir({ documentsDir: docs });
+}
+ipcMain.handle('preset-file', (e, op, arg) => {
+  if (!fromEditor(e)) return null;
+  if (!presetFiles) {
+    const defaultDir = () => presetLastDir || app.getPath('documents');
+    presetFiles = createPresetFiles({
+      formatDir: path.join(__dirname, '..', 'format'),
+      chooseSave: async ({ title, defaultName, filters }) => {
+        const r = await dialog.showSaveDialog(win, { title, defaultPath: path.join(defaultDir(), defaultName), filters });
+        if (r.canceled || !r.filePath) return null;
+        presetLastDir = path.dirname(r.filePath);
+        return r.filePath;
+      },
+      chooseOpen: async ({ title, filters }) => {
+        const r = await dialog.showOpenDialog(win, { title, defaultPath: defaultDir(), properties: ['openFile'], filters });
+        if (r.canceled || !r.filePaths.length) return null;
+        presetLastDir = path.dirname(r.filePaths[0]);
+        return r.filePaths[0];
+      },
+      log: (m) => activityLog().write('[preset-file] ' + m),
+    });
+  }
+  return presetFiles.handle(String(op), arg && typeof arg === 'object' ? arg : {});
+});
+// Shared local preset library (src/preset-library.js): managed folder & opaque IDs only; the page never passes a path.
+ipcMain.handle('preset-library', async (e, op, arg) => {
+  if (!fromEditor(e)) return { ok: false, error: 'Not allowed.' };
+  if (!presetLibrary) {
+    presetLibrary = createPresetLibrary({
+      getDir: libraryDir,
+      formatDir: path.join(__dirname, '..', 'format'),
+      log: (m) => activityLog().write('[preset-library] ' + m),
+    });
+  }
+  const cleanOp = String(op);
+  const cleanArg = arg && typeof arg === 'object' ? arg : {};
+  const defaultDir = () => presetLastDir || app.getPath('documents');
+
+  if (cleanOp === 'reveal') {
+    const dir = libraryDir();
+    const err = await checkSafeDir(dir, { allowMissing: true });
+    if (err) return { ok: false, error: err };
+    try { await fs.promises.mkdir(dir, { recursive: true }); }
+    catch (mkErr) { return { ok: false, error: 'Could not open library folder: ' + mkErr.message }; }
+    const openErr = await shell.openPath(dir);
+    return openErr ? { ok: false, error: openErr } : { ok: true, dir };
+  }
+  if (cleanOp === 'choose-folder') {
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Choose Local Library Folder',
+      defaultPath: libraryDir(),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (r.canceled || !r.filePaths.length) return { canceled: true };
+    const chosen = r.filePaths[0];
+    const err = await checkSafeDir(chosen, { allowMissing: false });
+    if (err) return { ok: false, error: err };
+    shellSettings.libraryDir = chosen;
+    saveShellSettings();
+    return presetLibrary.info();
+  }
+  if (cleanOp === 'reset-folder') {
+    shellSettings.libraryDir = null;
+    saveShellSettings();
+    return presetLibrary.info();
+  }
+  if (cleanOp === 'import-dialog') {
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Import Presets or Backups',
+      defaultPath: defaultDir(),
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Nano Cortex Preset or Backup', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePaths.length) return { canceled: true };
+    presetLastDir = path.dirname(r.filePaths[0]);
+    return presetLibrary.importFromDiskPaths(r.filePaths);
+  }
+  if (cleanOp === 'export-preset') {
+    const got = await presetLibrary.get({ library_id: cleanArg.library_id });
+    if (!got || !got.ok) return got || { ok: false, error: 'Could not load preset for export.' };
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export Preset JSON',
+      defaultPath: path.join(defaultDir(), sanitizePresetFilename(got.name)),
+      filters: [{ name: 'Nano Cortex Preset', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    presetLastDir = path.dirname(r.filePath);
+    return presetLibrary.exportPresetToPath({
+      library_id: cleanArg.library_id,
+      includeIrWav: Boolean(cleanArg.includeIrWav),
+      targetPath: r.filePath,
+    });
+  }
+  if (cleanOp === 'export-backup') {
+    const got = await presetLibrary.backupGet({ backupId: cleanArg.backupId });
+    if (!got || !got.ok) return got || { ok: false, error: 'Could not load backup for export.' };
+    if (got.manifestInvalid || !got.manifest || !got.digestVerified) {
+      return {
+        ok: false,
+        manifestInvalid: Boolean(got.manifestInvalid || !got.manifest),
+        digestVerified: false,
+        error: 'Refused: backup has no verified sha256 digest (' + (got.manifestError || 'in-progress, missing, or invalid manifest') + ').',
+      };
+    }
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export Pedal Backup JSON',
+      defaultPath: path.join(defaultDir(), 'backup-' + cleanArg.backupId + '.nano-backup.json'),
+      filters: [{ name: 'Nano Cortex Backup', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    presetLastDir = path.dirname(r.filePath);
+    return presetLibrary.exportBackupToPath({
+      backupId: cleanArg.backupId,
+      targetPath: r.filePath,
+    });
+  }
+  if (cleanOp === 'export-restore-report') {
+    const safeTag = typeof cleanArg.backupId === 'string' && /^\d{4}-\d{2}-\d{2}-\d{6}(?:-\d{2})?$/.test(cleanArg.backupId)
+      ? cleanArg.backupId : 'restore';
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export Restore Report',
+      defaultPath: path.join(defaultDir(), 'restore-report-' + safeTag + '.txt'),
+      filters: [{ name: 'Plain Text', extensions: ['txt'] }],
+    });
+    if (r.canceled || !r.filePath) return { canceled: true };
+    presetLastDir = path.dirname(r.filePath);
+    return presetLibrary.exportRestoreReportToPath({
+      text: typeof cleanArg.text === 'string' ? cleanArg.text : '',
+      targetPath: r.filePath,
+    });
+  }
+
+  return presetLibrary.handle(cleanOp, cleanArg);
+});
+function sendPresetAction(action) {
+  show('editor');
+  if (editorFlavor === 'pro' && editor && !editor.webContents.isDestroyed()) editor.webContents.send('preset-action', action);
+}
 function openSettings() {
   show('editor');
   if (editorFlavor === 'pro') editor.webContents.send('open-settings');
@@ -880,6 +1047,10 @@ function buildMenu() {
       reload: () => (active === 'cloud' ? cloud : editor).webContents.reload(),
       toggleDevTools: () => (active === 'cloud' ? cloud : editor).webContents.toggleDevTools(),
       openSettings,
+      exportPreset: () => sendPresetAction('export'),
+      importPreset: () => sendPresetAction('import'),
+      backupPedal: () => sendPresetAction('backup'),
+      restoreBackup: () => sendPresetAction('restore'),
       openLink: (url) => shell.openExternal(url),
       showLogFile,
       checkForUpdates,

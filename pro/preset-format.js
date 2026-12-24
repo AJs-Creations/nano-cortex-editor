@@ -6,11 +6,14 @@
 // Three steps, each only when the one before found nothing: the file (size, JSON, duplicate keys, format, version), the
 // schema (types, required fields, limits), the meaning (effects, slots, parameters, units, ranges). Nothing is
 // corrected or clamped. The codes are format/errors.json; format/tests/ holds the cases both editors must agree on.
-// Nothing in the page uses this yet. Plain script for the page (window.NanoPresetFormat), module for Node.
+// Plain script for the page (window.NanoPresetFormat), module for Node.
 ((root) => {
   'use strict';
 
-  const VERSION = '1.0-draft.1';   // a draft is read only by editors that know exactly this one (FORMAT.md, "Versions")
+  const VERSION = '1.0';   // what is written, always
+  // What is read (FORMAT.md, "Versions"): every 1.x, and the draft that editors wrote before 1.0, which means the same.
+  const LEGACY = '1.0-draft.1', READABLE = /^1\.(0|[1-9][0-9]*)$/;
+  const readsVersion = (v) => typeof v === 'string' && (v === LEGACY || READABLE.test(v));
   const MAX_BYTES = { preset: 256 * 1024, backup: 4 * 1024 * 1024 };
   const MAX_DEPTH = 32, MAX_KEY = 100, MAX_FINDINGS = 1000;
   const SLOTS = ['pre1', 'pre2', 'post1', 'post2', 'post3'];
@@ -74,7 +77,7 @@
     }
   }
 
-  function readFile(file, add) {
+  function readFile(file, add, warn) {
     const tooLarge = (max) => add('file.tooLarge', '', 'The file is larger than ' + max / 1024 + ' KB.');
     if (typeof file === 'string' && file.length > MAX_BYTES.backup) { tooLarge(MAX_BYTES.backup); return null; }
     const bytes = bytesOf(file);
@@ -90,7 +93,8 @@
     const kind = !isObject(data) ? null : data.format === 'nano-preset' ? 'preset' : data.format === 'nano-backup' ? 'backup' : null;
     if (!kind) { add('format.unknown', 'format', 'This is not a nano-preset or nano-backup file.'); return null; }
     if (bytes.length > MAX_BYTES[kind]) { tooLarge(MAX_BYTES[kind]); return null; }
-    if (data.formatVersion !== VERSION) add('format.version', 'formatVersion', 'This editor reads version ' + VERSION + ' of the format, not ' + short(JSON.stringify(data.formatVersion === undefined ? null : data.formatVersion)) + '.');
+    if (!readsVersion(data.formatVersion)) add('format.version', 'formatVersion', 'This editor reads version 1.x of the format, not ' + short(JSON.stringify(data.formatVersion === undefined ? null : data.formatVersion)) + '.');
+    else if (data.formatVersion !== VERSION && data.formatVersion !== LEGACY) warn('format.newer', 'formatVersion', 'The file has version ' + short(data.formatVersion) + ' of the format; this editor knows ' + VERSION + ' and ignores what is newer.');
     return { kind, data };
   }
 
@@ -111,7 +115,7 @@
   const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³]) *(\.|$)/i;
   function safeWavPath(file) {
     if (!/\.wav$/i.test(file)) return false;
-    return file.split('/').every((name) => name !== '' && !/[\\:<>"|?*\u0000-\u001f\u007f]/.test(name) && !/[. ]$/.test(name) && !/^ /.test(name) && !RESERVED.test(name));
+    return file.split('/').every((name) => name !== '' && name !== '.' && name !== '..' && !/[\\:<>"|?*\u0000-\u001f\u007f]/.test(name) && !/[. ]$/.test(name) && !/^ /.test(name) && !RESERVED.test(name));
   }
 
   const STOP = Symbol('too many problems');
@@ -268,10 +272,12 @@
     }
 
     // What of a preset was not read: a backup may call it ok, and itself complete, only when nothing is missing.
+    // Switched-off effects marked unread:true count as ok (querying off effects via type-137 can crash a real pedal).
     function notRead(p) {
       const missing = SLOTS.filter((slot) => {
         const fx = p.effects[slot];
         if (!fx) return false;
+        if (!fx.on && fx.unread) return false;
         const effect = byName.get(fx.model) || byId.get(fx.id);
         return effect ? effect.params.some((x) => !own(fx.params || {}, x.name)) : !Object.keys(fx.params || {}).length;   // (unread means no params)
       }).map((slot) => 'values of ' + slot);
@@ -310,7 +316,7 @@
       const add = note(errors), warn = note(warnings);
       let read = null;
       try {
-        read = readFile(file, add);
+        read = readFile(file, add, warn);
         if (read && !errors.length) {
           const schema = read.kind === 'preset' ? presetSchema : backupSchema;
           checkSchema(schema, schema, read.data, '', add, warn);
@@ -325,7 +331,7 @@
     return { check, shownParam, controls, sameNumber };
   }
 
-  const NanoPresetFormat = Object.freeze({ VERSION, MAX_BYTES, MAX_FINDINGS, KEYWORDS, createChecker });
+  const NanoPresetFormat = Object.freeze({ VERSION, readsVersion, MAX_BYTES, MAX_FINDINGS, KEYWORDS, createChecker });
   if (typeof module !== 'undefined' && module.exports) module.exports = NanoPresetFormat;
   else root.NanoPresetFormat = NanoPresetFormat;
 })(typeof window !== 'undefined' ? window : globalThis);

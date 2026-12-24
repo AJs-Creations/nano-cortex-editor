@@ -40,6 +40,8 @@ jobs:
         run: npm run test:mcp
       - name: Preset format (format/)
         run: npm run test:format
+      - name: Preset export/import unit tests
+        run: npm run test:preset
 
   # The release builds Windows too; this catches a Windows-only break (e.g. CRLF checkouts) before a tag does.
   build-core-windows:

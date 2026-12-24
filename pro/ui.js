@@ -142,6 +142,14 @@
     renderAfterKnob: false,
     sideSig: '',
     presetReorderBusy: false,
+    presetIOBusy: false,
+    backupBusy: false,
+    restoreBusy: false,
+    restoreRecoveryBusy: false,
+    interruptedBackup: null,
+    activeRestoreJournal: null,
+    restoreJournalError: '',
+    restoreJournalStale: false,
     presetUnknown: false,   // a preset moved: which number the loaded one has is unknown until the state was read
     lastAction: '',
     logs: [],
@@ -477,6 +485,36 @@
   const presetUnread = () => NanoLive.readLate ? PRESET_MISSING : 'This preset is still being read from the pedal.';
   NanoLive.hooks.readMissing = () => { toast(PRESET_MISSING); };
   NanoLive.hooks.unread = () => { toast(presetUnread()); ui.sideSig = ''; render(); };
+  NanoLive.hooks.presetRefused = (text) => { toast(text); ui.sideSig = ''; render(); };
+  NanoLive.hooks.presetHeld = NanoLive.hooks.presetRefused;
+  // True from the first sign of unsaved edits after this call on, whatever a later read says: for runs that switch presets.
+  // reports: false for a run that edits presets itself (a restore), where the pedal's mark is its own until the save.
+  function unsavedLatch({ reports = true } = {}) {
+    const marks = NanoLive.dirtyReports, switches = NanoLive.unsafeSwitches;
+    let seen = false;
+    return () => seen || (seen = Boolean(isDirtyNow()) || NanoLive.unsafeSwitches > switches || (reports && NanoLive.dirtyReports > marks));
+  }
+  // Sends a preset change and waits for its own answer: 'taken' | 'refused' | 'unanswered' | 'unsent'.
+  async function switchResult(call) {
+    await call;
+    return call.change ? call.change.result : 'unsent';
+  }
+  // Loads preset n for a caller that goes on with it. { refused: text } once the pedal has refused the change,
+  // { unconfirmed: true } without an answer; else { ok }, whether its state came within timeoutMs (demo mode: true, the
+  // caller fills the preset in with demo.load). dirty: unsaved edits may be on the pedal, so nothing may follow.
+  async function changePreset(n, timeoutMs) {
+    const settled = ui.demo ? null : waitForPresetState(n, timeoutMs);
+    const call = selectPreset(n), change = call.change;
+    const result = await switchResult(call);
+    if (result === 'refused') {
+      const refused = await change.why;
+      return { ok: false, refused, dirty: change.unsafe };
+    }
+    if (result !== 'taken') return { ok: false, unconfirmed: true, dirty: true };
+    const ok = ui.demo || await settled;
+    NanoLive.checkDirty(change);
+    return { ok, dirty: change.unsafe };
+  }
   function presetUnreadRefuses() {
     if (!state.connected || NanoLive.presetSettled()) return false;
     toast(presetUnread());
@@ -655,7 +693,13 @@
     const n = state.selectedPreset;
     ui.lastAction = 'Discarding edits\u2026'; renderStatus();
     state.exp.loaded = false;   // the pedal reloads the saved set too; read it again
-    await selectPreset(n);
+    const call = selectPreset(n), result = await switchResult(call);
+    if (result !== 'taken') {   // (a refusal says so itself)
+      ui.lastAction = '';
+      if (call.change && result !== 'refused') toast('The pedal did not confirm reloading preset ' + n + ', so the edits may still be there.');
+      render();
+      return false;
+    }
     if (ui.demo) demo.load(n);
     ui.lastAction = '';
     toast('Edits discarded; preset ' + n + ' reloaded');
@@ -755,9 +799,10 @@
     const stay = !stillOn(sound) ? 'The pedal went to another preset meanwhile, so the editor stays there.'
       : !covers() ? 'What changed after that may not be in it, so the editor stays on preset ' + sound.n + '.' : '';
     if (stay) { toast(told + '. ' + stay); render(); return ''; }
-    await selectPreset(n);
-    if (ui.demo) demo.load(n);
-    toast(told);
+    const call = selectPreset(n);
+    await call;
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
+    toast(await switchResult(call) === 'taken' ? told : told + '. The pedal did not confirm switching to it.');
     render();
     scrollPresetIntoView();
     return '';
@@ -789,7 +834,13 @@
     if (ui.demo) demo.erase(n);
     ui.sideSig = '';
     toast('Preset ' + n + ' deleted');
-    if (n === state.selectedPreset) { state.exp.loaded = false; await selectPreset(n); if (ui.demo) demo.load(n); }
+    if (n === state.selectedPreset) {
+      state.exp.loaded = false;
+      const call = selectPreset(n);
+      await call;
+      if (ui.demo && !(call.change && call.change.held)) demo.load(n);
+      if (await switchResult(call) !== 'taken') toast('Preset ' + n + ' deleted, but the pedal did not confirm reloading it.');
+    }
     render();
   }
   // The pedal is about to drop the sound on screen without a preset change (its preset is deleted, or its edits go with a
@@ -2175,6 +2226,7 @@
     return coreTypedForDirty.apply(this, arguments);
   };
   const editPending = () => NanoLive.edits.open() || (editWrites.lastSentAt > editWrites.lastReportAt && Date.now() - editWrites.lastSentAt < 300);
+  NanoLive.hooks.editsPending = editPending;
 
   // A preset switch drops unsaved edits on the pedal, a pending tempo commit included.
   const coreSelectPreset = window.selectPreset;
@@ -2747,14 +2799,14 @@
   }
 
   async function switchForScan(n) {
-    const settled = ui.demo ? null : waitForPresetState(n, 4000);
-    await selectPreset(n);
+    const change = await changePreset(n, 4000);
+    if (change.refused || change.unconfirmed) return false;
     if (ui.demo) { demo.load(n); await new Promise(r => setTimeout(r, 40)); return true; }
-    return settled;
+    return change.ok;
   }
   // Resolves true when the scan ran (completely or stopped part-way), false when it did not start.
   async function scanUsage() {
-    if (ui.scanning || !state.connected || await refuseStart({ ask: false }) || ui.scanning) return false;
+    if (ui.scanning || ui.backupBusy || ui.restoreBusy || !state.connected || await refuseStart({ ask: false }) || ui.scanning || ui.backupBusy || ui.restoreBusy) return false;
     const link = ui.links, here = () => state.connected && ui.links === link;   // of this pedal, on this connection
     if (isDirtyNow()) { toast('Save or discard your edits first: the scan switches presets.'); return false; }
     if (!(await stopAnyAudition('the scan')) || !here()) return false;
@@ -2774,12 +2826,13 @@
         else { const slot = activeIRSlot(); if (slot) add(res.cabs, slot, n); }
       }
     };
+    const unsaved = unsavedLatch();
     log('Slot usage scan: ' + todo.length + ' presets, starting from preset ' + origin);
     try {
       if (todo.includes(origin)) { note(origin); res.scanned++; }   // the preset we're on needs no switch
       for (const n of todo) {
         if (n === origin) continue;
-        if (ui.scanStop || !here() || isDirtyNow()) break;
+        if (ui.scanStop || !here() || unsaved()) break;
         ui.lastAction = 'Scanning presets ' + (res.scanned + 1) + '/' + todo.length + '\u2026';
         renderStatus(); refreshUsagePop();
         if (!(await switchForScan(n))) { log('Slot usage scan: preset ' + n + ' did not answer, stopping.'); break; }
@@ -2788,7 +2841,9 @@
         res.scanned++;
       }
     } finally {
-      if (here() && state.selectedPreset !== origin) {
+      if (here() && state.selectedPreset !== origin && unsaved()) {   // going back would drop them
+        toast('Unsaved edits on the pedal: the scan stayed on preset ' + state.selectedPreset + ' instead of going back to ' + origin + '.');
+      } else if (here() && state.selectedPreset !== origin) {
         ui.lastAction = 'Returning to preset ' + origin + '\u2026'; renderStatus();
         await switchForScan(origin);
       }
@@ -2859,6 +2914,8 @@
     if (!seen || seen.n !== n) seen = seenPreset(n);
     if (ui.presetReorderBusy) { toast(MOVING); ui.sideSig = ''; render(); return; }   // the rows still show the old order
     if (ui.scanning) { toast('Wait for the slot usage scan to finish.'); ui.sideSig = ''; render(); return; }
+    if (ui.backupBusy) { toast('Wait for the pedal backup to finish.'); ui.sideSig = ''; render(); return; }
+    if (ui.restoreBusy) { toast('Wait for the pedal restore to finish.'); ui.sideSig = ''; render(); return; }
     ui.pendingPreset = null;
     ui.sideSig = ''; // repaint the list either way (undoes a keyboard highlight if cancelled)
     const undone = 'preset ' + n + ' was not loaded';
@@ -2884,10 +2941,15 @@
     if (!(await stopAnyAudition('the preset switch'))) { ui.sideSig = ''; render(); return; }
     if (dirty && movedAway(sound, undone) || !covered()) return;
     if (await otherPreset(seen, undone, () => pick !== picks)) return;
-    await selectPreset(n);
-    if (ui.demo) demo.load(n);
+    const call = selectPreset(n);
+    await call;
+    if (ui.demo && !(call.change && call.change.held)) demo.load(n);
     render();
     scrollPresetIntoView();
+    if (!call.change) return;
+    const result = await switchResult(call);
+    if (result === 'refused') await call.change.why;
+    return result;
   }
   const goToPresetSoon = debounce(goToPreset, 220);
 
@@ -3777,7 +3839,7 @@
     if (ui.logs.length > 1000) ui.logs.splice(0, ui.logs.length - 1000);
     if (cls === 'tx') {
       const label = text.slice(3).split(':')[0];
-      if (!ui.scanning) ui.lastAction = 'Sent: ' + label;
+      if (!ui.scanning && !ui.backupBusy && !ui.restoreBusy) ui.lastAction = 'Sent: ' + label;
       ui.lastTxLabel = label;
     }
     if (rec.on) rec.lines.push({ t: Date.now() - rec.started, text });
@@ -3802,6 +3864,8 @@
         d.settingsRequestedForConnection = true;
         requestDeviceSettings();
       }
+      void refreshBackupRecoveryBanner();
+      void refreshRestoreRecoveryBanner();
     }
     if (!connected && /disconnect/i.test(text)) {
       ui.links++;
@@ -3818,12 +3882,15 @@
       ui.captureSlotPreselect = 0;
       state.pendingCabAssignment = null;
       state.presetDirty = false; beginExpressionBoundary();
+      rawStateReplies.length = 0;
+      evictedRawStateMaxSeq = 0;
       NanoLive.reset();
       ui.presetUnknown = false;
       const d = window.__dev;
       if (d) {
         d.info = null; d.alive = null; d.settings = null; d.reading = false;
         d.settingsRequestedForConnection = false;
+        d.settingsSeq = 0; d.settingsAt = 0; d.reportedMuteOutput = null; d.reportedMuteOutputRaw = null; d.muteConfirmActive = false;
         d.monitorPending = {}; d.monitorAcks.length = 0;
         clearTimeout(d.monitorReadTimer); d.monitorReadTimer = null;
       }
@@ -3842,6 +3909,8 @@
       ui.lastAction = ''; state.presetTempo = null; tempo.live = null;
     }
     if (!connected) { state.exp.loaded = false; state.exp.preset = null; }
+    renderBackupRecoveryBanner();
+    renderRestoreRecoveryBanner();
     render();
   };
 
@@ -3987,10 +4056,26 @@
     if (applyPendingBypassTargets()) render();
     return result;
   };
+  let lastRawStateSeq = 0;
+  let lastRawStateReply = null;
+  let evictedRawStateMaxSeq = 0;
+  const rawStateReplies = [];
+  const MAX_RAW_STATE_REPLIES = 64;
+  function parseStrictCabIRParts(fullName) {
+    const parts = String(fullName || '').split('/').map((x) => x.trim()).filter(Boolean);
+    if (parts.length < 3) return { baseName: '', mic: '', position: null };
+    const posToken = parts[parts.length - 1];
+    const mic = parts[parts.length - 2];
+    const posRaw = /^\d+$/.test(posToken) ? Number(posToken) : NaN;
+    // Wire positions are 0..5 (1..6 in UI); reject missing, non-integer, negative, or out-of-range values.
+    const position = Number.isInteger(posRaw) && posRaw >= 0 && posRaw <= 5 ? posRaw + 1 : null;
+    return { baseName: parts.slice(0, parts.length - 2).join('/'), mic, position };
+  }
   const coreParseState = window.parseBufferedCurrentState;
   window.parseBufferedCurrentState = function () {
     const bytes = state.stateBytes.slice();
     let src = null;
+    let rawReply = null;
     const presetLoadBoundary = state.protocol.presetLoad;
     try {
       if (bytes.length) {
@@ -3999,12 +4084,49 @@
         src = { bank: Math.min(5, Math.max(1, v(9) || 1)), pos: v(11), cab: v(12) };
         state.capture.fromLibrary = src.pos > 5;
         state.cabIR.fromLibrary = src.cab > 5;
+
+        // Capture raw wire state straight from bytes BEFORE coreParseState or pendingIRSlotTarget overrides run.
+        const rawPreset = f[13] && f[13][0] && f[13][0].wire === 0 ? (f[13][0].value + 1) : null;
+        const rawCap = f[32] && f[32][0] && f[32][0].wire === 2 ? parseSelectedCaptureState(f[32][0].raw) : null;
+        const rawCapName = rawCap && rawCap.name && !/^capture\s+\d+$/i.test(rawCap.name) ? rawCap.name : '';
+        const rawIr = f[33] && f[33][0] && f[33][0].wire === 2 ? parseSelectedIRState(f[33][0].raw) : null;
+        const rawIrFullName = rawIr ? (rawIr.fullName || '') : '';
+        const rawIrParts = rawIr ? parseStrictCabIRParts(rawIrFullName || rawIr.shortName || '') : { baseName: '', mic: '', position: null };
+        const rawIrShort = rawIr && rawIr.shortName && !/^ir\s+\d+$/i.test(rawIr.shortName)
+          ? rawIr.shortName
+          : (rawIrParts.baseName || '');
+        const rawMic = rawIr ? rawIrParts.mic : '';
+        const rawPosition = rawIr ? rawIrParts.position : null;
+        lastRawStateSeq += 1;
+        rawReply = {
+          seq: lastRawStateSeq,
+          at: Date.now(),
+          preset: rawPreset,
+          cabSlot: src.cab,
+          cabOn: src.cab > 0,
+          irPresent: Boolean(rawIr),
+          irShortName: rawIrShort,
+          irFullName: rawIrFullName,
+          mic: rawMic,
+          position: rawPosition,
+          micVerified: Boolean(rawIr && rawMic && Number.isInteger(rawPosition) && rawPosition >= 1 && rawPosition <= 6),
+          capPresent: Boolean(rawCap),
+          capName: rawCapName,
+        };
+        lastRawStateReply = rawReply;
+        rawStateReplies.push(rawReply);
+        if (rawStateReplies.length > MAX_RAW_STATE_REPLIES) {
+          const evicted = rawStateReplies.splice(0, rawStateReplies.length - MAX_RAW_STATE_REPLIES);
+          if (evicted.length) evictedRawStateMaxSeq = Math.max(evictedRawStateMaxSeq, evicted[evicted.length - 1].seq);
+        }
       }
     } catch { /* the core parse below logs malformed dumps */ }
     let r;
     cabTone.parsing = true;
     try { r = coreParseState.apply(this, arguments); }
     catch (err) { log('ERROR: state parse failed: ' + err.message); }
+    // Never carry over prior micFromState when a real wire state dump omits field 33 or reports an invalid mic/position.
+    if (rawReply && !rawReply.micVerified) state.cabIR.micFromState = false;
     // (cabTone.stateParsed() at the end: the slot and the name are settled below.)
     if (src && src.pos > 5) {
       Object.assign(state.capture, { selectedSlot: null, lastActiveSlot: null, activeSlot: null });
@@ -4089,7 +4211,7 @@
   // the values of the cabs in its slots.)
   const CAB_PARAMS = { 0x2D: 'level', 0x35: 'highPass', 0x3D: 'lowPass' };   // in a type-94 write
   const cabTone = {
-    token: null, at: '', values: new Set(), asked: [], off: false, parsing: false,
+    token: null, at: '', values: new Set(), asked: [], off: false, parsing: false, freshAt: 0,
     place: () => [NanoLive.presetToken(), state.cabIR.fromLibrary ? 'library' : activeIRSlot(), String(state.currentIR.shortName || '').trim().toLowerCase()].join('|'),
     current: () => cabTone.token !== null && cabTone.token === NanoLive.presetToken() && (!state.cabIR.on || cabTone.at === cabTone.place()),
     known: (value) => Boolean((ui.demo && !state.cabIR.fromLibrary) || (cabTone.current() && cabTone.values.has(value))),
@@ -4102,7 +4224,7 @@
       cabTone.parsing = false;
       for (const a of cabTone.asked) if (a.parsing) Object.assign(a, { parsing: false, place: NanoLive.presetSettled() ? cabTone.place() : null });
     },
-    forget() { cabTone.token = null; cabTone.values.clear(); },
+    forget() { cabTone.token = null; cabTone.values.clear(); cabTone.freshAt = 0; },
     note(values) {
       if (!cabTone.current()) { cabTone.token = NanoLive.presetToken(); cabTone.at = cabTone.place(); cabTone.values = new Set(); }
       for (const v of values) cabTone.values.add(v);
@@ -4116,7 +4238,7 @@
     const { levelDb, highPassHz, lowPassHz } = state.cabIR;
     if (asked && asked.place === cabTone.place()) {
       const result = coreCabReply.apply(this, arguments);
-      if (state.cabIR.paramsLoaded) { cabTone.note(Object.values(CAB_PARAMS)); NanoLive.edits.seen(key => /^cab:/.test(key), asked.at); render(); }
+      if (state.cabIR.paramsLoaded) { cabTone.freshAt = Date.now(); cabTone.note(Object.values(CAB_PARAMS)); NanoLive.edits.seen(key => /^cab:/.test(key), asked.at); render(); }
       return result;
     }
     const result = coreCabReply.apply(this, arguments);   // another cab's: only its list of mics is of use
@@ -4360,7 +4482,7 @@
   // Why the connection must not be given up now: something would be lost, or end without an outcome. '' when nothing would.
   function linkInUse() {
     const { edits } = NanoLive, failed = [...new Set([...refused, ...edits.failed()].map(editName))];
-    if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || replyWaiters.size) return 'Wait for the current pedal operation to finish before connecting again.';
+    if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.presetIOBusy || ui.backupBusy || ui.restoreBusy || state.fileBusy || ui.scanning || ui.uploading || NanoTransfer.busy || replyWaiters.size) return 'Wait for the current pedal operation to finish before connecting again.';
     if (failed.length) return failed.join(', ') + ' did not reach the pedal, so the connection was kept. Set it again, or click Disconnect to go on without it.';
     return edits.open() || gattWriteQueue.length || gattWritePumpRunning ? 'An edit is still on its way to the pedal. Try again in a moment.' : '';
   }
@@ -4382,6 +4504,34 @@
   $('linkNoticeConnect').addEventListener('click', () => void connectAgain());
 
   // ------------------------------------------------------------------ rendering
+  const renderListeners = [];
+  function setViewTab(tab, { notifyShell = true } = {}) {
+    const next = tab === 'library' ? 'library' : 'editor';
+    const prev = ui.viewTab || 'editor';
+    ui.viewTab = next;
+    const appEl = $('app');
+    const libView = $('libraryView');
+    const libBtn = $('libraryBtn');
+    if (appEl) appEl.classList.toggle('view-library', next === 'library');
+    if (libView) libView.hidden = next !== 'library';
+    if (libBtn) {
+      libBtn.classList.toggle('on', next === 'library');
+      libBtn.setAttribute('aria-pressed', String(next === 'library'));
+    }
+    if (notifyShell && shellBridge && shellBridge.showTab) shellBridge.showTab(next);
+    if (prev !== next) {
+      window.dispatchEvent(new CustomEvent('nano-view-tab', { detail: { tab: next } }));
+    }
+    renderHead();
+    for (const fn of renderListeners) { try { fn(); } catch { /* ignore */ } }
+  }
+  if ($('libraryBtn')) {
+    $('libraryBtn').addEventListener('click', () => setViewTab(ui.viewTab === 'library' ? 'editor' : 'library'));
+  }
+  if (shellBridge && shellBridge.onViewTab) {
+    shellBridge.onViewTab((tab) => setViewTab(tab, { notifyShell: false }));
+  }
+
   function renderAll() {
     const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
     notifyCabIRState();
@@ -4397,6 +4547,7 @@
     renderVeil();
     renderStatus();
     checkFirmware();
+    for (const fn of renderListeners) { try { fn(); } catch { /* ignore */ } }
     if (fk) {
       const again = document.querySelector('[data-fk="' + CSS.escape(fk) + '"]');
       if (again && again !== document.activeElement) again.focus({ preventScroll: true });
@@ -4420,12 +4571,15 @@
     cb.disabled = busy && !state.connected;
     cb.className = 'btn' + (!state.connected && !busy ? ' primary' : '');
 
-    $('saveBtn').disabled = !state.connected || unknown;
-    $('saveAsBtn').disabled = !state.connected || unknown;
+    const opLocked = ui.backupBusy || ui.restoreBusy;
+    $('saveBtn').disabled = !state.connected || unknown || opLocked;
+    $('saveAsBtn').disabled = !state.connected || unknown || opLocked;
+    if ($('exportBtn')) $('exportBtn').disabled = !state.connected || unknown || ui.presetIOBusy || opLocked;
+    if ($('importBtn')) $('importBtn').disabled = !state.connected || unknown || ui.presetIOBusy || opLocked;
     $('saveBtn').className = 'btn' + (dirty ? ' primary' : '');
     $('discardBtn').hidden = !dirty;
-    $('refreshBtn').disabled = !state.connected || ui.demo;
-    $('renameBtn').disabled = !state.connected || unknown;
+    $('refreshBtn').disabled = !state.connected || ui.demo || opLocked;
+    $('renameBtn').disabled = !state.connected || unknown || opLocked;
     $('tunerBtn').disabled = !state.connected;
     $('tunerBtn').classList.toggle('on', state.tuner.open);
     renderMuteButton();
@@ -4448,7 +4602,7 @@
   const MSG_PRESET_MOVE = 143, MSG_PRESET_MOVE_REPLY = 144;
   const REORDER_TIMEOUTS = { list: 20000, state: 6000, assign: 10000, assignRead: 8000 };
   window.__reorderTimeouts = REORDER_TIMEOUTS;              // the UX test shortens them
-  const canReorder = () => state.connected && !ui.presetReorderBusy && !ui.scanning;
+  const canReorder = () => state.connected && !ui.presetReorderBusy && !ui.scanning && !ui.backupBusy && !ui.restoreBusy;
   const presetMoveFrame = (from, to) => buildFrame([0x08, 0x04, 0x18, ...encodeVarint(from), 0x20, ...encodeVarint(to)], MSG_PRESET_MOVE);
 
   // Edits are dropped when the pedal moves presets around (the phone app asks first, too).
@@ -4476,7 +4630,8 @@
     const before = NanoLive.stateReads;
     state.exp.loaded = false;
     const reloading = selectPreset(current), reloaded = { ...sound, token: NanoLive.presetToken() };
-    await reloading;
+    const result = await switchResult(reloading);
+    if (result !== 'taken') { if (result !== 'refused') toast('The pedal did not confirm reloading the saved preset.'); return false; }
     if (ui.demo) demo.load(current);
     if (!(await waitUntil(() => !state.protocol.presetLoad && NanoLive.stateReads > before, 7000))) {
       toast('The pedal did not confirm reloading the saved preset.');
@@ -4711,8 +4866,12 @@
         // the ⋮⋮ grip on the row under the mouse; rows aren't reorderable while a move or the slot scan runs.
         oncontextmenu: (e) => contextMenu(e, [
           { label: i === state.selectedPreset ? 'Current preset' : 'Load', disabled: !state.connected || i === state.selectedPreset, action: () => goToPreset(i, seen) },
-          ...(i === state.selectedPreset ? [{ label: 'Discard edits', disabled: !state.connected || !isDirtyNow(), action: () => doDiscard() }] : []),
-          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { if (i !== state.selectedPreset) await goToPreset(i, seen); if (state.selectedPreset === i) doRename(); } },
+          ...(i === state.selectedPreset ? [
+            { label: 'Discard edits', disabled: !state.connected || !isDirtyNow(), action: () => doDiscard() },
+            { label: 'Export preset\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doExportPreset() },
+            { label: 'Import preset here\u2026', disabled: !state.connected || ui.presetIOBusy, action: () => doImportPreset() },
+          ] : []),
+          { label: 'Rename\u2026', disabled: !state.connected || (i !== state.selectedPreset && pedalDirtyForUI()), action: async () => { const r = i !== state.selectedPreset ? await goToPreset(i, seen) : undefined; if ((!r || r === 'taken') && state.selectedPreset === i) doRename(); } },
           '-',
           { label: empty ? 'Save current sound here\u2026' : 'Save current sound over this preset\u2026', disabled: !state.connected || i === state.selectedPreset, action: () => doSaveAs(i) },
           '-',
@@ -5487,7 +5646,7 @@
   // After a preset (re)load and on connect: read the new preset's set. `force` re-reads the same preset
   // (Discard, a reload in demo mode). Skipped while the usage scan walks the presets.
   function followExp(force = false) {
-    if (!state.connected || ui.scanning) return;
+    if (!state.connected || ui.scanning || ui.backupBusy || ui.restoreBusy) return;
     if (force || state.exp.preset !== state.selectedPreset || !state.exp.loaded) requestExpAssignments();
   }
 
@@ -6185,8 +6344,12 @@
     const rows = [
       [m + 'S', 'Save to the current preset'],
       ['\u21e7' + m + 'S', 'Save as a new preset, in another slot'],
+      ['\u21e7' + m + 'E', 'Export the current preset to JSON'],
+      ['\u21e7' + m + 'O', 'Import a preset JSON as unsaved live edits'],
+      ['\u21e7' + m + 'B', 'Back up all 64 presets (muted)'],
+      ['\u21e7' + m + 'R', 'Restore from a pedal backup (muted)'],
       [m + ',', 'Settings'],
-      [m + '1  /  ' + m + '2', 'Editor / Cortex Cloud tab'],
+      [m + '1  /  ' + m + '2  /  ' + m + '3', 'Editor / Library / Cortex Cloud tab'],
       ['Right-click', 'A preset: load, rename, save here, delete. A chain node: bypass, change effect, clear. A slot: load, put a library item here, capture info'],
       [m + '↑  /  ' + m + '↓', 'Previous / next preset'],
       ['1 – 8', 'Select a stage in the chain'],
@@ -6227,7 +6390,7 @@
   const USB_DB = { min: -20, max: 0, step: 0.5 };
   const dev = { info: null, alive: null, settings: null, reading: false, redraw: null, capWait: null,
     monitorPending: {}, monitorAcks: [], monitorReadTimer: null, muteInputRevision: 0,
-    settingsRequestedForConnection: false };
+    settingsRequestedForConnection: false, settingsSeq: 0, settingsAt: 0, reportedMuteOutput: null, reportedMuteOutputRaw: null, muteConfirmActive: false };
   window.__dev = dev;
   // Tuner and Mute Input: the pedal still reports the input muted after the tuner closes, but its audio path needs a
   // fresh off → on edge to mute again (seen on a pedal, #14). So: note the mute when the tuner opens; when it closes,
@@ -6289,10 +6452,11 @@
     if (dev.redraw) dev.redraw();
   }
   function requestDeviceSettings() {
-    if (!state.connected) return;
-    writeC304('Read device settings', buildFrame([0x08, 0x03], DEV_MSG.SETTINGS_REQ));
+    if (!state.connected) return Promise.resolve(false);
+    return writeC304('Read device settings', buildFrame([0x08, 0x03], DEV_MSG.SETTINGS_REQ));
   }
   function requestMonitorRead() {
+    if (dev.muteConfirmActive) return;
     clearTimeout(dev.monitorReadTimer);
     dev.monitorReadTimer = setTimeout(() => {
       dev.monitorReadTimer = null;
@@ -6314,9 +6478,24 @@
 
   // Monitoring writes are deliberately independent of the brightness/USB write coalescer:
   // each click is a complete, ordered command and never waits for a pedal reply.
-  function writeMonitorSetting(key, value) {
+  let activeRestoreUnmuteAbort = null;
+  let activeRestoreMuteLost = null;
+  let restoreUnmutingNow = false;
+  function writeMonitorSetting(key, value, opts = {}) {
     const spec = DEV_MONITOR[key], s = dev.settings;
     if (!state.connected || !s || !spec) return;
+    // Hard safety guard: while Phase D restore is running, NEVER allow Settings (or external callers)
+    // to unmute Outputs 1L/2R — block the write and immediately abort the restore!
+    if (ui.restoreBusy && key === 'muteOutput' && !value && !(opts && opts.fromRestore)) {
+      log('SAFETY: Blocked Mute Guitar Output OFF attempt while restore is running; aborting restore immediately.');
+      toast('Unmuting is blocked during restore — aborting restore for safety.');
+      s.muteOutput = true;
+      if (dev.redraw) dev.redraw();
+      if (typeof activeRestoreUnmuteAbort === 'function') {
+        try { activeRestoreUnmuteAbort(); } catch { /* ignore */ }
+      }
+      return Promise.resolve(false);
+    }
     if (key === 'muteInput') dev.muteInputRevision++;
     const previous = Boolean(s[key]);
     const prior = dev.monitorPending[key];
@@ -6343,6 +6522,7 @@
     if (key === 'muteInput') renderMuteButton();
     return writePromise;
   }
+  dev.writeMonitorSetting = writeMonitorSetting;
 
   function onDeviceInfo(d) {
     const f = bodyOf(d);
@@ -6372,8 +6552,23 @@
         if (pending) delete dev.monitorPending[key];
       }
     }
+    const rawMuteField = pf.int(f, DEV_MONITOR.muteOutput.readField);
+    const rawMuteValue = rawMuteField === undefined ? 0 : rawMuteField;
+    dev.settingsSeq++;
+    dev.settingsAt = Date.now();
+    dev.reportedMuteOutputRaw = rawMuteValue;
+    dev.reportedMuteOutput = rawMuteValue === 1 ? true : rawMuteValue === 0 ? false : null;
+    // P0 (1): Never leave confirmed Mute ON latched if a later type-66 reports OFF (0) or invalid (!== 1)!
+    if (ui.restoreBusy && !restoreUnmutingNow && rawMuteValue !== 1) {
+      dev.restoreMuteConfirmedOn = false;
+      if (typeof activeRestoreMuteLost === 'function') {
+        try { activeRestoreMuteLost(rawMuteValue); } catch { /* ignore */ }
+      }
+    }
     dev.settings = next;
     renderMuteButton();
+    renderBackupRecoveryBanner();
+    renderRestoreRecoveryBanner();
     log('Device settings: "' + dev.settings.name + '", LED brightness ' + dev.settings.brightness + ', USB playback ' + dev.settings.usbDb.toFixed(1) + ' dB, input mute ' + (dev.settings.muteInput ? 'on' : 'off') + ', output mute ' + (dev.settings.muteOutput ? 'on' : 'off'));
     dev.reading = !dev.info;
     if (dev.redraw) dev.redraw();
@@ -6516,6 +6711,7 @@
           setting('USB playback volume', 'Audio from the computer over USB. Default −6.0 dB.', usb, usbNum, el('span', { class: 'set-unit', text: 'dB' }))),
         el('section', {},
           el('h3', { text: 'Monitoring' }),
+          ui.restoreBusy ? setNote('A backup restore is running — Mute Guitar Output cannot be turned off until it finishes (attempting to unmute aborts the restore).', 'dev-restore-mute-note') : null,
           setting('Mute Guitar Input', DEV_MONITOR.muteInput.note, muteInput),
           setting('Mute Guitar Output', DEV_MONITOR.muteOutput.note, muteOutput)),
         el('section', { class: 'dev-only' }, raw),
@@ -6808,6 +7004,9 @@
     const typing = typingTarget(e.target);
 
     if (modKey(e) && e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); doSaveAs(); return; }
+    if (modKey(e) && e.shiftKey && e.key.toLowerCase() === 'e') { e.preventDefault(); doExportPreset(); return; }
+    if (modKey(e) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); doImportPreset(); return; }
+    if (modKey(e) && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); void doBackupPedal(); return; }
     if (modKey(e) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); return; }
     if (modKey(e) && e.key.toLowerCase() === 'l') { e.preventDefault(); if (devTools) toggleDrawer(); return; }
     if (modKey(e) && e.key === ',') { e.preventDefault(); openSettings(); return; }
@@ -6869,12 +7068,3468 @@
     }
   });
 
+  // ------------------------------------------------------------------ single-preset JSON export & import (nano-preset)
+  let presetFileBridge = (op, arg) => (shellBridge && shellBridge.presetFile
+    ? shellBridge.presetFile(op, arg)
+    : Promise.resolve({ ok: false, error: 'Preset file export and import require the desktop app.' }));
+  let presetFormatCache = null;
+
+  async function ensurePresetFormat() {
+    if (presetFormatCache) return presetFormatCache;
+    if (!window.NanoPresetFormat || !window.NanoPresetIO) throw new Error('Preset format support is not loaded.');
+    let res = await presetFileBridge('format', {});
+    if ((!res || !res.ok) && window.nanoLibrary && typeof window.nanoLibrary.format === 'function') {
+      res = await window.nanoLibrary.format();
+    }
+    if (!res || !res.ok || !res.presetSchema || !res.backupSchema || !res.effects) {
+      throw new Error((res && res.error) || 'Could not load the preset format schemas.');
+    }
+    const checker = NanoPresetFormat.createChecker({
+      presetSchema: res.presetSchema,
+      backupSchema: res.backupSchema,
+      effects: res.effects,
+    });
+    presetFormatCache = { checker, effects: res.effects, presetSchema: res.presetSchema, backupSchema: res.backupSchema };
+    return presetFormatCache;
+  }
+
+  function buildPedalSnapshot() {
+    return {
+      captureSlots: state.captureNames,
+      cabSlots: state.irNames,
+      libraryFactory: state.library.factory || [],
+      libraryUser: state.library.user || [],
+      irFactory: state.library.irFactory || [],
+      irUser: state.library.irUser || [],
+      currentCapture: state.currentCapture,
+      activeCaptureSlot: activeCaptureSlot(),
+      currentCab: {
+        slot: activeIRSlot(),
+        name: state.currentIR.shortName || '',
+        mic: state.cabIR.mic || '',
+        position: Number(state.cabIR.position) || 0,
+      },
+      currentEffects: Object.fromEntries(NanoPresetIO.SLOTS.map((s) => [s, { model: state.blocks[s].model, on: actualStageEnabled(s) }])),
+      micsByCab: state.cabIR.micsByCab || {},
+      tempoLocked: Boolean(tempo23() && scr.extClock),
+      tempoRange: tempo23() ? { min: METRO_BPM[0], max: METRO_BPM[1], decimals: true } : { min: 30, max: 300, decimals: false },
+    };
+  }
+
+  function buildImportEnv(link, sound, { extraLock = null, skipReadBack = false } = {}) {
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const env = {
+      isLocked() {
+        if (!state.connected || ui.links !== link) return 'disconnected';
+        if (!stillOn(sound)) return 'preset-switched';
+        if (typeof extraLock === 'function') {
+          const reason = extraLock();
+          if (reason) return reason;
+        }
+        return '';
+      },
+      setFileBusy(on) { state.fileBusy = Boolean(on); },
+      async setGate(on, raw) {
+        if (env.isLocked()) return false;
+        const okOn = await runTrackedWrite(() => setStageOn('gate', on), { allowNoop: true });
+        if (!okOn || env.isLocked()) return false;
+        if (raw >= 108 && raw <= 208) {
+          const pct = raw - 108;
+          NanoLive.gate.setPercent(pct);
+          noteExpressionLocalOverride('gate', 'range', pct);
+          return runTrackedWrite(() => setGateReduction(pct));
+        }
+        NanoLive.gate.setRaw(raw);
+        const encodedBytes = encodeVarint(clamp(Math.round(raw), 0, 255));
+        const payload = new Uint8Array([0x00, 0xC0, 0x18, 0x0B, 0x20, ...encodedBytes, 0x28, 0x00, 0x1A, 0x00, 0x00, 0x00]);
+        payload[0] = payload.length - 2;
+        return runTrackedWrite(() => writeC304('Gate reduction raw ' + raw, payload, 'gate-reduction'));
+      },
+      setAmp(k, raw) {
+        if (env.isLocked()) return Promise.resolve(false);
+        state.amp[k] = raw;
+        noteExpressionLocalOverride(k, 'range', raw);
+        return runTrackedWrite(() => setAmpKnob(k, raw));
+      },
+      async setCaptureSlot(slot) {
+        if (env.isLocked()) return false;
+        if (slot === 0) return runTrackedWrite(() => setStageOn('capture', false), { allowNoop: true });
+        if (state.capture.on && !state.capture.fromLibrary && activeCaptureSlot() === slot) return true;
+        const prevSlot = activeCaptureSlot(), prevOn = state.capture.on, prevCap = { ...state.currentCapture };
+        const ok = await runTrackedWrite(() => setCapture(slot));
+        if (env.isLocked()) return false;
+        if (!ok) {
+          state.capture.on = prevOn; state.capture.selectedSlot = prevSlot; state.currentCapture = prevCap; render();
+          return false;
+        }
+        if (ui.demo) demo.pickCapture(slot);
+        render();
+        return true;
+      },
+      setCaptureVolume(db) {
+        if (env.isLocked()) return Promise.resolve(false);
+        state.captureVolumeDb = db;
+        noteExpressionLocalOverride('level', 'range', db);
+        return runTrackedWrite(() => setCaptureVolumeDb(db));
+      },
+      async setCabSlot(slot) {
+        if (env.isLocked()) return false;
+        if (slot === 0) return runTrackedWrite(() => setStageOn('cab', false), { allowNoop: true });
+        if (state.cabIR.on && !state.cabIR.fromLibrary && activeIRSlot() === slot) return true;
+        const prevSlot = activeIRSlot(), prevOn = state.cabIR.on, prevIR = { ...state.currentIR }, prevMic = state.cabIR.mic, prevPos = state.cabIR.position;
+        const ok = await runTrackedWrite(() => selectCabIRSlot(slot));
+        if (env.isLocked()) return false;
+        if (!ok) {
+          state.cabIR.on = prevOn; state.cabIR.selectedSlot = prevSlot; state.currentIR = prevIR; state.cabIR.mic = prevMic; state.cabIR.position = prevPos; render();
+          return false;
+        }
+        if (ui.demo) demo.pickIR(slot);
+        render();
+        return true;
+      },
+      async confirmCabSlot(slot, cabName) {
+        await waitUntil(() => env.isLocked() || (gattWriteQueue.length === 0 && !gattWritePumpRunning), 3000);
+        if (env.isLocked()) return false;
+        await waitUntil(() => env.isLocked() || state.stateMode === 'idle', 2000);
+        if (env.isLocked()) return false;
+        const beforeReads = NanoLive.stateReads;
+        const beforeRawSeq = lastRawStateSeq;
+        const ok = await NanoLive.readCurrentState(3000);
+        if (!ok || NanoLive.stateReads <= beforeReads || env.isLocked()) return false;
+        // Verify raw field 12 (slot) + raw field 33 (cab identity) straight from the confirming wire reply
+        // BEFORE any pendingIRSlotTarget or optimistic UI override.
+        if (lastRawStateSeq > beforeRawSeq && lastRawStateReply) {
+          const raw = lastRawStateReply;
+          if (raw.preset !== null && raw.preset !== sound.n) return false;
+          return Boolean(raw.cabOn && raw.cabSlot === slot && raw.irPresent && sameName(raw.irShortName, cabName));
+        }
+        // Real pedal must produce a raw wire state reply to authorize a persistent shared cab mic write.
+        if (!ui.demo) return false;
+        const actualDemoSlot = demo.currentIRSlot ? demo.currentIRSlot() : 0;
+        const actualDemoName = actualDemoSlot ? (state.irNames.get(actualDemoSlot) || '') : '';
+        return Boolean(actualStageEnabled('cab') && actualDemoSlot === slot && sameName(actualDemoName, cabName));
+      },
+      async setCabMic(mic, position) {
+        if (env.isLocked()) return false;
+        return runTrackedWrite(() => setCabIRMicPosition(mic, position));
+      },
+      async setCabTone(tone) {
+        if (env.isLocked()) return false;
+        const a = await runTrackedWrite(() => setCabIRLevelDb(tone.levelDb));
+        if (!a || env.isLocked()) return false;
+        const b = await runTrackedWrite(() => setCabIRHighPassHz(tone.highPassHz));
+        if (!b || env.isLocked()) return false;
+        return runTrackedWrite(() => setCabIRLowPassHz(tone.lowPassHz));
+      },
+      getBlockOn(slot) { return actualStageEnabled(slot); },
+      setBlockOn(slot, on) {
+        if (env.isLocked()) return Promise.resolve(false);
+        return runTrackedWrite(() => setStageOn(slot, on), { allowNoop: true });
+      },
+      async clearBlock(slot) {
+        if (env.isLocked()) return false;
+        const b = state.blocks[slot];
+        if (!b) return true;
+        // Switch off on the pedal honestly without fabricating empty model state if firmware keeps the previous model.
+        if (b.on || stageEnabled(slot)) return runTrackedWrite(() => setStageOn(slot, false), { allowNoop: true });
+        return true;
+      },
+      async setBlockModel(slot, modelName) {
+        if (env.isLocked()) return false;
+        const b = state.blocks[slot];
+        const prev = b ? {
+          model: b.model, params: structuredClone(b.params), paramsLoaded: b.paramsLoaded,
+          paramsFromCache: b.paramsFromCache, paramsFreshAt: b.paramsFreshAt,
+          paramsFreshByIndex: b.paramsFreshByIndex, paramsFreshByIndexModel: b.paramsFreshByIndexModel,
+          paramsFreshByIndexPreset: b.paramsFreshByIndexPreset,
+          importedModel: b.importedModel, importedPreset: b.importedPreset,
+        } : null;
+        // readBack = false: NEVER ask the pedal for parameters during import (especially for switched-off blocks!).
+        const ok = await runTrackedWrite(() => setFXModel(slot, modelName, false));
+        if (env.isLocked()) return false;
+        if (!ok && b && prev) {
+          Object.assign(b, prev);
+          render();
+          return false;
+        }
+        if (ok && b) {
+          b.paramsFreshAt = 0;
+          b.paramsFreshByIndex = null;
+        }
+        return ok;
+      },
+      async setBlockParam(slot, paramPlan) {
+        if (env.isLocked()) return false;
+        const b = state.blocks[slot];
+        const p = b && b.params && b.params.find((q) => sameName(q.name, paramPlan.name));
+        if (!p) return false;
+        const prevValue = p.value;
+        p.value = coerceParamValue(p, paramPlan.value);
+        // A file's raw value is exact: write that, not the rounded value's.
+        const exact = Boolean(paramPlan.exact);
+        if (exact) { p.pedalRaw = paramPlan.raw; p.pedalValue = p.value; }
+        noteExpressionLocalOverride(slot, 'param', p);
+        const ok = await runTrackedWrite(() => setFXParam(slot, p, null, false, exact));
+        if (env.isLocked()) return false;
+        if (!ok) {
+          p.value = prevValue;
+          // Never allow a failed parameter write to be treated as known for future export.
+          b.importedModel = '';
+          b.importedPreset = 0;
+          b.paramsLoaded = false;
+          b.paramsFreshAt = 0;
+          b.paramsFreshByIndex = null;
+          render();
+          return false;
+        }
+        return true;
+      },
+      markBlockParamsKnown(slot, modelName) {
+        if (env.isLocked()) return;
+        const b = state.blocks[slot];
+        if (!b) return;
+        // Remember for subsequent exports without faking a fresh pedal read-back reply (paramsFreshAt stays 0).
+        b.importedModel = modelName;
+        b.importedPreset = state.selectedPreset;
+        b.paramsPreset = state.selectedPreset;
+        saveCurrentFxParamCache(slot);
+      },
+      async setTempo(bpm) {
+        if (env.isLocked() || !NanoLive.presetSettled()) return false;
+        const edits = NanoLive.edits, asked = Date.now();
+        if (bpm === state.presetTempo && tempo.live === null && !edits.open('tempo')) return true;
+        tempoCommit(bpm);
+        await waitUntil(() => env.isLocked() || !edits.pending('tempo'), 3000);
+        return !env.isLocked() && !edits.open('tempo') && edits.get('tempo').takenAt >= asked;
+      },
+      async setExpression(exprPlan) {
+        if (env.isLocked()) return false;
+        state.exp.preset = state.selectedPreset;
+        state.exp.loaded = true;
+        EXP_RANGES.forEach((r) => {
+          const s = exprPlan.sweeps[r.key];
+          state.exp.ranges[r.key] = s
+            ? { on: true, inverted: Boolean(s.inverted), min: pctOfRaw(s.heelRaw), max: pctOfRaw(s.toeRaw) }
+            : defaultExpRange();
+        });
+        EXP_BYPASS.forEach((b) => {
+          const sw = exprPlan.switches[b.key];
+          state.exp.bypass[b.key] = sw
+            ? { on: true, mode: sw.mode, inverted: Boolean(sw.inverted), delay: sw.delayMs, latch: Boolean(sw.latch) }
+            : defaultExpBypass();
+        });
+        const frame = expSaveFrame();
+        if (frame.length - 2 > 255) return false;
+        return runTrackedWrite(() => writeC304('Save expression assignments (preset ' + state.exp.preset + ')', frame, 'exp-save'));
+      },
+      async readBack({ expression, expectCabTone, expectOnFxSlots } = {}) {
+        await waitUntil(() => env.isLocked() || (gattWriteQueue.length === 0 && !gattWritePumpRunning), 3000);
+        await Promise.race([ui.bypassWriteChain, pause(skipReadBack ? 1500 : 2000)]);
+        if (env.isLocked()) return { ok: false, actual: null };
+        if (skipReadBack) return { ok: !env.isLocked(), actual: null };
+        await pause(350);   // let any slot-select confirmatory state read kick off
+        await waitUntil(() => env.isLocked() || state.stateMode === 'idle', 2000);
+        if (env.isLocked()) return { ok: false, actual: null };
+
+        const readStartedAt = Date.now();
+        const beforeReads = NanoLive.stateReads;
+        const beforeRawSeq = lastRawStateSeq;
+        if (!ui.demo) cabTone.forget();
+        state.protocol.skipFXModelApply = false;
+        const lastAsked = Math.max(0, ...Object.values(typeof modelAsked !== 'undefined' ? modelAsked : {}).map((a) => (a && a.at) || 0));
+        while (Date.now() <= lastAsked) await pause(2);
+        const ok = await NanoLive.readCurrentState(4000);
+        const gotFreshState = Boolean(ok && NanoLive.stateReads > beforeReads && (ui.demo || lastRawStateSeq > beforeRawSeq));
+        if (env.isLocked()) return { ok: false, actual: null };
+
+        if (expectCabTone && !ui.demo && cabTone.freshAt < readStartedAt) {
+          requestCabIRParamRefresh();
+          await waitUntil(() => env.isLocked() || (cabTone.freshAt >= readStartedAt && cabTone.allKnown()), 1500);
+        }
+        if (expectOnFxSlots && expectOnFxSlots.length && !ui.demo && !env.isLocked()) {
+          await waitUntil(() => env.isLocked() || expectOnFxSlots.every((s) => {
+            const b = state.blocks[s];
+            const fresh = freshWireParamsForBlock(b, readStartedAt);
+            return fresh !== null && fresh.length >= (b.params ? b.params.length : 0);
+          }), 2500);
+        }
+        if (expression && !env.isLocked()) {
+          state.exp.loaded = false;
+          state.exp.freshAt = 0;
+          requestExpAssignments();
+          await waitUntil(() => env.isLocked() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset), 2000);
+        }
+        if (env.isLocked()) return { ok: false, actual: null };
+        render();
+        return { ok: gotFreshState, actual: gotFreshState ? snapshotActualForReadBack({ readStartedAt, beforeRawSeq }) : null };
+      },
+      markUnsaved() {
+        if (!env.isLocked()) {
+          state.presetDirty = true;
+          render();
+        }
+      },
+    };
+    return env;
+  }
+
+  // Headless export helper for MCP (export_current_preset / save_preset_to_library from_current):
+  // reuses exact ownership, pinned-target, settled-state, and zero off-FX read guards without any native file dialog.
+  // Honours caller-pinned { pinnedLink, pinnedSound } captured before any async work (never re-pins to a newer preset).
+  async function exportCurrentPresetData({ includeRaw = true, includeExpression = true, meta = null, pinnedLink, pinnedSound } = {}) {
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) return { ok: false, error: busyWhy, busy: true };
+    if (!state.connected) return { ok: false, error: 'The editor is not connected to a Nano Cortex.' };
+    if (ui.presetUnknown || NanoLive.presetToken() === null) return { ok: false, error: pedalUnread() || presetUnread() };
+    if (NanoLive.edits.pending() || gattWriteQueue.length || gattWritePumpRunning) {
+      return { ok: false, error: 'Wait a moment while edits finish syncing to the pedal before exporting.' };
+    }
+
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
+    const sound = pinnedSound || currentSound();
+    if (link !== ui.links) return { ok: false, error: 'The connection to the pedal changed before export started.' };
+    if (!stillOn(sound)) return { ok: false, error: 'The pedal switched presets before export started.' };
+    const pinnedName = storedName(sound.n), pinnedEmpty = presetEmpty(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      const checkPinned = () => {
+        if (!state.connected || link !== ui.links) return 'The connection to the pedal changed before export finished.';
+        if (!stillOn(sound)) return 'The pedal switched presets before export finished.';
+        if (!NanoLive.presetSettled()) return presetUnread();
+        return '';
+      };
+      { const err = checkPinned(); if (err) return { ok: false, error: err }; }
+
+      const { checker, effects } = await ensurePresetFormat();
+      if (!state.library.loaded) await ensureLibrary();
+      { const err = checkPinned(); if (err) return { ok: false, error: err }; }
+
+      if (includeExpression && !(state.exp && state.exp.loaded && state.exp.preset === sound.n)) {
+        requestExpAssignments();
+        await waitUntil(() => !state.connected || link !== ui.links || !stillOn(sound) || (state.exp && state.exp.loaded && state.exp.preset === sound.n), 2000);
+        { const err = checkPinned(); if (err) return { ok: false, error: err }; }
+      }
+
+      const serialized = NanoPresetIO.serializePreset({
+        state,
+        presetNumber: sound.n,
+        presetName: pinnedName,
+        presetEmpty: pinnedEmpty,
+        activeCaptureSlot: activeCaptureSlot(),
+        activeIRSlot: activeIRSlot(),
+        selectedIRIsFactory: selectedIRIsFactory(),
+        cabToneKnown: cabTone.known,
+        gateRaw: NanoLive.gate.raw,
+        gatePercent: NanoLive.gate.percent,
+        gateExactRaw: NanoLive.gate.exactRaw,
+        appVersion: LINKS.version || null,
+        isDemo: ui.demo,
+        includeRaw: includeRaw !== false,
+        includeExpression: includeExpression !== false,
+        meta,
+        effects,
+        checker,
+        captureCloudIdFn: window.NanoText ? NanoText.captureCloudId : null,
+      });
+      if (!serialized.ok) return { ok: false, error: serialized.error };
+      return {
+        ok: true,
+        number: sound.n,
+        name: serialized.suggestedName,
+        data: serialized.data,
+        json: serialized.json,
+        notices: serialized.notices || [],
+        warnings: serialized.warnings || [],
+        unreadSlots: serialized.unreadSlots || [],
+      };
+    } finally {
+      ui.presetIOBusy = false;
+      render();
+    }
+  }
+
+  // Headless import runner for MCP `import_preset`: claims ui.presetIOBusy synchronously, enforces caller-pinned
+  // link+sound captured BEFORE any async lookup (never re-pins to a newer preset/connection), stops any audition,
+  // runs the caller's confirmation callback, re-verifies pinned target, applies live edits only (applyCabMic is
+  // ALWAYS false), and reads back fresh state.
+  async function runAgentImport({ validated, options = {}, confirm, pinnedLink, pinnedSound }) {
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) return { ok: false, error: busyWhy, busy: true };
+    if (!state.connected) return { ok: false, error: 'The editor is not connected to a Nano Cortex.' };
+    if (ui.presetUnknown || NanoLive.presetToken() === null) return { ok: false, error: pedalUnread() || presetUnread() };
+
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
+    const sound = pinnedSound || currentSound();
+    const checkPinned = (phase) => {
+      if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+      if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+      return '';
+    };
+    { const err = checkPinned('before import started'); if (err) return { ok: false, error: err }; }
+
+    const pinnedLabel = presetName(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      { const err = checkPinned('while waiting for the pedal'); if (err) return { ok: false, error: err }; }
+      if (!NanoLive.presetSettled()) return { ok: false, error: presetUnread() };
+      if (!(await stopAnyAudition('importing a preset'))) return { ok: false, error: 'Could not stop the active preview before importing.' };
+      { const err = checkPinned('while stopping the preview'); if (err) return { ok: false, error: err }; }
+
+      const format = await ensurePresetFormat();
+      if (!state.library.loaded) await ensureLibrary();
+      { const err = checkPinned('before import started'); if (err) return { ok: false, error: err }; }
+
+      const plan = NanoPresetIO.planImport({
+        preset: validated.preset,
+        pedal: buildPedalSnapshot(),
+        effects: format.effects,
+        formatWarnings: validated.warnings || [],
+      });
+
+      const approved = await confirm({ plan, sound, pinnedLabel });
+      if (!approved) return { canceled: true };
+
+      { const err = checkPinned('while the dialog was open'); if (err) return { ok: false, error: err }; }
+
+      ui.lastAction = 'Importing “' + plan.preset.name + '”…';
+      render();
+      const result = await NanoPresetIO.applyImportPlan({
+        plan,
+        options: {
+          missingCapture: options.missingCapture || 'keep',
+          missingCab: options.missingCab || 'keep',
+          applyCabMic: false,
+          applyExpression: Boolean(options.applyExpression),
+        },
+        env: buildImportEnv(link, sound),
+      });
+      return { ...result, plan, sound };
+    } finally {
+      state.fileBusy = false;
+      ui.presetIOBusy = false;
+      ui.lastAction = '';
+      render();
+    }
+  }
+
+  function presetIOBusyReason() {
+    if (ui.restoreBusy) return 'A pedal restore is already in progress.';
+    if (ui.backupBusy) return 'A pedal backup is already in progress.';
+    if (ui.presetIOBusy || state.fileBusy) return 'A preset export or import is already in progress.';
+    if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || ui.cabIRLoadActive) {
+      return 'Wait for the current pedal operation to finish first.';
+    }
+    return '';
+  }
+
+  function freshWireParamsForBlock(b, readStartedAt) {
+    if (!b || !b.paramsLoaded || b.paramsFromCache) return null;
+    if (b.paramsFreshAt < readStartedAt || b.paramsFreshByIndexModel !== b.model || b.paramsFreshByIndexPreset !== state.selectedPreset) return null;
+    const map = b.paramsFreshByIndex;
+    if (!(map instanceof Map)) return null;
+    const out = [];
+    for (const p of (b.params || [])) {
+      const wireIdx = p.wireIndex === undefined ? p.index : p.wireIndex;
+      const at = map.get(wireIdx);
+      if (typeof at === 'number' && at >= readStartedAt) out.push({ name: p.name, value: p.value });
+    }
+    return out;
+  }
+
+  function snapshotActualForReadBack({ readStartedAt = 0, beforeRawSeq = -1 } = {}) {
+    const rawWire = beforeRawSeq >= 0 && lastRawStateSeq > beforeRawSeq && lastRawStateReply && lastRawStateReply.at >= readStartedAt
+      ? lastRawStateReply
+      : null;
+    const effects = {};
+    for (const slot of NanoPresetIO.SLOTS) {
+      const b = state.blocks[slot];
+      const on = actualStageEnabled(slot);
+      // Require per-index fresh wire replies whenever a wire reply arrived or on a real pedal;
+      // a 1-float partial reply must NEVER stamp unreceived indices fresh!
+      const wireFresh = freshWireParamsForBlock(b, readStartedAt);
+      const useDemoSynthetic = ui.demo && !wireFresh && !(b.paramsFreshAt >= readStartedAt);
+      const paramsFresh = useDemoSynthetic
+        ? Boolean(!demo.hooks.dropFxReply && on)
+        : Boolean(wireFresh !== null);
+      const params = useDemoSynthetic
+        ? (b.params || []).map((p) => ({ name: p.name, value: p.value }))
+        : (wireFresh || []);
+      effects[slot] = { model: b.model, on, paramsFresh, params };
+    }
+    const expFresh = Boolean(state.exp && state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === state.selectedPreset);
+    const sweeps = {};
+    const switches = {};
+    if (expFresh) {
+      for (const [coreKey] of NanoPresetIO.SWEEP_KEYS) {
+        const r = state.exp.ranges && state.exp.ranges[coreKey];
+        if (r && r.on) sweeps[coreKey] = { heelRaw: rawOfPct(r.min), toeRaw: rawOfPct(r.max), inverted: Boolean(r.inverted) };
+      }
+      for (const k of NanoPresetIO.SWITCH_KEYS) {
+        const sw = state.exp.bypass && state.exp.bypass[k];
+        if (sw && sw.on) switches[k] = { mode: sw.mode, inverted: Boolean(sw.inverted), delayMs: Math.round(Number(sw.delay) || 0), latch: Boolean(sw.latch) };
+      }
+    }
+    const cabToneFresh = ui.demo
+      ? Boolean(!state.cabIR.fromLibrary && !demo.hooks.dropCabReply)
+      : Boolean(cabTone.freshAt >= readStartedAt && cabTone.allKnown());
+    // When a real wire reply was received, read cab identity, mic, and position strictly from raw wire fields
+    // so absent field 33 or invalid position never carries over prior mic or optimistic UI position.
+    let cabOn, cabName, cabMic, cabPos, cabMicVerified;
+    if (rawWire) {
+      cabOn = rawWire.cabOn;
+      cabName = rawWire.irPresent ? rawWire.irShortName : '';
+      cabMic = rawWire.mic;
+      cabPos = rawWire.position || 0;
+      cabMicVerified = rawWire.micVerified;
+    } else if (ui.demo) {
+      cabOn = actualStageEnabled('cab');
+      cabName = state.currentIR.shortName || (activeIRSlot() ? state.irNames.get(activeIRSlot()) : '') || '';
+      cabMic = state.cabIR.mic || '';
+      const p = Number(state.cabIR.position);
+      cabPos = Number.isInteger(p) && p >= 1 && p <= 6 ? p : 0;
+      cabMicVerified = Boolean(!demo.hooks.dropCabMic && cabMic && cabPos >= 1 && cabPos <= 6);
+    } else {
+      cabOn = actualStageEnabled('cab');
+      cabName = '';
+      cabMic = '';
+      cabPos = 0;
+      cabMicVerified = false;
+    }
+    return {
+      name: storedName(state.selectedPreset) || presetName(state.selectedPreset),
+      gate: { on: actualStageEnabled('gate'), raw: NanoLive.gate.raw },
+      amp: { ...state.amp },
+      capture: {
+        on: actualStageEnabled('capture'),
+        name: rawWire
+          ? (rawWire.capPresent ? rawWire.capName : '')
+          : (state.currentCapture.name || (activeCaptureSlot() ? state.captureNames.get(activeCaptureSlot()) : '') || ''),
+        volumeDb: state.captureVolumeDb || 0,
+        volumeRaw: NanoPresetIO.captureDbToRaw(state.captureVolumeDb || 0),
+      },
+      cab: {
+        on: cabOn,
+        slot: rawWire ? rawWire.cabSlot : (activeIRSlot() || 0),
+        relinkedFromUnlinked: Boolean(ui.demo && demo.hooks.simulateCabRelink && demo.hooks.simulateCabRelink === state.selectedPreset),
+        name: cabName,
+        mic: cabMic,
+        position: cabPos,
+        micVerified: cabMicVerified,
+        toneKnown: cabToneFresh,
+        levelDb: state.cabIR.levelDb,
+        highPassHz: state.cabIR.highPassHz,
+        lowPassHz: state.cabIR.lowPassHz,
+        levelRaw: Number.isFinite(Number(state.cabIR.levelDb)) ? NanoPresetIO.cabLevelDbToRaw(state.cabIR.levelDb) : null,
+        hpRaw: Number.isFinite(Number(state.cabIR.highPassHz)) ? NanoPresetIO.cabFilterHzToRaw(state.cabIR.highPassHz, 20, 800) : null,
+        lpRaw: Number.isFinite(Number(state.cabIR.lowPassHz)) ? NanoPresetIO.cabFilterHzToRaw(state.cabIR.lowPassHz, 1000, 20000) : null,
+      },
+      effects,
+      tempo: state.presetTempo,
+      expression: { fresh: expFresh, sweeps, switches },
+    };
+  }
+
+  // Runs a write function while tracking every writeC304 call it triggers; returns false if any write failed or was dropped.
+  async function runTrackedWrite(fn, { allowNoop = false } = {}) {
+    const done = trackEditWrites();
+    let result, writes;
+    try { result = await fn(); } catch { result = false; } finally { writes = await done(); }
+    if (result === false) return false;
+    if (!writes.every(Boolean)) return false;
+    if (!writes.length && !allowNoop && result !== true) return false;
+    return true;
+  }
+
+  async function doExportPreset() {
+    // Synchronously check busy/connection and claim ownership + pin target BEFORE the first await!
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
+    if (NanoLive.edits.pending() || gattWriteQueue.length || gattWritePumpRunning) {
+      const why = 'Wait a moment while edits finish syncing to the pedal before exporting.';
+      toast(why);
+      return { ok: false, error: why };
+    }
+
+    const link = ui.links, sound = currentSound();
+    const pinnedName = storedName(sound.n), pinnedEmpty = presetEmpty(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      if (!state.connected || link !== ui.links || !stillOn(sound) || !NanoLive.presetSettled()) {
+        const why = !state.connected || link !== ui.links
+          ? 'The connection to the pedal changed before export finished.'
+          : !stillOn(sound) ? 'The pedal switched presets before export finished.' : presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+
+      const { checker, effects } = await ensurePresetFormat();
+      if (!state.library.loaded) await ensureLibrary();
+      if (!state.connected || link !== ui.links || !stillOn(sound) || !NanoLive.presetSettled()) {
+        const why = !state.connected || link !== ui.links
+          ? 'The connection to the pedal changed before export finished.'
+          : 'The pedal switched presets before export finished.';
+        toast(why);
+        return { ok: false, error: why };
+      }
+
+      const serialized = NanoPresetIO.serializePreset({
+        state,
+        presetNumber: sound.n,
+        presetName: pinnedName,
+        presetEmpty: pinnedEmpty,
+        activeCaptureSlot: activeCaptureSlot(),
+        activeIRSlot: activeIRSlot(),
+        selectedIRIsFactory: selectedIRIsFactory(),
+        cabToneKnown: cabTone.known,
+        gateRaw: NanoLive.gate.raw,
+        gatePercent: NanoLive.gate.percent,
+        gateExactRaw: NanoLive.gate.exactRaw,
+        appVersion: LINKS.version || null,
+        isDemo: ui.demo,
+        effects,
+        checker,
+        captureCloudIdFn: window.NanoText ? NanoText.captureCloudId : null,
+      });
+      if (!serialized.ok) {
+        await modal({ title: 'Could not export preset', body: serialized.error, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: serialized.error };
+      }
+
+      const saved = await presetFileBridge('export', { suggestedName: serialized.suggestedName, json: serialized.json });
+      if (!saved || saved.canceled) return { canceled: true };
+      if (!saved.ok) {
+        await modal({ title: 'Could not export preset', body: saved.error || 'The file could not be written.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: saved.error || 'write failed' };
+      }
+      log('Exported preset ' + sound.n + ' “' + serialized.suggestedName + '” to ' + saved.name
+        + (serialized.notices.length ? ' (' + serialized.notices.join(' ') + ')' : ''));
+      toast('Exported “' + serialized.suggestedName + '” to ' + saved.name
+        + (serialized.notices.length ? ' — ' + serialized.notices[0] : ''));
+      return { ok: true, name: saved.name, suggestedName: serialized.suggestedName, notices: serialized.notices };
+    } catch (err) {
+      log('ERROR: export preset: ' + err.message);
+      await modal({ title: 'Could not export preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, error: err.message };
+    } finally {
+      ui.presetIOBusy = false;
+      render();
+    }
+  }
+
+  function canSendToPedal() {
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) return { ok: false, reason: busyWhy };
+    if (!state.connected) return { ok: false, reason: 'Connect your Nano Cortex to send presets to the pedal.' };
+    if (ui.presetUnknown || NanoLive.presetToken() === null) return { ok: false, reason: pedalUnread() || presetUnread() };
+    if (!NanoLive.presetSettled()) return { ok: false, reason: presetUnread() };
+    return { ok: true, reason: '' };
+  }
+
+  async function confirmAndApplyValidatedPreset({ validated, format, link, sound, pinnedLabel, checkPinned, switchToEditorOnApply = false, expressionDefaultOn = true, allowPersistentCabMic = true }) {
+    if (!state.library.loaded) await ensureLibrary();
+    { const err = checkPinned('before import started'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+    const plan = NanoPresetIO.planImport({
+      preset: validated.preset,
+      pedal: buildPedalSnapshot(),
+      effects: format.effects,
+      formatWarnings: validated.warnings || [],
+    });
+
+    // Confirmation summary before writing a single byte (shared by file Import, Library Send to Pedal, and MCP import_preset)
+    let capChoiceEl = null, cabChoiceEl = null, applyMicEl = null, applyExpEl = null;
+    const bodyNodes = [
+      el('p', {
+        text: 'Apply “' + plan.preset.name + '” to Preset ' + sound.n + ' · “' + pinnedLabel + '” as unsaved live edits. Nothing is saved on the pedal until you click Save or Save as'
+          + (allowPersistentCabMic && plan.cab.micChange ? ' (unless you also opt in below to update the shared cab slot’s microphone persistently).' : '.'),
+      }),
+    ];
+    if (isDirtyNow()) {
+      bodyNodes.push(el('p', { class: 'note', text: 'Preset ' + sound.n + ' currently has unsaved edits; importing will replace them.' }));
+    }
+
+    // Loudness jump notices (same thresholds as MCP import_preset)
+    const loudNotices = window.NanoLibraryCore ? NanoLibraryCore.computeLoudnessNotices({
+      plan,
+      currentAmpLevelRaw: state.amp && state.amp.level,
+      currentCaptureVolumeDb: state.captureVolumeDb || 0,
+      currentCabLevelDb: state.cabIR && state.cabIR.levelDb,
+      cabLevelKnown: cabTone.known('level'),
+    }) : [];
+    if (loudNotices.length) {
+      bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-loudness' } },
+        el('h4', { text: 'Loudness change' }),
+        el('ul', { class: 'preset-io-list warn' }, ...loudNotices.map((m) => el('li', { text: m })))));
+    }
+
+    if (plan.capture.action === 'missing') {
+      capChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-capture-choice' }, 'aria-label': 'Missing capture handling' },
+        el('option', { value: 'keep', text: 'Keep current capture' }),
+        el('option', { value: 'bypass', text: 'Switch capture off' }));
+      const capCloudUuid = window.NanoLibraryCore ? NanoLibraryCore.normalizedCloudUuid(plan.capture.cloudId) : null;
+      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-capture' } },
+        el('p', { text: plan.capture.message }),
+        capChoiceEl,
+        capCloudUuid && openCloudCapture ? el('button', {
+          type: 'button',
+          class: 'btn ghost small',
+          dataset: { fk: 'import-missing-capture-cloud' },
+          style: 'margin-top:8px',
+          onclick: () => { Promise.resolve(openCloudCapture(capCloudUuid)).catch(() => {}); },
+        }, 'Open Capture on Cortex Cloud') : null));
+    }
+    if (plan.cab.action === 'missing') {
+      cabChoiceEl = el('select', { class: 'select', dataset: { fk: 'import-missing-cab-choice' }, 'aria-label': 'Missing cab handling' },
+        el('option', { value: 'keep', text: 'Keep current cab / IR' }),
+        el('option', { value: 'bypass', text: 'Switch cab / IR off' }));
+      bodyNodes.push(el('div', { class: 'preset-io-choice', dataset: { fk: 'import-missing-cab' } },
+        el('p', { text: plan.cab.message }), cabChoiceEl));
+    }
+    if (allowPersistentCabMic && plan.cab.micChange) {
+      const mc = plan.cab.micChange;
+      applyMicEl = el('input', { type: 'checkbox', dataset: { fk: 'import-apply-cab-mic' } });
+      bodyNodes.push(el('label', { class: 'preset-io-opt' },
+        applyMicEl,
+        el('span', { text: 'Also update persistent cab slot ' + mc.slot + ' (“' + mc.cabName + '”) microphone to ' + mc.mic + ', position ' + mc.position + ' (changes slot ' + mc.slot + ' for every preset using it)' })));
+    }
+    if (!expressionDefaultOn && plan.expression && plan.expression.action === 'apply') {
+      applyExpEl = el('input', { type: 'checkbox', checked: false, dataset: { fk: 'import-apply-expression' } });
+      bodyNodes.push(el('label', { class: 'preset-io-opt' },
+        applyExpEl,
+        el('span', { text: 'Also apply expression pedal assignments as live edits (off by default)' })));
+    }
+    const allNotes = [
+      ...(!allowPersistentCabMic && plan.cab.micChange
+        ? ['Shared cab slot ' + plan.cab.micChange.slot + ' microphone will NOT be changed by Send to Pedal (change it in the Cab / IR inspector if wanted).']
+        : []),
+      ...plan.warnings,
+      ...plan.skipped,
+    ];
+    if (allNotes.length) {
+      bodyNodes.push(el('div', { class: 'preset-io-section', dataset: { fk: 'import-warnings' } },
+        el('h4', { text: 'Notes & warnings' }),
+        el('ul', { class: 'preset-io-list warn' }, ...allNotes.map((w) => el('li', { text: w })))));
+    }
+
+    const choice = await modal({
+      title: 'Import “' + plan.preset.name + '”?',
+      wide: true,
+      content: el('div', { dataset: { fk: 'preset-import-modal' } }, ...bodyNodes),
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Import as live edits', primary: true }],
+    });
+    if (choice !== 'ok') return { canceled: true };
+
+    const missingCapture = capChoiceEl ? capChoiceEl.value : 'keep';
+    const missingCab = cabChoiceEl ? cabChoiceEl.value : 'keep';
+    const applyCabMic = allowPersistentCabMic ? Boolean(applyMicEl && applyMicEl.checked) : false;
+    const applyExpression = applyExpEl ? Boolean(applyExpEl.checked) : Boolean(expressionDefaultOn);
+
+    { const err = checkPinned('while the dialog was open'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+    ui.lastAction = 'Importing “' + plan.preset.name + '”…';
+    render();
+    const result = await NanoPresetIO.applyImportPlan({
+      plan,
+      options: { missingCapture, missingCab, applyCabMic, applyExpression },
+      env: buildImportEnv(link, sound),
+    });
+
+    if (!result.ok) {
+      log('Import stopped (' + result.aborted + '): ' + result.message);
+      const hasPersistent = Array.isArray(result.persistentChanges) && result.persistentChanges.length > 0;
+      const abortTail = hasPersistent
+        ? 'The preset itself was not saved, but a persistent cab-slot change went out before stopping: ' + result.persistentChanges.join('; ') + '.'
+        : 'Nothing was saved.';
+      const content = el('div', { dataset: { fk: 'import-aborted' } },
+        el('p', { text: result.message }),
+        el('p', { class: 'note', text: result.applied.length + ' setting' + (result.applied.length === 1 ? '' : 's') + ' sent before stopping; ' + result.remaining.length + ' not sent. ' + abortTail }));
+      await modal({ title: 'Import stopped', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return result;
+    }
+
+    log('Imported preset “' + result.presetName + '” as unsaved live edits (' + result.applied.length + ' steps'
+      + (result.skipped.length ? ', ' + result.skipped.length + ' skipped' : '')
+      + (result.failed.length ? ', ' + result.failed.length + ' failed' : '')
+      + (result.diffs.length ? ', ' + result.diffs.length + ' read-back diff(s)' : '') + ')');
+
+    if (switchToEditorOnApply) setViewTab('editor');
+
+    if (result.skipped.length || result.failed.length || result.diffs.length) {
+      const sections = [
+        el('p', { text: '“' + result.presetName + '” was applied to Preset ' + sound.n + ' as unsaved live edits. Choose Save, Save as, or Discard when ready.' }),
+      ];
+      if (result.skipped.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Skipped' }),
+          el('ul', { class: 'preset-io-list warn' }, ...result.skipped.map((s) => el('li', { text: s })))));
+      }
+      if (result.failed.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Could not apply' }),
+          el('ul', { class: 'preset-io-list err' }, ...result.failed.map((s) => el('li', { text: s })))));
+      }
+      if (result.diffs.length) {
+        sections.push(el('div', { class: 'preset-io-section' },
+          el('h4', { text: 'Differed on read-back' }),
+          el('ul', { class: 'preset-io-list warn' }, ...result.diffs.map((s) => el('li', { text: s })))));
+      }
+      await modal({
+        title: 'Imported “' + result.presetName + '” with notes',
+        wide: true,
+        content: el('div', { dataset: { fk: 'import-report' } }, ...sections),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+    } else {
+      toast('Imported “' + result.presetName + '” as unsaved edits. Save, Save as, or Discard when ready.');
+    }
+    return result;
+  }
+
+  async function sendLibraryPresetToPedal(presetDocOrOpts, optsArg = {}) {
+    // Synchronously check busy/connection and claim ownership + pin link/sound BEFORE ANY await (including library lookup)!
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
+
+    const loadPreset = presetDocOrOpts && typeof presetDocOrOpts.loadPreset === 'function' ? presetDocOrOpts.loadPreset : null;
+    const pinnedLink = presetDocOrOpts && presetDocOrOpts.pinnedLink !== undefined ? presetDocOrOpts.pinnedLink : ui.links;
+    const pinnedSound = (presetDocOrOpts && presetDocOrOpts.pinnedSound) || currentSound();
+    const link = pinnedLink, sound = pinnedSound;
+    const pinnedLabel = presetName(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const checkPinned = (phase) => {
+        if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+        if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+        return '';
+      };
+
+      let presetDoc = loadPreset ? null : presetDocOrOpts;
+      let warnings = (optsArg && Array.isArray(optsArg.warnings)) ? optsArg.warnings : [];
+      if (loadPreset) {
+        const loaded = await loadPreset();
+        { const err = checkPinned('while loading the preset from the library'); if (err) { toast(err); return { ok: false, error: err }; } }
+        if (!loaded || !loaded.ok || !loaded.preset) {
+          const why = (loaded && loaded.error) || 'Could not load preset from library.';
+          toast(why);
+          return { ok: false, error: why };
+        }
+        presetDoc = loaded.preset;
+        warnings = Array.isArray(loaded.warnings) ? loaded.warnings : [];
+      }
+
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      { const err = checkPinned('while waiting for the pedal'); if (err) { toast(err); return { ok: false, error: err }; } }
+      if (!NanoLive.presetSettled()) {
+        const why = presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+      if (!(await stopAnyAudition('sending a library preset'))) return { ok: false, error: 'audition active' };
+      { const err = checkPinned('while stopping the preview'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Could not send preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+      { const err = checkPinned('while loading preset format'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      const validated = NanoPresetIO.validatePresetFile(JSON.stringify(presetDoc), format.checker);
+      if (!validated.ok) {
+        const shown = validated.errors.slice(0, 12);
+        const content = el('div', { dataset: { fk: 'import-errors' } },
+          el('p', { text: 'This library preset is not valid, so nothing was sent to the pedal:' }),
+          el('ul', { class: 'preset-io-list err' }, ...shown.map((e) => el('li', { text: (e.path ? e.path + ': ' : '') + e.message }))));
+        await modal({ title: 'Cannot send preset', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, errors: validated.errors };
+      }
+      if (warnings.length && !validated.warnings.length) validated.warnings = warnings;
+
+      return await confirmAndApplyValidatedPreset({
+        validated,
+        format,
+        link,
+        sound,
+        pinnedLabel,
+        checkPinned,
+        switchToEditorOnApply: true,
+        expressionDefaultOn: false,
+        allowPersistentCabMic: false,
+      });
+    } finally {
+      state.fileBusy = false;
+      ui.presetIOBusy = false;
+      ui.lastAction = '';
+      render();
+    }
+  }
+
+  async function doImportPreset() {
+    // Synchronously check busy/connection and claim import ownership + pin target BEFORE the first await!
+    const busyWhy = presetIOBusyReason();
+    if (busyWhy) { toast(busyWhy); return { ok: false, error: busyWhy, busy: true }; }
+    if (!state.connected) { const why = 'Connect your Nano Cortex first'; toast(why); return { ok: false, error: why }; }
+    if (ui.presetUnknown || NanoLive.presetToken() === null) { const why = pedalUnread() || presetUnread(); toast(why); return { ok: false, error: why }; }
+
+    const link = ui.links, sound = currentSound();
+    const pinnedLabel = presetName(sound.n);
+    ui.presetIOBusy = true;
+    renderHead();
+    try {
+      const checkPinned = (phase) => {
+        if (!state.connected || link !== ui.links) return 'The connection to the pedal was lost ' + phase + ', so nothing was sent.';
+        if (!stillOn(sound)) return 'The pedal switched to another preset ' + phase + ', so nothing was sent.';
+        return '';
+      };
+
+      const unread = await refuseStart();
+      if (unread) return { ok: false, error: unread };
+      { const err = checkPinned('while waiting for the pedal'); if (err) { toast(err); return { ok: false, error: err }; } }
+      if (!NanoLive.presetSettled()) {
+        const why = presetUnread();
+        toast(why);
+        return { ok: false, error: why };
+      }
+      if (!(await stopAnyAudition('importing a preset'))) return { ok: false, error: 'audition active' };
+      { const err = checkPinned('while stopping the preview'); if (err) { toast(err); return { ok: false, error: err }; } }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Could not import preset', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+
+      const opened = await presetFileBridge('open', {});
+      if (!opened || opened.canceled) return { canceled: true };
+      if (!opened.ok) {
+        await modal({ title: 'Could not open preset file', body: opened.error || 'The file could not be read.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: opened.error || 'open failed' };
+      }
+      if (opened.tooLarge) {
+        const msg = '“' + opened.name + '” is larger than the 256 KB limit for a preset file.';
+        await modal({ title: 'Cannot import preset', body: msg, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: msg };
+      }
+
+      const validated = NanoPresetIO.validatePresetFile(opened.bytes, format.checker);
+      if (!validated.ok) {
+        const shown = validated.errors.slice(0, 12);
+        const more = validated.errors.length - shown.length;
+        const content = el('div', { dataset: { fk: 'import-errors' } },
+          el('p', { text: '“' + opened.name + '” is not a valid Nano Cortex preset file, so nothing was sent to the pedal:' }),
+          el('ul', { class: 'preset-io-list err' },
+            ...shown.map((e) => el('li', { text: (e.path ? e.path + ': ' : '') + e.message })),
+            more > 0 ? el('li', { text: '… and ' + more + ' more problem' + (more === 1 ? '' : 's') + '.' }) : null));
+        await modal({ title: 'Cannot import preset', wide: true, content, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, errors: validated.errors };
+      }
+
+      return await confirmAndApplyValidatedPreset({
+        validated,
+        format,
+        link,
+        sound,
+        pinnedLabel,
+        checkPinned,
+        switchToEditorOnApply: false,
+      });
+    } finally {
+      state.fileBusy = false;
+      ui.presetIOBusy = false;
+      ui.lastAction = '';
+      render();
+    }
+  }
+
+  window.__presetIO = {
+    setBridge(fn) { presetFileBridge = fn; presetFormatCache = null; },
+    exportPreset: doExportPreset,
+    importPreset: doImportPreset,
+    snapshotActualForReadBack,
+    lastRawState: () => lastRawStateReply,
+    lastRawStateSeq: () => lastRawStateSeq,
+  };
+  if (shellBridge && shellBridge.onPresetAction) {
+    shellBridge.onPresetAction((action) => {
+      if (action === 'export') void doExportPreset();
+      else if (action === 'import') void doImportPreset();
+      else if (action === 'backup') void doBackupPedal();
+      else if (action === 'restore') void doRestoreFromBackup();
+    });
+  }
+
+  // ------------------------------------------------------------------ Phase B: muted 64-preset backup
+  let backupStorageOverride = null;
+  let backupTiming = {};
+
+  function getBackupStorage() {
+    if (backupStorageOverride) return backupStorageOverride;
+    if (window.nanoLibrary && typeof window.nanoLibrary.backupCreate === 'function') {
+      return {
+        create: (arg) => window.nanoLibrary.backupCreate(arg),
+        save: (arg) => window.nanoLibrary.backupSave(arg),
+        list: () => window.nanoLibrary.backupList(),
+        get: (arg) => window.nanoLibrary.backupGet(arg),
+        interrupted: () => window.nanoLibrary.backupInterrupted(),
+        clearInterrupted: (arg) => window.nanoLibrary.backupClearInterrupted(arg),
+      };
+    }
+    return null;
+  }
+
+  // Requests a fresh type 65 -> type 66 read-back and returns the exact raw field 16 byte (0 or 1; non-0/1 rejected).
+  // Only accepts a type-66 reply that arrives strictly AFTER the type-65 request has been sent.
+  async function readFreshMuteOutput({ timeoutMs = 3000, retries = 1 } = {}) {
+    const link = ui.links;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      const reqSent = await requestDeviceSettings();
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      if (!reqSent) continue;
+      const afterReqSeq = dev.settingsSeq;
+      const got = await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > afterReqSeq, timeoutMs);
+      if (!state.connected || ui.links !== link) {
+        return { ok: false, fresh: false, reportedMuteOutput: null, reportedMuteOutputRaw: null, error: 'Connection lost while reading Mute Guitar Output.' };
+      }
+      if (got && dev.settingsSeq > afterReqSeq) {
+        return {
+          ok: true,
+          fresh: true,
+          reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+          reportedMuteOutput: dev.reportedMuteOutput,
+        };
+      }
+    }
+    return {
+      ok: false,
+      fresh: false,
+      reportedMuteOutput: null,
+      reportedMuteOutputRaw: null,
+      error: 'Could not read a fresh Mute Guitar Output confirmation from the pedal.',
+    };
+  }
+
+  // Writes Mute Guitar Output (type 67 field 13) and genuinely confirms a FRESH post-write read-back
+  // from type 66 field 16 === (want ? 1 : 0). Strictly sends a post-write type-65 request and ONLY accepts
+  // a type-66 report arriving AFTER that post-write type-65 request is sent; resets prior attempt state
+  // before every retry so a dropped retry reply never falls back to a prior attempt's OFF report.
+  async function setAndConfirmMuteOutput(want, { timeoutMs = 3000, retries = 1, fromRestore = false, guard = null, link: pinnedLink } = {}) {
+    want = Boolean(want);
+    const wantRaw = want ? 1 : 0;
+    const link = pinnedLink !== undefined ? pinnedLink : ui.links;
+    let lastFreshReply = false;
+    let lastFreshRaw = null;
+    let lastFreshBool = null;
+
+    const checkGuard = async (attempt) => (typeof guard === 'function' ? String((await guard(attempt)) || '') : '');
+    dev.muteConfirmActive = true;
+    const prevUnmuting = restoreUnmutingNow;
+    if (fromRestore && !want) restoreUnmutingNow = true;
+    clearTimeout(dev.monitorReadTimer);
+    dev.monitorReadTimer = null;
+    try {
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        // Invalidate any readback from a previous attempt before sending a new write!
+        lastFreshReply = false;
+        lastFreshRaw = null;
+        lastFreshBool = null;
+
+        // P0 (3) & P0 (4): Recheck cancel, dirty, origin, raw conflicts, and journal identity BEFORE every write attempt & retry!
+        const gErr = await checkGuard(attempt);
+        if (gErr) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            aborted: true,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: gErr,
+          };
+        }
+
+        if (!state.connected || ui.links !== link || !dev.settings) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while setting Mute Guitar Output.',
+          };
+        }
+        const writeP = writeMonitorSetting('muteOutput', want, { fromRestore: Boolean(fromRestore) });
+        const sent = writeP ? await writeP : false;
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while setting Mute Guitar Output.',
+          };
+        }
+        if (!sent) continue;
+
+        // Explicitly send the post-write type-65 request and capture afterReqSeq AFTER it is sent,
+        // so any delayed pre-write type-66 arriving before type-65 goes out is strictly ignored!
+        clearTimeout(dev.monitorReadTimer);
+        dev.monitorReadTimer = null;
+        const reqSent = await requestDeviceSettings();
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while confirming Mute Guitar Output.',
+          };
+        }
+        if (!reqSent) continue;
+
+        const afterReqSeq = dev.settingsSeq;
+        const got = await waitUntil(
+          () => !state.connected || ui.links !== link || (dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw === wantRaw),
+          timeoutMs
+        );
+        if (!state.connected || ui.links !== link) {
+          return {
+            ok: false,
+            confirmed: false,
+            fresh: false,
+            reportedMuteOutput: null,
+            reportedMuteOutputRaw: null,
+            error: 'Connection lost while confirming Mute Guitar Output.',
+          };
+        }
+        if (dev.settingsSeq > afterReqSeq) {
+          lastFreshReply = true;
+          lastFreshRaw = dev.reportedMuteOutputRaw;
+          lastFreshBool = dev.reportedMuteOutput;
+        }
+        if (got && dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw === wantRaw) {
+          return {
+            ok: true,
+            confirmed: true,
+            fresh: true,
+            reportedMuteOutput: dev.reportedMuteOutput,
+            reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+          };
+        }
+        if (dev.settingsSeq > afterReqSeq && dev.reportedMuteOutputRaw !== wantRaw) {
+          const reqSent2 = await requestDeviceSettings();
+          if (state.connected && ui.links === link && reqSent2) {
+            const seq2 = dev.settingsSeq;
+            await waitUntil(() => !state.connected || ui.links !== link || dev.settingsSeq > seq2, Math.min(800, timeoutMs));
+            if (state.connected && ui.links === link && dev.settingsSeq > seq2) {
+              lastFreshReply = true;
+              lastFreshRaw = dev.reportedMuteOutputRaw;
+              lastFreshBool = dev.reportedMuteOutput;
+              if (dev.reportedMuteOutputRaw === wantRaw) {
+                return {
+                  ok: true,
+                  confirmed: true,
+                  fresh: true,
+                  reportedMuteOutput: dev.reportedMuteOutput,
+                  reportedMuteOutputRaw: dev.reportedMuteOutputRaw,
+                };
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      restoreUnmutingNow = prevUnmuting;
+      dev.muteConfirmActive = false;
+    }
+    delete dev.monitorPending.muteOutput;
+    if (dev.settings && typeof dev.reportedMuteOutput === 'boolean') {
+      dev.settings.muteOutput = dev.reportedMuteOutput;
+      if (dev.redraw) dev.redraw();
+    }
+    return {
+      ok: false,
+      confirmed: false,
+      fresh: lastFreshReply,
+      reportedMuteOutput: lastFreshReply ? lastFreshBool : null,
+      reportedMuteOutputRaw: lastFreshReply ? lastFreshRaw : null,
+      error: 'Could not confirm Mute Guitar Output ' + (want ? 'ON' : 'OFF') + ' (type 66 field 16 === ' + wantRaw + ') from the pedal.',
+    };
+  }
+
+  function renderBackupRecoveryBanner() {
+    const notice = $('backupRecoveryNotice');
+    if (!notice) return;
+    const marker = ui.interruptedBackup;
+    if (!marker) {
+      notice.hidden = true;
+      return;
+    }
+    const textEl = notice.querySelector('.txt');
+    const restoreBtn = $('backupRecoveryRestore');
+    const baseText = (window.NanoBackupRestore && NanoBackupRestore.INTERRUPTED_BANNER_TEXT)
+      || 'A backup was interrupted — Mute Guitar Output may still be ON. Check/restore Mute before playing.';
+    const extra = marker.originPreset ? ' (Origin preset: ' + marker.originPreset + '.)' : '';
+    if (textEl) textEl.textContent = baseText + extra;
+    if (restoreBtn) {
+      const hasKnownOriginalMute = typeof marker.originalMuteOutput === 'boolean';
+      const canRestore = Boolean(state.connected && dev.settings && !ui.backupBusy && !ui.restoreBusy && !ui.restoreRecoveryBusy && hasKnownOriginalMute);
+      restoreBtn.hidden = false;
+      restoreBtn.disabled = !canRestore;
+      restoreBtn.textContent = !hasKnownOriginalMute
+        ? 'Check Mute in Settings'
+        : state.connected ? 'Restore Mute Output' : 'Reconnect to Restore Mute';
+    }
+    const dismissBtn = $('backupRecoveryDismiss');
+    if (dismissBtn) dismissBtn.disabled = Boolean(ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy);
+    notice.hidden = false;
+  }
+
+  async function refreshBackupRecoveryBanner() {
+    const storage = getBackupStorage();
+    if (!storage || typeof storage.interrupted !== 'function') {
+      renderBackupRecoveryBanner();
+      return null;
+    }
+    try {
+      const res = await storage.interrupted();
+      ui.interruptedBackup = res && res.ok && res.interrupted ? res.interrupted : null;
+    } catch {
+      // Keep existing state on transient error.
+    }
+    renderBackupRecoveryBanner();
+    return ui.interruptedBackup;
+  }
+
+  if ($('backupRecoveryRestore')) {
+    $('backupRecoveryRestore').addEventListener('click', async () => {
+      const marker = ui.interruptedBackup;
+      if (!marker || typeof marker.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy) return;
+      // R4 P0: Share exclusive recovery busy lock AND pin ui.links synchronously BEFORE first await;
+      // NEVER pass fromRestore: true from backup recovery!
+      const pinnedLink = ui.links;
+      ui.restoreRecoveryBusy = true;
+      renderBackupRecoveryBanner();
+      renderRestoreRecoveryBanner();
+      const btn = $('backupRecoveryRestore');
+      btn.disabled = true;
+      btn.textContent = 'Restoring…';
+      try {
+        const wantMute = marker.originalMuteOutput === true;
+        const res = await setAndConfirmMuteOutput(wantMute, {
+          fromRestore: false,
+          link: pinnedLink,
+          timeoutMs: backupTiming.muteTimeoutMs !== undefined ? backupTiming.muteTimeoutMs : 3000,
+          retries: 1,
+          guard: () => {
+            if (!state.connected || ui.links !== pinnedLink || ui.backupBusy || ui.restoreBusy) {
+              return 'Pedal disconnected, reconnected, or busy before restoring backup Mute.';
+            }
+            return '';
+          },
+        });
+        if (!res.ok || !res.confirmed) {
+          toast((res && res.aborted && res.error) || ('Could not confirm Mute Guitar Output ' + (wantMute ? 'ON' : 'OFF') + '. Check Settings → Device.'));
+          return;
+        }
+        const storage = getBackupStorage();
+        if (storage && storage.clearInterrupted) {
+          await storage.clearInterrupted({ backupId: marker.backupId, muteRestored: true });
+        }
+        ui.interruptedBackup = null;
+        toast('Mute Guitar Output restored to ' + (wantMute ? 'ON' : 'OFF') + '.');
+      } catch (err) {
+        toast('Could not restore Mute Guitar Output: ' + (err && err.message ? err.message : err));
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderBackupRecoveryBanner();
+        renderRestoreRecoveryBanner();
+      }
+    });
+  }
+
+  if ($('backupRecoveryDismiss')) {
+    $('backupRecoveryDismiss').addEventListener('click', async () => {
+      if (ui.backupBusy || ui.restoreBusy || ui.restoreRecoveryBusy) return;
+      const marker = ui.interruptedBackup;
+      const storage = getBackupStorage();
+      ui.restoreRecoveryBusy = true;
+      renderBackupRecoveryBanner();
+      renderRestoreRecoveryBanner();
+      try {
+        if (marker && storage && storage.clearInterrupted) {
+          await storage.clearInterrupted({ backupId: marker.backupId, dismissed: true }).catch(() => {});
+        }
+        ui.interruptedBackup = null;
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderBackupRecoveryBanner();
+        renderRestoreRecoveryBanner();
+      }
+    });
+  }
+
+  function backupBusyReason() {
+    if (ui.restoreBusy) return 'A pedal restore is already in progress.';
+    if (ui.restoreRecoveryBusy) return 'A restore or backup recovery action is already in progress.';
+    if (ui.backupBusy) return 'A pedal backup is already in progress.';
+    if (ui.presetIOBusy || state.fileBusy) return 'A preset export or import is already in progress.';
+    if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || ui.cabIRLoadActive) {
+      return 'Wait for the current pedal operation to finish before starting a backup.';
+    }
+    if (auditioning() || irAuditioning()) {
+      return 'Stop the active preview / audition before starting a backup.';
+    }
+    return '';
+  }
+
+  function buildBackupPreflightEnv() {
+    return {
+      isConnected: () => Boolean(state.connected),
+      isBusy: () => Boolean(backupBusyReason()),
+      busyReason: () => backupBusyReason(),
+      isListReady: () => Boolean(state.protocol.metadataLoaded && NanoLive.positionsKnown() && !ui.presetUnknown && NanoLive.presetToken() !== null),
+      listUnknownReason: () => pedalUnread() || 'The preset list and positions are not known yet. Wait a moment or click Refresh.',
+      isDirty: () => Boolean(isDirtyNow()),
+      getMuteOutput: () => (!dev.monitorPending.muteOutput && dev.settings && typeof dev.reportedMuteOutput === 'boolean' ? dev.reportedMuteOutput : null),
+      getSelectedPreset: () => Number(state.selectedPreset),
+      isPresetEmpty: (n) => presetEmpty(n),
+    };
+  }
+
+  function openBackupProgressModal(onCancel) {
+    const statusText = el('p', { class: 'backup-prog-text', dataset: { fk: 'backup-progress-text' }, text: 'Preparing backup…' });
+    const mutePill = el('p', { class: 'backup-mute-pill', dataset: { fk: 'backup-mute-pill' }, text: 'Mute Guitar Output: checking…' });
+    const barFill = el('span', { dataset: { fk: 'backup-progress-bar' } });
+    const countText = el('span', { class: 'upd-pct', dataset: { fk: 'backup-progress-count' }, text: '0 / 0' });
+    const cancelBtn = el('button', {
+      class: 'btn',
+      dataset: { fk: 'backup-cancel-btn' },
+      onclick: () => {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = 'Cancelling after current preset…';
+        onCancel();
+      },
+    }, 'Cancel Backup');
+    const bg = el('div', { class: 'modal-bg backup-progress-bg' },
+      el('div', { class: 'modal wide backup-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Backing up Nano Cortex', dataset: { fk: 'backup-progress-modal' } },
+        el('h2', { text: 'Backing Up Nano Cortex' }),
+        mutePill,
+        statusText,
+        el('div', { class: 'upd-progress' }, el('div', { class: 'upd-bar' }, barFill), countText),
+        el('div', { class: 'row' }, cancelBtn)));
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return; }
+      e.stopPropagation();
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(bg);
+    cancelBtn.focus();
+    return {
+      update({ done = 0, total = 0, message = '', muteText = '' } = {}) {
+        if (message) statusText.textContent = message;
+        if (muteText) mutePill.textContent = muteText;
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        barFill.style.width = pct + '%';
+        countText.textContent = total > 0 ? (done + ' / ' + total + ' (' + pct + '%)') : 'Reading…';
+      },
+      close() {
+        document.removeEventListener('keydown', onKey, true);
+        bg.remove();
+      },
+    };
+  }
+
+  async function doBackupPedal({ skipResultModal = false } = {}) {
+    if (!window.NanoBackupRestore || !window.NanoPresetFormat || !window.NanoPresetIO) {
+      const msg = 'Backup support is not loaded.';
+      toast(msg);
+      return { ok: false, error: msg };
+    }
+    const storage = getBackupStorage();
+    if (!storage) {
+      const msg = 'Backup storage requires the desktop app.';
+      await modal({ title: 'Cannot start backup', body: msg, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, code: 'no_storage', error: msg };
+    }
+
+    // 1. Pre-flight check before showing confirmation modal
+    const pf0 = NanoBackupRestore.checkPreflight(buildBackupPreflightEnv());
+    if (!pf0.ok) {
+      const content = el('div', { dataset: { fk: 'backup-blocked-modal' } },
+        el('p', { text: pf0.message }));
+      await modal({
+        title: 'Cannot start backup',
+        content,
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: pf0.code, error: pf0.message, blocked: true, switchedAny: false };
+    }
+
+    let format;
+    try { format = await ensurePresetFormat(); } catch (err) {
+      await modal({ title: 'Cannot start backup', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, code: 'format_unavailable', error: err.message, switchedAny: false };
+    }
+
+    // 2. MANDATORY Pre-flight confirmation modal (with explicit firmware cab-relink warning!)
+    const originName = presetName(pf0.originPreset);
+    const muteNote = pf0.originalMuteOutput
+      ? 'Mute Guitar Output is already ON and will stay ON after the backup.'
+      : 'Turns Mute Guitar Output ON (confirmed from the pedal before switching anything) and restores it to OFF afterward.';
+    const preflightContent = el('div', { class: 'backup-preflight', dataset: { fk: 'backup-preflight-modal' } },
+      el('p', { text: 'Back up all 64 presets, footswitch assignments, and slot references into Nano Cortex Library/backups/.' }),
+      el('ul', { class: 'backup-steps' },
+        el('li', { text: 'Reads the full 64-preset list, footswitches, and pedal library first.' }),
+        el('li', { text: muteNote }),
+        el('li', { text: 'Steps through ' + pf0.usedCount + ' non-empty preset' + (pf0.usedCount === 1 ? '' : 's') + ' and returns to Preset ' + pf0.originPreset + ' · “' + originName + '”. ' + pf0.emptyCount + ' empty slot' + (pf0.emptyCount === 1 ? '' : 's') + ' will be recorded as empty without loading them.' }),
+        el('li', { text: 'Never queries switched-off effects, and never saves capture files or serial numbers.' })),
+      el('div', { class: 'backup-relink-warn', dataset: { fk: 'backup-cab-relink-warning' } },
+        el('strong', { text: 'Firmware cab-slot relink notice: ' }),
+        NanoBackupRestore.CAB_RELINK_WARNING));
+
+    const choice = await modal({
+      title: 'Back Up Pedal (64 Presets)?',
+      wide: true,
+      content: preflightContent,
+      buttons: [
+        { id: 'cancel', label: 'Cancel' },
+        { id: 'ok', label: 'Start Muted Backup', primary: true },
+      ],
+    });
+    if (choice !== 'ok') return { canceled: true, switchedAny: false };
+
+    // Re-check preflight right after confirmation (in case user edited/disconnected while modal was open).
+    const pf = NanoBackupRestore.checkPreflight(buildBackupPreflightEnv());
+    if (!pf.ok) {
+      await modal({
+        title: 'Cannot start backup',
+        content: el('div', { dataset: { fk: 'backup-blocked-modal' } }, el('p', { text: pf.message })),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: pf.code, error: pf.message, blocked: true, switchedAny: false };
+    }
+
+    const link = ui.links;
+    const here = () => Boolean(state.connected && ui.links === link);
+    let cancelRequested = false;
+    let progressModal = null;
+
+    ui.backupBusy = true;
+    ui.lastAction = 'Backing up pedal…';
+    render();
+
+    const settlePresetData = async (n, { timeoutMs = 5000 } = {}) => {
+      if (!here() || Number(state.selectedPreset) !== n) return { ok: false, error: 'Preset ' + n + ' is not active.' };
+      const shortMs = Math.min(3000, timeoutMs);
+
+      // 1. Cab tone params if cab is on & slot-based (never for bypassed / library cabs)
+      if (state.cabIR.on && !state.cabIR.fromLibrary && !cabTone.allKnown()) {
+        for (let t = 0; t < 2 && here() && !cabTone.allKnown(); t++) {
+          requestCabIRParamRefresh();
+          await waitUntil(() => !here() || cabTone.allKnown(), shortMs);
+        }
+      }
+      if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+
+      // 2. Switched-ON known FX params ONLY (NEVER query switched-off effects — real pedal crash risk!)
+      if (!ui.demo) {
+        const missingOn = () => FX_BLOCK_KEYS.filter((k) => {
+          const b = state.blocks[k];
+          return b && b.on && b.model !== 'None' && !b.unknownId && !(b.paramsLoaded && !b.paramsFromCache);
+        });
+        if (missingOn().length) {
+          await waitUntil(() => !here() || !missingOn().length, shortMs);
+          const stillMissing = missingOn();
+          if (here() && stillMissing.length) {
+            NanoLive.queueFXParamReads(stillMissing);
+            await waitUntil(() => !here() || !missingOn().length, shortMs);
+          }
+        }
+      }
+      if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+
+      // 3. Expression assignments (type 60 -> 61, 1 retry)
+      if (!(state.exp && state.exp.loaded && state.exp.preset === n)) {
+        for (let t = 0; t < 2 && here(); t++) {
+          requestExpAssignments();
+          const gotExp = await waitUntil(
+            () => !here() || (state.exp && state.exp.loaded && state.exp.preset === n),
+            shortMs
+          );
+          if (gotExp && here() && state.exp.loaded && state.exp.preset === n) break;
+        }
+      }
+      if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+      return { ok: Number(state.selectedPreset) === n };
+    };
+
+    const backupEnv = {
+      ...buildBackupPreflightEnv(),
+      isDirty: unsavedLatch(),
+      isBusy: () => false,   // we already claimed ui.backupBusy above
+      isStillConnected: () => here(),
+      getAppVersion: () => LINKS.version || null,
+      getFirmware: () => (state.firmware && String(state.firmware).trim()) || null,
+      getListToken: () => NanoLive.placed,
+      isListStillValid: (tok) => here() && NanoLive.positionsKnown() && NanoLive.placed === tok,
+      getPresetName: (n) => presetName(n),
+      getFootswitches: () => {
+        const slots = state.presetSlots || {};
+        const fsNum = (v) => (Number.isInteger(v) && v >= 0 && v < 64 ? v + 1 : null);
+        return ui.slotsLost
+          ? { IA: null, IB: null, IIA: null, IIB: null }
+          : { IA: fsNum(slots.a1), IB: fsNum(slots.b1), IIA: fsNum(slots.a2), IIB: fsNum(slots.b2) };
+      },
+      getCaptureNames: () => new Map(state.captureNames),
+      getIrNames: () => new Map(state.irNames),
+      getLibrary: () => state.library,
+      captureCloudIdFn: window.NanoText ? NanoText.captureCloudId : null,
+      storage,
+      stopAudition: () => stopAnyAudition('backing up the pedal'),
+      async readFreshListAndLibrary({ timeoutMs = 10000 } = {}) {
+        if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+        state.protocol.metadataLoaded = false;
+        state.protocol.feSyncComplete = false;
+        state.stateMode = 'metadata';
+        state.feBytes = [];
+        const sent = await writeC304('FE metadata request', bytesFromHex('06 C0 08 03 01 00 00 00'));
+        if (!sent || !here()) {
+          state.stateMode = 'idle';
+          return { ok: false, error: 'Could not request the preset list from the pedal.' };
+        }
+        const gotList = await waitUntil(
+          () => !here() || (state.protocol.metadataLoaded && state.protocol.feSyncComplete && state.stateMode !== 'metadata' && NanoLive.positionsKnown()),
+          timeoutMs
+        );
+        if (!gotList || !here() || !state.protocol.metadataLoaded) {
+          state.stateMode = 'idle';
+          return { ok: false, error: 'Timed out reading the 64-preset list from the pedal.' };
+        }
+
+        state.library.loaded = false;
+        requestLibraryContent();
+        const gotLib = await waitUntil(() => !here() || state.library.loaded, timeoutMs);
+        if (!gotLib || !here() || !state.library.loaded) {
+          return { ok: false, error: 'Timed out reading the pedal library.' };
+        }
+
+        return {
+          ok: true,
+          presetCount: 64,
+          captureSlotCount: captureSlotCount(),
+          cabSlotCount: irSlotCount(),
+          emptySet: new Set(state.emptyPresets),
+          footswitches: backupEnv.getFootswitches(),
+          captureNames: new Map(state.captureNames),
+          irNames: new Map(state.irNames),
+          library: state.library,
+        };
+      },
+      readFreshMuteOutput: (opts) => readFreshMuteOutput(opts),
+      setAndConfirmMuteOutput: (want, opts) => setAndConfirmMuteOutput(want, opts),
+      async loadAndSettlePreset(n, { timeoutMs = 5000, retries = 1, originRestore = false } = {}) {
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+          if (backupEnv.isDirty()) return { ok: false, dirty: true, error: 'Unsaved edits on the pedal: nothing more was switched.' };
+          if (ui.demo && demo.hooks.failPresetLoad && (demo.hooks.failPresetLoad === n || (Array.isArray(demo.hooks.failPresetLoad) && demo.hooks.failPresetLoad.includes(n)))) {
+            continue;
+          }
+          const change = await changePreset(n, timeoutMs);
+          if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+          if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };   // asked again it says the same
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
+          if (ui.demo) {
+            demo.load(n);
+            NanoLive.presetKnown();
+            await new Promise((r) => setTimeout(r, backupTiming.demoStepDelayMs !== undefined ? backupTiming.demoStepDelayMs : 25));
+            if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+          } else if (!change.ok || Number(state.selectedPreset) !== n || !NanoLive.presetSettled()) continue;
+          if (originRestore) return { ok: true };
+          const sRes = await settlePresetData(n, { timeoutMs });
+          if (sRes.ok) return { ok: true };
+        }
+        return { ok: false, error: 'Preset ' + n + ' did not respond in time.' };
+      },
+      settleCurrentPreset: (n, opts) => settlePresetData(n, opts),
+      serializeCurrentPreset: (n) => NanoPresetIO.serializePreset({
+        state,
+        presetNumber: n,
+        presetName: storedName(n),
+        presetEmpty: presetEmpty(n),
+        activeCaptureSlot: activeCaptureSlot(),
+        activeIRSlot: activeIRSlot(),
+        selectedIRIsFactory: selectedIRIsFactory(),
+        cabToneKnown: cabTone.known,
+        gateRaw: NanoLive.gate.raw,
+        gatePercent: NanoLive.gate.percent,
+        gateExactRaw: NanoLive.gate.exactRaw,
+        appVersion: LINKS.version || null,
+        isDemo: ui.demo,
+        includeRaw: true,
+        includeExpression: true,
+        backupMode: true,
+        effects: format.effects,
+        checker: format.checker,
+        captureCloudIdFn: window.NanoText ? NanoText.captureCloudId : null,
+      }),
+    };
+
+    let result;
+    try {
+      progressModal = openBackupProgressModal(() => { cancelRequested = true; });
+      result = await NanoBackupRestore.runBackup({
+        env: backupEnv,
+        checker: format.checker,
+        isCancelRequested: () => cancelRequested,
+        timing: backupTiming,
+        onState(st) {
+          if (!progressModal) return;
+          if (st === NanoBackupRestore.STATES.READ_LIST_AND_LIBRARY) {
+            progressModal.update({ message: 'Reading 64-preset list, footswitches, and library…', muteText: 'Mute Guitar Output: ' + (pf.originalMuteOutput ? 'already ON' : 'will turn ON before switching') });
+          } else if (st === NanoBackupRestore.STATES.MUTE_OUTPUT) {
+            progressModal.update({ message: 'Confirming Mute Guitar Output ON…', muteText: 'Mute Guitar Output: confirming ON…' });
+          } else if (st === NanoBackupRestore.STATES.SCAN_PRESETS) {
+            progressModal.update({ muteText: 'Mute Guitar Output: ON (confirmed)' });
+          } else if (st === NanoBackupRestore.STATES.RESTORE_ORIGIN_AND_MUTE) {
+            progressModal.update({ muteText: pf.originalMuteOutput ? 'Mute Guitar Output: keeping ON' : 'Mute Guitar Output: restoring OFF…' });
+          }
+        },
+        onProgress(p) {
+          if (p.message) { ui.lastAction = p.message; renderStatus(); }
+          if (progressModal) progressModal.update({ done: p.done, total: p.total, message: p.message });
+        },
+      });
+    } finally {
+      if (progressModal) { progressModal.close(); progressModal = null; }
+      ui.backupBusy = false;
+      ui.lastAction = '';
+      render();
+      window.dispatchEvent(new CustomEvent('nano-backup-ended'));   // the Library lists it, if it is open
+      await refreshBackupRecoveryBanner();
+    }
+
+    log('Pedal backup finished (' + result.state + ')'
+      + (result.backupId ? ' in backups/' + result.backupId : '')
+      + (result.counts ? ' [ok=' + result.counts.ok + ', empty=' + result.counts.empty + ', partial=' + result.counts.partial + ', failed=' + result.counts.failed + ']' : ''));
+
+    if (!skipResultModal) {
+      const titleMap = {
+        DONE: 'Backup Complete',
+        PARTIAL: 'Backup Finished with Notes',
+        CANCELLED: 'Backup Cancelled (Incomplete)',
+        INTERRUPTED: 'Backup Interrupted',
+        FAILED: 'Backup Failed',
+      };
+      const nodes = [];
+      if (result.error) {
+        nodes.push(el('p', { class: 'warn', text: result.error }));
+      }
+      if (result.backupId && result.counts) {
+        const c = result.counts;
+        nodes.push(el('p', {
+          text: 'Saved to Nano Cortex Library/backups/' + result.backupId + '/ (' + c.ok + ' ok, ' + c.empty + ' empty'
+            + (c.partial ? ', ' + c.partial + ' partial' : '')
+            + (c.failed ? ', ' + c.failed + ' failed' : '')
+            + (result.complete ? ' — complete backup' : ' — incomplete') + ').',
+        }));
+      }
+      const bypassedCount = (result.bypassedUnreadSlots || []).reduce((acc, x) => acc + (x.slots ? x.slots.length : 0), 0);
+      if (bypassedCount > 0) {
+        nodes.push(el('p', {
+          class: 'note',
+          text: bypassedCount + ' switched-off effect' + (bypassedCount === 1 ? '' : 's')
+            + ' across ' + result.bypassedUnreadSlots.length + ' preset' + (result.bypassedUnreadSlots.length === 1 ? '' : 's')
+            + ' were not queried for pedal safety and are recorded transparently as unread (status: ok).',
+        }));
+      }
+      if (result.originRestoreWarning) {
+        nodes.push(el('p', { class: 'warn', text: result.originRestoreWarning }));
+      } else if (result.muteRestoreWarning) {
+        nodes.push(el('p', { class: 'warn', text: result.muteRestoreWarning }));
+      } else if (result.state === NanoBackupRestore.STATES.INTERRUPTED) {
+        nodes.push(el('p', { class: 'warn', text: NanoBackupRestore.INTERRUPTED_BANNER_TEXT }));
+      } else if (result.originSkippedEmpty) {
+        nodes.push(el('p', {
+          class: 'note',
+          text: (result.originNote || ('Origin Preset ' + result.originPreset + ' is empty and was not reloaded.')) + ' '
+            + (result.originalMuteOutput ? 'Kept Mute Guitar Output ON.' : (result.muteRestored ? 'Restored Mute Guitar Output to OFF.' : 'Mute Guitar Output may still be ON.')),
+        }));
+      } else if (result.state === NanoBackupRestore.STATES.DONE || result.state === NanoBackupRestore.STATES.PARTIAL || result.state === NanoBackupRestore.STATES.CANCELLED || result.state === NanoBackupRestore.STATES.FAILED) {
+        if (result.switchedAny || result.muteWasForcedOn) {
+          const origPart = result.originRestored ? ('Returned to Preset ' + result.originPreset) : ('Could not return to Preset ' + result.originPreset);
+          const mutePart = result.originalMuteOutput ? 'kept Mute Guitar Output ON.' : (result.muteRestored ? 'restored Mute Guitar Output to OFF.' : 'Mute Guitar Output may still be ON.');
+          nodes.push(el('p', { class: result.originRestored && result.muteRestored ? 'note' : 'warn', text: origPart + ' and ' + mutePart }));
+        }
+      }
+      if (Array.isArray(result.errors) && result.errors.length && !result.error) {
+        nodes.push(el('ul', { class: 'preset-io-list err' },
+          ...result.errors.slice(0, 10).map((e) => el('li', { text: (e.preset ? 'Preset ' + e.preset + ': ' : '') + e.message }))));
+      }
+      await modal({
+        title: titleMap[result.state] || 'Backup Result',
+        wide: true,
+        content: el('div', { dataset: { fk: 'backup-result-modal', state: result.state } }, ...nodes),
+        buttons: [{ id: 'ok', label: 'Done', primary: true }],
+      });
+    }
+    return result;
+  }
+
+  window.__backup = {
+    start: doBackupPedal,
+    checkPreflight: () => NanoBackupRestore.checkPreflight(buildBackupPreflightEnv()),
+    readFreshMuteOutput,
+    setAndConfirmMuteOutput,
+    refreshRecoveryBanner: refreshBackupRecoveryBanner,
+    setTiming: (t) => { backupTiming = t && typeof t === 'object' ? { ...t } : {}; },
+    setStorage: (s) => { backupStorageOverride = s || null; },
+    getStorage: getBackupStorage,
+  };
+
+  // ------------------------------------------------------------------ Phase D: Full & Selected-Preset Restore
+  let restoreStorageOverride = null;
+  let restoreTiming = {};
+
+  function getRestoreStorage() {
+    if (restoreStorageOverride) return restoreStorageOverride;
+    if (window.nanoLibrary && typeof window.nanoLibrary.backupGet === 'function') {
+      return {
+        backupList: () => window.nanoLibrary.backupList(),
+        backupGet: (arg) => window.nanoLibrary.backupGet(arg),
+        journalGet: (arg) => window.nanoLibrary.restoreJournalGet(arg),
+        journalWrite: (arg) => window.nanoLibrary.restoreJournalWrite(arg),
+        journalClear: (arg) => window.nanoLibrary.restoreJournalClear(arg),
+        journalVerify: (arg) => window.nanoLibrary.restoreJournalVerify(arg),
+        irFindLocal: (arg) => window.nanoLibrary.irFindLocal(arg),
+        irReadVerified: (arg) => window.nanoLibrary.irReadVerified(arg),
+        exportRestoreReport: (arg) => window.nanoLibrary.exportRestoreReport(arg),
+      };
+    }
+    return null;
+  }
+
+  function renderRestoreRecoveryBanner() {
+    const notice = $('restoreRecoveryNotice');
+    if (!notice) return;
+    const j = ui.activeRestoreJournal;
+    const jErr = ui.restoreJournalError || '';
+    if (!j && !jErr) {
+      notice.hidden = true;
+      return;
+    }
+    const textEl = notice.querySelector('.txt');
+    const resumeBtn = $('restoreRecoveryResume');
+    const stopBtn = $('restoreRecoveryStop');
+    const doneCount = j ? Object.keys(j.completedSlots || {}).length : 0;
+    const totalCount = j && Array.isArray(j.targetSlots) ? j.targetSlots.length : 0;
+    const remCount = j && Array.isArray(j.pendingSlots) ? j.pendingSlots.length : 0;
+    const pausedSlot = j && (j.currentSlot || (Array.isArray(j.pendingSlots) && j.pendingSlots[0]) || null);
+
+    if (textEl) {
+      if (!j && jErr) {
+        textEl.textContent = jErr + ' Mute Guitar Output may still be ON. Check Settings → Device before playing.';
+      } else {
+        const base = remCount > 0
+          ? ('Restore paused'
+            + (pausedSlot ? ' at Preset ' + pausedSlot : '')
+            + ' (' + doneCount + ' of ' + totalCount + ' done). Mute Guitar Output may still be ON. Reconnect and choose Resume Remaining or Restore Mute & Stop.')
+          : ('Restore finished (' + doneCount + ' of ' + totalCount + '), but Mute Guitar Output may still be ON. Check/restore Mute before playing.');
+        textEl.textContent = jErr ? (base + ' (' + jErr + ')') : base;
+      }
+    }
+    if (resumeBtn) {
+      const canResume = Boolean(
+        j
+        && !ui.restoreJournalStale
+        && remCount > 0
+        && state.connected
+        && !ui.restoreBusy
+        && !ui.restoreRecoveryBusy
+        && !ui.backupBusy
+        && NanoLive.positionsKnown()
+        && !ui.presetUnknown
+      );
+      resumeBtn.hidden = !j || remCount <= 0;
+      resumeBtn.disabled = !canResume;
+      resumeBtn.textContent = ui.restoreJournalStale
+        ? 'Refresh Required to Resume'
+        : state.connected
+          ? ('Resume Remaining (' + remCount + ')')
+          : ('Reconnect to Resume (' + remCount + ')');
+    }
+    if (stopBtn) {
+      const hasKnownOriginalMute = Boolean(j && typeof j.originalMuteOutput === 'boolean');
+      const canStop = Boolean(state.connected && dev.settings && !ui.restoreBusy && !ui.restoreRecoveryBusy && !ui.backupBusy && hasKnownOriginalMute);
+      stopBtn.hidden = false;
+      stopBtn.disabled = !canStop;
+      stopBtn.textContent = !hasKnownOriginalMute
+        ? 'Check Mute in Settings'
+        : state.connected ? 'Restore Mute & Stop' : 'Reconnect to Restore Mute';
+      stopBtn.title = !hasKnownOriginalMute
+        ? 'Original Mute Guitar Output state was not recorded; check Settings → Device manually (no automatic mute write will be sent).'
+        : 'Confirm restoring Mute Guitar Output and stop the paused restore.';
+    }
+    const dismissBtn = $('restoreRecoveryDismiss');
+    if (dismissBtn) dismissBtn.disabled = Boolean(ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy);
+    notice.hidden = false;
+  }
+
+  async function refreshRestoreRecoveryBanner({ preserveOnError = false } = {}) {
+    const storage = getRestoreStorage();
+    if (!storage || typeof storage.journalGet !== 'function') {
+      renderRestoreRecoveryBanner();
+      return null;
+    }
+    try {
+      const res = await storage.journalGet({});
+      // R4 P1 + R5 P1: NEVER drop the recovery banner when journalGet returns ok:false or journalInvalid:true,
+      // AND mark the retained snapshot stale so Resume is disabled until a fresh journalGet succeeds!
+      if (!res || !res.ok || res.journalInvalid) {
+        ui.restoreJournalStale = true;
+        ui.restoreJournalError = (res && res.error)
+          || ui.restoreJournalError
+          || 'Could not read or validate restore-journal.json on disk.';
+      } else if (res.journal) {
+        ui.activeRestoreJournal = res.journal;
+        ui.restoreJournalStale = false;
+        if (!preserveOnError) ui.restoreJournalError = '';
+      } else if (!preserveOnError) {
+        ui.activeRestoreJournal = null;
+        ui.restoreJournalStale = false;
+        ui.restoreJournalError = '';
+      } else {
+        ui.restoreJournalStale = true;
+      }
+    } catch (err) {
+      ui.restoreJournalStale = true;
+      ui.restoreJournalError = (err && err.message) || ui.restoreJournalError || 'Could not read restore-journal.json on disk.';
+    }
+    renderRestoreRecoveryBanner();
+    return ui.activeRestoreJournal;
+  }
+
+  if ($('restoreRecoveryResume')) {
+    $('restoreRecoveryResume').addEventListener('click', () => {
+      const j = ui.activeRestoreJournal;
+      if (!j || ui.restoreJournalStale || !state.connected || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
+      void doResumeRestore(j);
+    });
+  }
+
+  if ($('restoreRecoveryStop')) {
+    $('restoreRecoveryStop').addEventListener('click', async () => {
+      const j = ui.activeRestoreJournal;
+      if (!j || typeof j.originalMuteOutput !== 'boolean' || !state.connected || !dev.settings || ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
+      const storage = getRestoreStorage();
+      if (!storage || typeof storage.journalVerify !== 'function') {
+        toast('Cannot verify restore journal identity before restoring Mute.');
+        return;
+      }
+      // P0 (1): Claim exclusive recovery lock AND pin connection generation synchronously BEFORE first await!
+      const pinnedLink = ui.links;
+      ui.restoreRecoveryBusy = true;
+      renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
+      const btn = $('restoreRecoveryStop');
+      btn.disabled = true;
+      btn.textContent = 'Verifying…';
+      try {
+        // P0 (4): Validate active journal identity (backupId + runToken) AND known boolean originalMuteOutput
+        // inside .index.lock BEFORE EVERY Mute OFF attempt AND retry!
+        const ver0 = await storage.journalVerify({ backupId: j.backupId, runToken: j.runToken });
+        if (!state.connected || ui.links !== pinnedLink) {
+          toast('Pedal disconnected or reconnected before restoring Mute; no Mute write was sent.');
+          await refreshRestoreRecoveryBanner();
+          return;
+        }
+        if (!ver0 || !ver0.ok || !ver0.journal || typeof ver0.journal.originalMuteOutput !== 'boolean') {
+          toast((ver0 && ver0.error) || 'Restore journal changed on disk; no Mute write was sent.');
+          await refreshRestoreRecoveryBanner();
+          return;
+        }
+        btn.textContent = 'Restoring Mute…';
+        const wantMute = ver0.journal.originalMuteOutput === true;
+        const res = await setAndConfirmMuteOutput(wantMute, {
+          fromRestore: true,
+          link: pinnedLink,
+          timeoutMs: restoreTiming.muteTimeoutMs !== undefined ? restoreTiming.muteTimeoutMs : 3000,
+          retries: 1,
+          guard: async () => {
+            if (!state.connected || ui.links !== pinnedLink || ui.restoreBusy || ui.backupBusy) {
+              return 'Pedal disconnected, reconnected, or busy before restoring Mute.';
+            }
+            const ver = await storage.journalVerify({ backupId: j.backupId, runToken: j.runToken });
+            if (!state.connected || ui.links !== pinnedLink) {
+              return 'Pedal disconnected or reconnected while verifying restore journal.';
+            }
+            if (!ver || !ver.ok || !ver.journal || typeof ver.journal.originalMuteOutput !== 'boolean') {
+              return (ver && ver.error) || 'Restore journal changed on disk before Mute retry; aborted.';
+            }
+            if ((ver.journal.originalMuteOutput === true) !== wantMute) {
+              return 'Restore journal Mute target changed on disk; aborted.';
+            }
+            return '';
+          },
+        });
+        if (!res.ok || !res.confirmed) {
+          toast((res && res.aborted && res.error) || ('Could not confirm Mute Guitar Output ' + (wantMute ? 'ON' : 'OFF') + ' from the pedal. Check Settings → Device.'));
+          await refreshRestoreRecoveryBanner();
+          return;
+        }
+        if (storage.journalClear) {
+          const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+          // P1 (4) + R4 P1: Surface ALL journal clear errors honestly and keep banner visible even if journalGet fails/invalid!
+          if (!clr || !clr.ok) {
+            const errText = (clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.';
+            ui.activeRestoreJournal = ui.activeRestoreJournal || j;
+            ui.restoreJournalError = errText;
+            toast(errText);
+            await refreshRestoreRecoveryBanner({ preserveOnError: true });
+            return;
+          }
+        }
+        ui.activeRestoreJournal = null;
+        ui.restoreJournalError = '';
+        toast('Mute Guitar Output restored to ' + (wantMute ? 'ON' : 'OFF') + ' and restore stopped.');
+      } catch (err) {
+        toast('Could not restore Mute Guitar Output: ' + (err && err.message ? err.message : err));
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderRestoreRecoveryBanner();
+        renderBackupRecoveryBanner();
+      }
+    });
+  }
+
+  if ($('restoreRecoveryDismiss')) {
+    $('restoreRecoveryDismiss').addEventListener('click', async () => {
+      if (ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) return;
+      const j = ui.activeRestoreJournal;
+      const storage = getRestoreStorage();
+      ui.restoreRecoveryBusy = true;
+      renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
+      try {
+        if (j && storage && storage.journalClear) {
+          const clr = await storage.journalClear({ backupId: j.backupId, runToken: j.runToken }).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+          // P1 (4) + R4 P1: Surface ALL journal clear errors honestly and keep banner visible even if journalGet fails/invalid!
+          if (!clr || !clr.ok) {
+            const errText = (clr && clr.error) || 'Could not clear the restore journal on disk; keeping recovery notice visible.';
+            ui.activeRestoreJournal = ui.activeRestoreJournal || j;
+            ui.restoreJournalError = errText;
+            toast(errText);
+            await refreshRestoreRecoveryBanner({ preserveOnError: true });
+            return;
+          }
+        }
+        ui.activeRestoreJournal = null;
+        ui.restoreJournalError = '';
+      } finally {
+        ui.restoreRecoveryBusy = false;
+        renderRestoreRecoveryBanner();
+        renderBackupRecoveryBanner();
+      }
+    });
+  }
+
+  function restoreBusyReason({ ignoreRecoveryBusy = false } = {}) {
+    if (ui.restoreBusy) return 'A pedal restore is already in progress.';
+    if (!ignoreRecoveryBusy && ui.restoreRecoveryBusy) return 'A restore recovery action is already in progress.';
+    if (ui.backupBusy) return 'A pedal backup is already in progress.';
+    if (ui.presetIOBusy || state.fileBusy) return 'A preset export or import is already in progress.';
+    if (saveRunning || state.saveBusy || ui.presetReorderBusy || ui.scanning || ui.uploading || NanoTransfer.busy || ui.cabIRLoadActive) {
+      return 'Wait for the current pedal operation to finish before restoring.';
+    }
+    if (auditioning() || irAuditioning()) {
+      return 'Stop the active preview / audition before restoring.';
+    }
+    return '';
+  }
+
+  function buildRestorePreflightEnv(opts = {}) {
+    return {
+      isConnected: () => Boolean(state.connected),
+      isBusy: () => Boolean(restoreBusyReason(opts)),
+      busyReason: () => restoreBusyReason(opts),
+      isListReady: () => Boolean(state.protocol.metadataLoaded && NanoLive.positionsKnown() && !ui.presetUnknown && NanoLive.presetToken() !== null),
+      listUnknownReason: () => pedalUnread() || 'The preset list and positions are not known yet. Wait a moment or click Refresh.',
+      isDirty: () => Boolean(isDirtyNow()),
+      getSelectedPreset: () => Number(state.selectedPreset),
+    };
+  }
+
+  function buildFullPedalSnapshotForRestore() {
+    const base = buildPedalSnapshot();
+    const slots = state.presetSlots || {};
+    const fsNum = (v) => (Number.isInteger(v) && v >= 0 && v < 64 ? v + 1 : null);
+    return {
+      ...base,
+      emptyPresets: new Set(state.emptyPresets),
+      presetNames: new Map(state.presetNames),
+      footswitches: ui.slotsLost
+        ? { IA: null, IB: null, IIA: null, IIB: null }
+        : { IA: fsNum(slots.a1), IB: fsNum(slots.b1), IIA: fsNum(slots.a2), IIB: fsNum(slots.b2) },
+    };
+  }
+
+  async function pickBackupForRestoreModal(storage) {
+    const listed = await storage.backupList();
+    if (!listed || !listed.ok) {
+      await modal({ title: 'Restore from Backup', body: (listed && listed.error) || 'Could not list backups.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return null;
+    }
+    const backups = listed.backups || [];
+    if (!backups.length) {
+      await modal({
+        title: 'Restore from Backup',
+        body: 'No pedal backups are stored in Nano Cortex Library/backups/ yet. Use File → Back Up Pedal… or import a .nano-backup.json file in the Library tab first.',
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return null;
+    }
+
+    let pickedId = null;
+    const verifiedFirst = backups.find((b) => !b.manifestInvalid && b.manifest && b.manifest.state !== 'in_progress' && b.manifest.backupSha256 && b.hasBackupFile);
+    if (verifiedFirst) pickedId = verifiedFirst.backupId;
+
+    const listEl = el('div', { class: 'restore-backup-picker', dataset: { fk: 'restore-backup-picker' } });
+    const renderRows = () => {
+      listEl.replaceChildren(...backups.map((bk) => {
+        const m = bk.manifest;
+        const verified = Boolean(!bk.manifestInvalid && m && m.state !== 'in_progress' && m.backupSha256 && bk.hasBackupFile);
+        const counts = m && m.counts ? m.counts : null;
+        const label = counts ? ((counts.ok + counts.partial) + ' used · ' + counts.empty + ' empty') : (bk.hasBackupFile ? 'Unverified' : 'No backup file');
+        const badgeText = bk.manifestInvalid ? 'Invalid manifest'
+          : !verified ? 'Unverified / In Progress'
+            : (m.state === 'complete' ? 'Complete' : m.state);
+        return el('button', {
+          type: 'button',
+          class: 'restore-backup-choice' + (pickedId === bk.backupId ? ' selected' : ''),
+          disabled: !verified,
+          dataset: { fk: 'restore-pick-backup', backupId: bk.backupId },
+          onclick: () => { pickedId = bk.backupId; renderRows(); },
+        },
+        el('div', {},
+          el('strong', { text: bk.backupId }),
+          el('div', { class: 'note', text: label + (m && m.firmware ? ' · FW ' + m.firmware : '') })),
+        el('span', { class: 'lib-badge ' + (verified && m.state === 'complete' ? 'ok' : 'warn'), text: badgeText }));
+      }));
+    };
+    renderRows();
+
+    const choice = await modal({
+      title: 'Choose a Backup to Restore',
+      wide: true,
+      content: el('div', {},
+        el('p', { text: 'Select a verified backup from Nano Cortex Library/backups/ to preview changes before writing anything to the pedal.' }),
+        listEl),
+      buttons: [
+        { id: 'cancel', label: 'Cancel' },
+        { id: 'ok', label: 'Review Restore…', primary: true },
+      ],
+    });
+    return choice === 'ok' && pickedId ? pickedId : null;
+  }
+
+  async function lookupLocalIrsForBackup(backup, storage) {
+    const map = new Map();
+    if (!storage || typeof storage.irFindLocal !== 'function') return map;
+    const seen = new Set();
+    for (const entry of (backup && backup.presets) || []) {
+      const cab = entry && entry.preset && entry.preset.cab;
+      if (!cab || !cab.on || !cab.name) continue;
+      const key = NanoBackupRestore.cabKeyFor(cab);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const md5 = cab.wav && typeof cab.wav.md5 === 'string' ? cab.wav.md5 : null;
+      try {
+        const res = await storage.irFindLocal({ md5, name: cab.name });
+        if (res && res.ok && res.found) {
+          map.set(key, res);
+          if (res.md5) map.set('md5:' + res.md5, res);
+        }
+      } catch { /* ignore */ }
+    }
+    return map;
+  }
+
+  // Minimal renderer-side RIFF/WAVE chunk verification (mirrors src/cloud-ir.js checkWav; disk MD5 + checkWav also run under .index.lock).
+  function validateWavBytesClient(wav) {
+    if (!(wav instanceof Uint8Array) || wav.length < 44 || wav.length > 1024 * 1024) {
+      return { ok: false, error: 'Local IR WAV is empty or exceeds the 1 MB pedal transfer limit.' };
+    }
+    const ascii = (off, len) => String.fromCharCode(...wav.slice(off, off + len));
+    if (ascii(0, 4) !== 'RIFF' || ascii(8, 4) !== 'WAVE') {
+      return { ok: false, error: 'Local IR file is not a valid RIFF/WAVE file.' };
+    }
+    const dv = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    let hasFmt = false, dataBytes = 0;
+    for (let off = 12; off + 8 <= wav.length;) {
+      const id = ascii(off, 4);
+      const size = dv.getUint32(off + 4, true);
+      const body = off + 8;
+      if (body + size > wav.length) return { ok: false, error: 'Local IR WAV chunk “' + id.trim() + '” is truncated.' };
+      if (id === 'fmt ') {
+        if (size < 16) return { ok: false, error: 'Local IR WAV format chunk is too short.' };
+        let fmt = dv.getUint16(body, true);
+        const channels = dv.getUint16(body + 2, true);
+        const sampleRate = dv.getUint32(body + 4, true);
+        const bits = dv.getUint16(body + 14, true);
+        if (fmt === 0xFFFE && size >= 40) fmt = dv.getUint16(body + 24, true);
+        const pcm = fmt === 1, flt = fmt === 3;
+        if (!pcm && !flt) return { ok: false, error: 'Local IR WAV is not PCM or floating-point audio.' };
+        if (pcm ? ![16, 24, 32].includes(bits) : ![32, 64].includes(bits)) return { ok: false, error: 'Local IR WAV bit depth is unsupported.' };
+        if (channels < 1 || channels > 2) return { ok: false, error: 'Local IR WAV must be mono or stereo.' };
+        if (sampleRate < 8000 || sampleRate > 192000) return { ok: false, error: 'Local IR WAV sample rate is outside 8–192 kHz.' };
+        hasFmt = true;
+      } else if (id === 'data') {
+        dataBytes = size;
+      }
+      off = body + size + (size & 1);
+    }
+    if (!hasFmt || !dataBytes) return { ok: false, error: 'Local IR WAV is missing a valid fmt or data chunk.' };
+    return { ok: true };
+  }
+
+  async function uploadVerifiedLocalIrToPedal(cabItem, storage) {
+    if (!cabItem || !cabItem.localIr || !cabItem.localIr.md5 || !storage || typeof storage.irReadVerified !== 'function') {
+      toast('No verified local IR WAV is available for “' + (cabItem ? cabItem.name : '') + '”.');
+      return false;
+    }
+    // P1 (5): Require full pedal pre-flight validation BEFORE reading/confirming/uploading any local IR WAV!
+    const pfPre = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv());
+    if (!pfPre.ok) {
+      await modal({ title: 'Cannot Send Local IR WAV', content: el('div', { dataset: { fk: 'restore-blocked-modal', code: pfPre.code } }, el('p', { text: pfPre.message })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return false;
+    }
+    if (ui.uploading || NanoTransfer.busy || auditioning() || irAuditioning()) {
+      await modal({ title: 'Cannot Send Local IR WAV', body: 'Wait for the current transfer or stop the active preview before sending a local IR WAV.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return false;
+    }
+
+    // Verify WAV chunk structure + matching MD5 + <= 1 MB under .index.lock BEFORE asking to send!
+    const rd = await storage.irReadVerified({ md5: cabItem.localIr.md5, name: cabItem.name });
+    if (!rd || !rd.ok || !rd.wavBase64) {
+      await modal({ title: 'Local IR WAV Refused', body: (rd && rd.error) || 'Local IR WAV failed chunk/MD5 verification.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return false;
+    }
+    const wav = Uint8Array.from(atob(rd.wavBase64), (c) => c.charCodeAt(0));
+    const wavCheck = validateWavBytesClient(wav);
+    if (!wavCheck.ok) {
+      await modal({ title: 'Local IR WAV Refused', body: wavCheck.error, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return false;
+    }
+
+    const info = cabItem.localIr;
+    const confirm = await modal({
+      title: 'Send Local IR WAV to Pedal?',
+      body: 'Send verified local IR WAV “' + (rd.filename || info.filename) + '” (' + (wav.length / 1024).toFixed(1) + ' KB, MD5 ' + rd.md5.slice(0, 12)
+        + '…) to your Nano Cortex IR library? This adds it to “IRs on pedal” so the restore can use it.',
+      buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'send', label: 'Send IR WAV', primary: true }],
+    });
+    if (confirm !== 'send') return false;
+
+    // Re-check pedal pre-flight AFTER user confirmation!
+    const pfPost = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv());
+    if (!pfPost.ok || ui.uploading || NanoTransfer.busy || auditioning() || irAuditioning()) {
+      await modal({ title: 'Cannot Send Local IR WAV', body: (!pfPost.ok && pfPost.message) || 'Pedal state changed while dialog was open; nothing was sent.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return false;
+    }
+
+    ui.uploading = true;
+    ui.lastAction = 'Sending local IR ' + cabItem.name + '…';
+    renderStatus();
+    let reply;
+    try {
+      reply = await NanoTransfer.downloadImpulseResponse({
+        wav,
+        meta: { name: cabItem.name, filename: rd.filename || (cabItem.name + '.wav'), productId: 'local-' + rd.md5 },
+      }, (i, n) => {
+        ui.lastAction = 'Sending local IR ' + cabItem.name + ': ' + i + ' / ' + n;
+        renderStatus();
+      });
+    } finally {
+      ui.uploading = false;
+      ui.lastAction = '';
+      render();
+    }
+    if (!reply || !reply.ok) {
+      toast('The pedal refused local IR “' + cabItem.name + '”.');
+      return false;
+    }
+    state.library.loaded = false;
+    await ensureLibrary();
+    toast('Loaded local IR “' + cabItem.name + '” into the pedal’s IR library.');
+    return true;
+  }
+
+  function openRestoreProgressModal(onCancel) {
+    const statusText = el('p', { class: 'backup-prog-text', dataset: { fk: 'restore-progress-text' }, text: 'Preparing restore…' });
+    const mutePill = el('p', { class: 'backup-mute-pill', dataset: { fk: 'restore-mute-pill' }, text: 'Mute Guitar Output: reading…' });
+    const barFill = el('span', { dataset: { fk: 'restore-progress-bar' } });
+    const countText = el('span', { class: 'upd-pct', dataset: { fk: 'restore-progress-count' }, text: '0 / 0' });
+    const cancelBtn = el('button', {
+      class: 'btn',
+      dataset: { fk: 'restore-cancel-btn' },
+      onclick: () => {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = 'Pausing after current preset…';
+        onCancel();
+      },
+    }, 'Cancel Restore');
+    const bg = el('div', { class: 'modal-bg backup-progress-bg' },
+      el('div', { class: 'modal wide backup-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Restoring Nano Cortex', dataset: { fk: 'restore-progress-modal' } },
+        el('h2', { text: 'Restoring Nano Cortex from Backup' }),
+        mutePill,
+        statusText,
+        el('div', { class: 'upd-progress' }, el('div', { class: 'upd-bar' }, barFill), countText),
+        el('div', { class: 'row' }, cancelBtn)));
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return; }
+      e.stopPropagation();
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(bg);
+    cancelBtn.focus();
+    return {
+      update({ done = 0, total = 0, message = '', muteText = '' } = {}) {
+        if (message) statusText.textContent = message;
+        if (muteText) mutePill.textContent = muteText;
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        barFill.style.width = pct + '%';
+        countText.textContent = total > 0 ? (done + ' / ' + total + ' (' + pct + '%)') : 'Reading…';
+      },
+      close() {
+        document.removeEventListener('keydown', onKey, true);
+        bg.remove();
+      },
+    };
+  }
+
+  async function openRestoreReportModal(result, storage) {
+    const titleMap = {
+      DONE: 'Restore Complete',
+      PARTIAL: 'Restore Finished with Notes',
+      PAUSED_DISCONNECTED: 'Restore Paused (Disconnected)',
+      PAUSED_CANCELLED: 'Restore Paused',
+      FAILED: 'Restore Failed',
+    };
+    const c = result.counts || {};
+    const reportText = NanoBackupRestore.formatRestoreReportText(result);
+    const pills = el('div', { class: 'restore-report-pills' },
+      el('span', { class: 'lib-badge ok', text: 'Verified: ' + (c.verified || 0) }),
+      c.verified_with_warnings ? el('span', { class: 'lib-badge warn', text: 'Verified w/ warnings: ' + c.verified_with_warnings }) : null,
+      c.skipped ? el('span', { class: 'lib-badge subtle', text: 'Skipped: ' + c.skipped }) : null,
+      c.skipped_already_empty ? el('span', { class: 'lib-badge subtle', text: 'Already empty: ' + c.skipped_already_empty }) : null,
+      c.mismatch ? el('span', { class: 'lib-badge warn', text: 'Mismatches: ' + c.mismatch }) : null,
+      c.failed ? el('span', { class: 'lib-badge warn', text: 'Failed: ' + c.failed }) : null);
+
+    const notable = (result.slotOutcomes || []).filter((s) => s.status !== 'verified' && s.status !== 'skipped_already_empty');
+    const detailNodes = notable.map((s) => el('div', { class: 'restore-report-row ' + s.status, dataset: { fk: 'restore-report-slot-' + s.number, status: s.status } },
+      el('div', { class: 'head' },
+        el('span', { text: 'Preset #' + s.number + (s.name ? ' · “' + s.name + '”' : '') }),
+        el('span', { class: 'lib-badge ' + (s.status === 'mismatch' || s.status === 'failed' ? 'warn' : 'subtle'), text: s.status })),
+      s.error ? el('p', { class: 'warn', text: s.error }) : null,
+      s.warnings && s.warnings.length ? el('ul', {}, ...s.warnings.map((w) => el('li', { text: w }))) : null,
+      s.diffs && s.diffs.length ? el('ul', {}, ...s.diffs.map((d) => el('li', { text: d }))) : null));
+
+    const exportBtn = el('button', {
+      type: 'button',
+      class: 'btn small',
+      dataset: { fk: 'restore-export-report-btn' },
+      onclick: async () => {
+        if (!storage || !storage.exportRestoreReport) { toast('Report export requires the desktop app.'); return; }
+        const r = await storage.exportRestoreReport({ backupId: result.backupId, text: reportText });
+        if (!r || r.canceled) return;
+        if (!r.ok) toast(r.error || 'Could not export report.');
+        else toast('Exported restore report to ' + r.name + '.');
+      },
+    }, 'Export Report (.txt)…');
+
+    const body = el('div', { class: 'restore-report', dataset: { fk: 'restore-report-modal', state: result.state } },
+      result.error ? el('p', { class: 'warn', text: result.error }) : null,
+      pills,
+      result.originWarning ? el('p', { class: 'warn', text: result.originWarning }) : null,
+      result.muteRestoreWarning ? el('p', { class: 'warn', text: result.muteRestoreWarning }) : null,
+      result.pauseReason ? el('p', { class: 'warn', text: result.pauseReason }) : null,
+      Array.isArray(result.pendingSlots) && result.pendingSlots.length
+        ? el('p', { class: 'note', text: result.pendingSlots.length + ' preset' + (result.pendingSlots.length === 1 ? '' : 's') + ' remaining in restore-journal.json. Use the recovery banner to Resume Remaining or Restore Mute & Stop.' })
+        : null,
+      detailNodes.length
+        ? el('div', { class: 'restore-report-list' }, ...detailNodes)
+        : el('p', { class: 'note', text: 'All processed presets verified cleanly with zero diffs.' }),
+      el('div', { class: 'lib-insp-actions' }, exportBtn));
+
+    await modal({
+      title: titleMap[result.state] || 'Restore Report',
+      wide: true,
+      content: body,
+      buttons: [{ id: 'ok', label: 'Done', primary: true }],
+    });
+  }
+
+  // Dedicated type-3 save confirmation helper for Phase D restore (P1-7):
+  // Handles BOTH type-4 SavePresetResponse AND type-112 RenamePresetResponse, treating an omitted field 3
+  // on Preset 1 (index 0) as index 0 ONLY when no earlier save on index 0 is unanswered!
+  // NEVER clears state.presetDirty or mutates cached presetNames on ambiguous/unconfirmed replies.
+  async function savePresetForRestore(n, rawName, { link, timeoutMs = 10000, readFreshMetadataListOnly = null } = {}) {
+    const here = () => Boolean(state.connected && ui.links === link);
+    if (!here()) return { ok: false, error: 'Pedal disconnected before save.' };
+    const cleanName = String(rawName || ('Preset ' + n)).trim();
+    const padded = cleanName.length >= 4 ? cleanName : (cleanName + '    ').slice(0, 4);
+    const enc = new TextEncoder();
+    let trimmed = '';
+    for (const ch of padded) {
+      if (enc.encode(trimmed + ch).length > 64) break;
+      trimmed += ch;
+    }
+    const nameBytes = enc.encode(trimmed);
+    const packet = new Uint8Array(12 + nameBytes.length);
+    let idx = 0;
+    packet[idx++] = nameBytes.length + 10;
+    packet[idx++] = 0xC0;
+    packet[idx++] = 0x08;
+    packet[idx++] = 0x01;
+    packet[idx++] = 0x18;
+    packet[idx++] = n - 1;
+    packet[idx++] = 0x2A;
+    packet[idx++] = nameBytes.length;
+    packet.set(nameBytes, idx);
+    idx += nameBytes.length;
+    packet[idx++] = 0x03;
+    packet[idx++] = 0x00;
+    packet[idx++] = 0x00;
+    packet[idx++] = 0x00;
+
+    const wantIndex = n - 1;
+    const earlierMissing = saves.missing.get(wantIndex) || 0;
+    const earlierRenamesMissing = renames.missing.get(wantIndex) || 0;
+    let ambiguousReply = false;
+    const matchesSaveReply = (f, isRenameReply = false) => {
+      if (!f) return false;
+      const hasField3 = Boolean(f[3] && f[3][0]);
+      if (!hasField3 && wantIndex !== 0) {
+        ambiguousReply = true;
+        return false;
+      }
+      if (earlierMissing > 0 || (isRenameReply && earlierRenamesMissing > 0)) {
+        ambiguousReply = true;
+        return false;
+      }
+      // Real pedal omits proto3 default field 3 = 0 for Preset 1!
+      const replyIndex = hasField3 ? fieldValue(f, 3) : 0;
+      return replyIndex === wantIndex;
+    };
+
+    const reply = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (f) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (replyWaiters.get(4) === onReply4) replyWaiters.delete(4);
+        if (replyWaiters.get(MSG.RenamePresetResponse) === onReply112) replyWaiters.delete(MSG.RenamePresetResponse);
+        resolve(f);
+      };
+      const onReply4 = (f) => {
+        if (!matchesSaveReply(f, false)) {
+          if (ambiguousReply) finish(null);
+          return;
+        }
+        // onC305 only decrements saves.missing when f[3] is present; balance omitted field 3 for Preset 1!
+        if (!f[3]) saves.missing.set(wantIndex, Math.max(0, (saves.missing.get(wantIndex) || 0) - 1));
+        finish(f);
+      };
+      const onReply112 = (f) => {
+        if (!matchesSaveReply(f, true)) {
+          if (ambiguousReply) finish(null);
+          return;
+        }
+        // type-112 is mapped to renames in answersTo, so balance saves.missing for this type-3 save!
+        saves.missing.set(wantIndex, Math.max(0, (saves.missing.get(wantIndex) || 0) - 1));
+        finish(f);
+      };
+      let timer = setTimeout(() => finish(null), timeoutMs + EDITS_MS);
+      goingOut.set(packet, () => {
+        replyWaiters.set(4, onReply4);
+        replyWaiters.set(MSG.RenamePresetResponse, onReply112);
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(null), timeoutMs);
+      });
+      writeC304('Restore save preset ' + n, packet).then((sent) => {
+        goingOut.delete(packet);
+        if (!sent) finish(null);
+      });
+    });
+
+    if (!here()) return { ok: false, error: 'Pedal disconnected while saving Preset ' + n + '.' };
+
+    if (reply && fieldValue(reply, 4) !== 1) {
+      return { ok: false, error: 'The pedal refused saving Preset ' + n + '.' };
+    }
+
+    // Ambiguous or unanswered save reply: NEVER clear dirty state! Require fresh metadata list confirmation!
+    if (!reply) {
+      if (typeof readFreshMetadataListOnly === 'function') {
+        const freshList = await readFreshMetadataListOnly({ timeoutMs: Math.min(5000, timeoutMs) });
+        if (freshList && freshList.ok && !freshList.emptySet.has(n) && String(freshList.presetNames.get(n) || '').trim() === trimmed && !isDirtyNow()) {
+          if (ui.demo) demo.store(n);
+          return { ok: true, name: trimmed, confirmedByList: true };
+        }
+      }
+      return {
+        ok: false,
+        ambiguous: ambiguousReply,
+        error: ambiguousReply
+          ? ('Ambiguous save reply for Preset ' + n + ' could not be confirmed by a fresh metadata list; dirty state preserved.')
+          : ('The pedal did not confirm saving Preset ' + n + '; dirty state preserved.'),
+      };
+    }
+
+    // Unambiguous ack confirmed by pedal
+    if (ui.demo) demo.store(n);
+    state.presetDirty = false;
+    // Wait for positionsKnown() and read fresh metadata list (do NOT trust optimistic local presetNames!)
+    if (!NanoLive.positionsKnown()) {
+      await waitUntil(() => !here() || NanoLive.positionsKnown(), Math.min(4000, timeoutMs));
+    }
+    return { ok: true, name: trimmed };
+  }
+
+  async function runRestoreEngine({ validatedBackup, options = {}, resumeJournal = null, storage, skipReportModal = false }) {
+    let format;
+    try { format = await ensurePresetFormat(); } catch (err) {
+      await modal({ title: 'Cannot start restore', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, code: 'format_unavailable', error: err.message };
+    }
+
+    const link = ui.links;
+    const here = () => Boolean(state.connected && ui.links === link);
+    let cancelRequested = false;
+    let unmuteAborted = false;
+    let muteLost = false;
+    let originVerifiedRawSeq = null;
+    let progressModal = null;
+
+    ui.restoreBusy = true;
+    dev.restoreMuteConfirmedOn = false;
+    ui.lastAction = 'Restoring pedal from backup…';
+    activeRestoreUnmuteAbort = () => { unmuteAborted = true; cancelRequested = true; dev.restoreMuteConfirmedOn = false; };
+    activeRestoreMuteLost = (rawVal) => {
+      muteLost = true;
+      dev.restoreMuteConfirmedOn = false;
+      log('SAFETY: Live Mute Guitar Output dropped to ' + rawVal + ' during restore; aborting further writes/switches.');
+    };
+    render();
+    if (dev.redraw) dev.redraw();
+
+    const readFreshMetadataListOnly = async ({ timeoutMs = 10000 } = {}) => {
+      if (!here()) return { ok: false, error: 'Pedal disconnected.' };
+      state.protocol.metadataLoaded = false;
+      state.protocol.feSyncComplete = false;
+      state.stateMode = 'metadata';
+      state.feBytes = [];
+      const sent = await writeC304('FE metadata request (restore)', bytesFromHex('06 C0 08 03 01 00 00 00'));
+      if (!sent || !here()) {
+        state.stateMode = 'idle';
+        return { ok: false, error: 'Could not request metadata list from the pedal.' };
+      }
+      const gotList = await waitUntil(
+        () => !here() || (state.protocol.metadataLoaded && state.protocol.feSyncComplete && state.stateMode !== 'metadata' && NanoLive.positionsKnown()),
+        timeoutMs
+      );
+      if (!gotList || !here() || !state.protocol.metadataLoaded) {
+        state.stateMode = 'idle';
+        return { ok: false, error: 'Timed out reading the 64-preset list from the pedal.' };
+      }
+      return { ok: true, emptySet: new Set(state.emptyPresets), presetNames: new Map(state.presetNames) };
+    };
+
+    const isLiveMuteOn = () => Boolean(!muteLost && dev.restoreMuteConfirmedOn && dev.reportedMuteOutputRaw === 1);
+
+    const restoreUnsaved = unsavedLatch({ reports: false });
+    const checkSwitchSafety = (extraGuard) => {
+      if (!here()) return { ok: false, code: 'disconnected', error: 'Pedal disconnected.' };
+      if (unmuteAborted) return { ok: false, code: 'unmute_aborted', error: 'Restore aborted due to Settings unmute attempt.' };
+      if (cancelRequested) return { ok: false, code: 'cancelled', error: 'Restore cancelled before preset switch.' };
+      if (!isLiveMuteOn()) return { ok: false, code: 'mute_lost', error: 'Mute Guitar Output ON is no longer confirmed; refusing preset switch.' };
+      if (restoreUnsaved()) return { ok: false, code: 'dirty', error: 'Unsaved edits are present; refusing preset switch to avoid clearing edits.' };
+      if (typeof extraGuard === 'function') {
+        const why = extraGuard();
+        if (why) return { ok: false, code: why, error: 'Preset switch blocked (' + why + ').' };
+      }
+      return { ok: true };
+    };
+
+    const restoreEnv = {
+      ...buildRestorePreflightEnv(),
+      isDirty: restoreUnsaved,
+      isBusy: () => false,   // already claimed ui.restoreBusy above
+      isStillConnected: () => here(),
+      isPresetEmpty: (n) => presetEmpty(n),
+      getPresetName: (n) => presetName(n),
+      getPresetNames: () => new Map(state.presetNames),
+      getListToken: () => NanoLive.placed,
+      isListStillValid: (tok) => here() && NanoLive.positionsKnown() && NanoLive.placed === tok,
+      getCaptureSlotName: (s) => String(state.captureNames.get(s) || '').trim(),
+      getFootswitchPreset: (slotKey) => {
+        const idx = state.presetSlots && state.presetSlots[slotKey];
+        return Number.isInteger(idx) && idx >= 0 && idx < 64 ? idx + 1 : null;
+      },
+      fwAtLeast23: () => fwAtLeast23(),
+      buildPedalSnapshot: () => buildFullPedalSnapshotForRestore(),
+      stopAudition: () => stopAnyAudition('restoring a backup'),
+      markMuteConfirmedOn: (on) => {
+        if (on && dev.reportedMuteOutputRaw === 1) {
+          muteLost = false;
+          dev.restoreMuteConfirmedOn = true;
+        } else {
+          dev.restoreMuteConfirmedOn = false;
+        }
+      },
+      isMuteConfirmedOn: () => isLiveMuteOn(),
+      journal: {
+        write: (arg) => storage.journalWrite(arg),
+        clear: (arg) => storage.journalClear(arg),
+      },
+      readFreshMuteOutput: (opts) => readFreshMuteOutput(opts),
+      setAndConfirmMuteOutput: (want, opts) => setAndConfirmMuteOutput(want, { ...(opts || {}), fromRestore: true }),
+      async readFreshListAndLibrary({ timeoutMs = 10000 } = {}) {
+        const listRes = await readFreshMetadataListOnly({ timeoutMs });
+        if (!listRes.ok) return listRes;
+        state.library.loaded = false;
+        requestLibraryContent();
+        const gotLib = await waitUntil(() => !here() || state.library.loaded, timeoutMs);
+        if (!gotLib || !here() || !state.library.loaded) {
+          return { ok: false, error: 'Timed out reading the pedal library.' };
+        }
+        return {
+          ok: true,
+          presetCount: 64,
+          emptySet: listRes.emptySet,
+          presetNames: listRes.presetNames,
+        };
+      },
+      async loadAndSettlePreset(n, { timeoutMs = 5000, retries = 1, canSwitch = null } = {}) {
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          // P0 (2): Guard EVERY attempt and retry on live confirmed Mute ON + !dirty + !cancelled!
+          const sg = checkSwitchSafety(canSwitch);
+          if (!sg.ok) return { ok: false, aborted: true, code: sg.code, error: sg.error };
+          if (ui.demo && demo.hooks.failRestoreLoad && (demo.hooks.failRestoreLoad === n || (Array.isArray(demo.hooks.failRestoreLoad) && demo.hooks.failRestoreLoad.includes(n)))) {
+            if (ui.demo && typeof demo.hooks.onFailRestoreLoadAttempt === 'function') {
+              try { demo.hooks.onFailRestoreLoadAttempt(attempt, n); } catch { /* ignore */ }
+            }
+            continue;
+          }
+          const change = await changePreset(n, timeoutMs);
+          if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
+          if (change.refused) return { ok: false, refused: true, dirty: change.dirty, error: change.refused };
+          if (change.dirty) return { ok: false, dirty: true, error: change.unconfirmed ? 'The pedal did not confirm switching to preset ' + n + '.' : 'The pedal reported unsaved edits while switching to preset ' + n + '.' };
+          if (ui.demo) {
+            demo.load(n);
+            NanoLive.presetKnown();
+            await new Promise((r) => setTimeout(r, restoreTiming.demoStepDelayMs !== undefined ? restoreTiming.demoStepDelayMs : 25));
+            if (!here()) return { ok: false, aborted: true, code: 'disconnected', error: 'Pedal disconnected.' };
+            return { ok: Number(state.selectedPreset) === n };
+          }
+          if (change.ok && Number(state.selectedPreset) === n && NanoLive.presetSettled()) return { ok: true };
+        }
+        return { ok: false, error: 'Preset ' + n + ' did not respond in time.' };
+      },
+      // P0 (3) + R3 P0 (2): Fresh unanimous origin verification across ALL observed raw state replies
+      // with monotonic eviction detection so >64 replies NEVER silently drop a conflict!
+      async verifyFreshOriginState(originPreset, { timeoutMs = 5000 } = {}) {
+        const sg = checkSwitchSafety();
+        if (!sg.ok) return { ok: false, reason: sg.code };
+        const freshList = await readFreshMetadataListOnly({ timeoutMs });
+        if (!freshList.ok || !here()) return { ok: false, reason: 'list_unconfirmed' };
+        if (freshList.emptySet.has(originPreset)) return { ok: false, empty: true, reason: 'origin_empty' };
+
+        // Wait until any earlier in-flight state read settles before requesting a FRESH state read
+        // so a prior stateReads++ advance can NEVER satisfy origin confirmation (pro/live-sync.js:366-371)!
+        await waitUntil(() => !here() || state.stateMode === 'idle', Math.min(2000, timeoutMs));
+        if (!here() || state.stateMode !== 'idle') return { ok: false, reason: 'state_busy' };
+
+        const readStartedAt = Date.now();
+        const beforeReads = NanoLive.stateReads;
+        const beforeRawSeq = lastRawStateSeq;
+        const okState = await NanoLive.readCurrentState(Math.min(4000, timeoutMs));
+        if (!okState || !here() || NanoLive.stateReads <= beforeReads) {
+          return { ok: false, reason: 'state_unconfirmed' };
+        }
+        // Check actual raw state reply history (with eviction detection!) whenever real pedal OR any raw state
+        // replies were parsed during the wait window!
+        const checkRawWindow = (requireAtLeastOne) => {
+          if (evictedRawStateMaxSeq > beforeRawSeq) {
+            return { ok: false, reason: 'origin_conflict_evicted' };
+          }
+          const expectedCount = lastRawStateSeq - beforeRawSeq;
+          const observed = rawStateReplies.filter((r) => r.seq > beforeRawSeq);
+          if (observed.length !== expectedCount) {
+            return { ok: false, reason: 'origin_conflict_evicted' };
+          }
+          if (expectedCount === 0) {
+            return requireAtLeastOne ? { ok: false, reason: 'origin_changed' } : { ok: true };
+          }
+          const unanimous = observed.every((r) => r.at >= readStartedAt && r.preset === originPreset);
+          return { ok: unanimous, reason: unanimous ? '' : 'origin_conflict' };
+        };
+        if (ui.demo) {
+          if (demo.hooks && demo.hooks.originVerifyPresetMismatch) {
+            return { ok: false, reason: 'origin_changed' };
+          }
+          if (demo.hooks && typeof demo.hooks.onOriginVerifyRawInject === 'function') {
+            try { demo.hooks.onOriginVerifyRawInject(originPreset); } catch { /* ignore */ }
+          }
+          const rawCheck = checkRawWindow(false);
+          if (!rawCheck.ok) return rawCheck;
+          if (demo.hooks && Array.isArray(demo.hooks.originRawReplies)) {
+            const observed = demo.hooks.originRawReplies;
+            if (!observed.length || !observed.every((p) => p === originPreset)) {
+              return { ok: false, reason: 'origin_conflict' };
+            }
+          }
+          const ok = Number(state.selectedPreset) === originPreset && !restoreUnsaved() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted;
+          if (ok) originVerifiedRawSeq = lastRawStateSeq;
+          return { ok, reason: ok ? '' : 'origin_changed' };
+        }
+        const rawCheck = checkRawWindow(true);
+        const ok = Boolean(rawCheck.ok && Number(state.selectedPreset) === originPreset && NanoLive.presetSettled() && !restoreUnsaved() && !state.emptyPresets.has(originPreset) && isLiveMuteOn() && !cancelRequested && !unmuteAborted);
+        if (ok) originVerifiedRawSeq = lastRawStateSeq;
+        return { ok, reason: ok ? '' : (rawCheck.reason || 'origin_changed') };
+      },
+      checkOriginStillUnanimous(originPreset) {
+        if (!here()) return 'Pedal disconnected before restoring Mute OFF.';
+        if (cancelRequested || unmuteAborted) return 'Restore cancelled before restoring Mute OFF.';
+        if (restoreUnsaved()) return 'Unsaved edits appeared before restoring Mute OFF.';
+        if (Number(state.selectedPreset) !== originPreset || state.emptyPresets.has(originPreset)) {
+          return 'Origin preset changed or became empty before restoring Mute OFF.';
+        }
+        if (!ui.demo && !NanoLive.presetSettled()) {
+          return 'Pedal preset state is not settled before restoring Mute OFF.';
+        }
+        if (originVerifiedRawSeq !== null) {
+          if (evictedRawStateMaxSeq > originVerifiedRawSeq) {
+            return 'Raw preset state reply buffer overflowed (evicted replies) before restoring Mute OFF.';
+          }
+          const expectedCount = lastRawStateSeq - originVerifiedRawSeq;
+          const subsequent = rawStateReplies.filter((r) => r.seq > originVerifiedRawSeq);
+          if (subsequent.length !== expectedCount) {
+            return 'Raw preset state reply buffer evicted replies before restoring Mute OFF.';
+          }
+          if (subsequent.some((r) => r.preset !== originPreset)) {
+            return 'Conflicting raw preset state reply arrived before restoring Mute OFF.';
+          }
+        }
+        if (ui.demo && demo.hooks && demo.hooks.originConflictBeforeUnmute) {
+          return 'Conflicting raw preset state reply arrived before restoring Mute OFF.';
+        }
+        return '';
+      },
+      async confirmPresetSettled(n) {
+        const vr = await restoreEnv.verifyFreshOriginState(n);
+        return Boolean(vr && vr.ok);
+      },
+      async deleteAndVerifyEmptyPreset(n, { timeoutMs = 10000 } = {}) {
+        const sg = checkSwitchSafety();
+        if (!sg.ok) return { ok: false, verifiedEmpty: false, aborted: true, error: sg.error };
+        const okDel = await deletePresetOnPedal(n);
+        if (!here()) return { ok: false, verifiedEmpty: false, error: 'Pedal disconnected while deleting Preset ' + n + '.' };
+        if (!okDel) return { ok: false, verifiedEmpty: false, error: 'The pedal did not confirm deleting Preset ' + n + '.' };
+        if (ui.demo) demo.erase(n);
+        // Re-read fresh metadata list and verify authoritative emptyPresetEntry!
+        const freshList = await readFreshMetadataListOnly({ timeoutMs });
+        if (!freshList.ok) return { ok: false, verifiedEmpty: false, error: freshList.error };
+        const verifiedEmpty = freshList.emptySet.has(n);
+        return {
+          ok: verifiedEmpty,
+          verifiedEmpty,
+          error: verifiedEmpty ? null : ('Preset ' + n + ' was not reported empty in fresh metadata list after delete.'),
+        };
+      },
+      async applyPresetPlan({ slotNum, plan, options: applyOpts }) {
+        if (!here() || Number(state.selectedPreset) !== slotNum) {
+          return { ok: false, aborted: here() ? 'preset-switched' : 'disconnected', message: 'Preset target changed before applying.' };
+        }
+        if (!isLiveMuteOn()) return { ok: false, aborted: 'mute-lost', message: 'Mute Guitar Output ON was lost before applying preset.' };
+        if (cancelRequested || unmuteAborted) return { ok: false, aborted: 'cancelled', message: 'Restore cancelled before applying preset.' };
+        const sound = currentSound();
+        // P0 (2): Pass live extraLock directly into buildImportEnv (NO object spread!) so EVERY method's
+        // internal env.isLocked() closure dynamically observes mid-step Mute loss or cancel!
+        const restoreApplyEnv = buildImportEnv(link, sound, {
+          extraLock: () => (!isLiveMuteOn() ? 'mute-lost' : (cancelRequested || unmuteAborted ? 'cancelled' : '')),
+          skipReadBack: true,
+        });
+        return NanoPresetIO.applyImportPlan({ plan, options: applyOpts, env: restoreApplyEnv });
+      },
+      savePresetSlot: (n, name, opts) => savePresetForRestore(n, name, {
+        link,
+        timeoutMs: (opts && opts.timeoutMs) || 10000,
+        readFreshMetadataListOnly,
+      }),
+      async reloadAndReadBackPreset(n, { timeoutMs = 5000, expectCabTone = false, expectOnFxSlots = [], readExpression = false, canSwitch = null } = {}) {
+        // P0 (1) & P0 (2): Guard reload BEFORE AND AFTER awaiting metadata, immediately before selectPreset!
+        const sg = checkSwitchSafety(canSwitch);
+        if (!sg.ok) return { ok: false, aborted: true, code: sg.code, actual: null, error: sg.error };
+        // P1 (7): Read fresh metadata list from pedal so preset name verification NEVER uses optimistic cached presetNames!
+        const freshList = await readFreshMetadataListOnly({ timeoutMs });
+        if (!freshList.ok || !here()) {
+          return { ok: false, actual: null, error: (freshList && freshList.error) || ('Could not read fresh metadata list for Preset ' + n + '.') };
+        }
+        const freshName = freshList.emptySet.has(n) ? '' : String(freshList.presetNames.get(n) || '');
+
+        // P0 (1): Re-check confirmed Mute ON + !dirty + !cancelled IMMEDIATELY before switching (after metadata await)!
+        const sgBeforeSwitch = checkSwitchSafety(canSwitch);
+        if (!sgBeforeSwitch.ok) {
+          return { ok: false, aborted: true, code: sgBeforeSwitch.code, actual: null, error: sgBeforeSwitch.error };
+        }
+
+        const readStartedAt = Date.now();
+        const beforeReads = NanoLive.stateReads;
+        const beforeRawSeq = lastRawStateSeq;
+        if (!ui.demo) cabTone.forget();
+
+        const change = await changePreset(n, timeoutMs);
+        if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
+        if (change.refused) return { ok: false, refused: true, dirty: change.dirty, actual: null, error: change.refused };
+        if (change.dirty) return { ok: false, unconfirmed: true, dirty: true, actual: null, error: 'The pedal did not confirm a clean reload of Preset ' + n + '.' };
+        if (ui.demo) {
+          demo.load(n);
+          NanoLive.presetKnown();
+          if (readExpression) {
+            state.exp.loaded = false;
+            state.exp.freshAt = 0;
+            requestExpAssignments();
+            await waitUntil(() => !here() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === n), 2000);
+          }
+          await new Promise((r) => setTimeout(r, restoreTiming.demoStepDelayMs !== undefined ? restoreTiming.demoStepDelayMs : 25));
+          if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
+        } else {
+          if (!change.ok || !here() || Number(state.selectedPreset) !== n || NanoLive.stateReads <= beforeReads) {
+            return { ok: false, actual: null, error: 'Could not read back Preset ' + n + ' after saving.' };
+          }
+          if (expectCabTone && cabTone.freshAt < readStartedAt) {
+            requestCabIRParamRefresh();
+            await waitUntil(() => !here() || (cabTone.freshAt >= readStartedAt && cabTone.allKnown()), 2000);
+          }
+          if (expectOnFxSlots.length) {
+            await waitUntil(() => !here() || expectOnFxSlots.every((s) => {
+              const b = state.blocks[s];
+              const fresh = freshWireParamsForBlock(b, readStartedAt);
+              return fresh !== null && fresh.length >= (b.params ? b.params.length : 0);
+            }), 3000);
+          }
+          if (readExpression) {
+            state.exp.loaded = false;
+            state.exp.freshAt = 0;
+            requestExpAssignments();
+            await waitUntil(() => !here() || (state.exp.freshAt >= readStartedAt && state.exp.loaded && state.exp.preset === n), 2500);
+          }
+        }
+        if (!here()) return { ok: false, actual: null, error: 'Pedal disconnected.' };
+        const actual = snapshotActualForReadBack({ readStartedAt, beforeRawSeq });
+        actual.name = freshName;
+        // Demo test hooks for deterministic mismatch / retry / cab-relink testing
+        if (ui.demo && demo.hooks) {
+          if (demo.hooks.restoreMismatchOnce && demo.hooks.restoreMismatchOnce.slot === n) {
+            const h = demo.hooks.restoreMismatchOnce;
+            demo.hooks.restoreMismatchOnce = null;
+            if (h.field === 'amp.gain') actual.amp.gain = (actual.amp.gain + (h.delta || 10)) % 256;
+          }
+          if (demo.hooks.restoreMismatchAlways && demo.hooks.restoreMismatchAlways.slot === n) {
+            const h = demo.hooks.restoreMismatchAlways;
+            if (h.field === 'amp.gain') actual.amp.gain = (actual.amp.gain + (h.delta || 12)) % 256;
+          }
+        }
+        return { ok: true, actual };
+      },
+      async assignFootswitchQuiet(slotKey, presetIndex) {
+        const sg = checkSwitchSafety();
+        if (!sg.ok) return { ok: false, aborted: true, code: sg.code, error: sg.error };
+        const f = await writeAndAwait('Restore footswitch ' + slotKey, footswitchFrame(slotKey, presetIndex), MSG.SetPresetSlotsResponse, REORDER_TIMEOUTS.assign);
+        if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+          return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Footswitch restore aborted.' };
+        }
+        if (fieldValue(f, 4) !== 1) return { ok: false, error: 'Pedal did not confirm footswitch assignment.' };
+        state.presetSlots = { ...state.presetSlots, [slotKey]: presetIndex };
+        return { ok: true };
+      },
+      async restoreCaptureSlot(cs) {
+        const sg = checkSwitchSafety();
+        if (!sg.ok) return { ok: false, aborted: true, code: sg.code, error: sg.error };
+        const all = [
+          ...(state.library.factory || []).map((x) => ({ ...x, kind: 'factory' })),
+          ...(state.library.user || []).map((x) => ({ ...x, kind: 'user' })),
+        ];
+        const hit = (cs.hash && all.find((x) => String(x.hash || '').toLowerCase() === cs.hash))
+          || all.find((x) => sameName(x.name, cs.name));
+        if (!hit) return { ok: false, error: 'Capture “' + cs.name + '” is not in the pedal library.' };
+        const slot = await loadFromLibrary('capture', hit, cs.slot);
+        if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+          return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Capture slot restore aborted due to mute loss, cancel, or disconnect.' };
+        }
+        if (!slot) return { ok: false, error: 'Could not load capture “' + cs.name + '” into slot ' + cs.slot + '.' };
+        if (ui.demo) state.captureNames.set(cs.slot, hit.name);
+        const listAfterCap = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+        if (!listAfterCap || !listAfterCap.ok) {
+          return { ok: false, error: (listAfterCap && listAfterCap.error) || ('Could not confirm capture slot ' + cs.slot + ' metadata after load.') };
+        }
+        const capMatches = sameName(state.captureNames.get(cs.slot), hit.name);
+        return { ok: capMatches, error: capMatches ? null : ('Capture slot ' + cs.slot + ' did not confirm “' + hit.name + '”.') };
+      },
+      async restoreCabSlot(bs) {
+        const sg = checkSwitchSafety();
+        if (!sg.ok) return { ok: false, aborted: true, code: sg.code, error: sg.error };
+        let verifiedListOk = false;
+        const curName = String(state.irNames.get(bs.slot) || '').trim();
+        if (!sameName(curName, bs.name)) {
+          const all = [
+            ...(state.library.irFactory || []).map((x) => ({ ...x, kind: 'irFactory' })),
+            ...(state.library.irUser || []).map((x) => ({ ...x, kind: 'irUser' })),
+          ];
+          const hit = all.find((x) => sameName(x.name, bs.name));
+          if (!hit) return { ok: false, error: 'Cab / IR “' + bs.name + '” is not in the pedal library.' };
+          const slot = await loadFromLibrary('cab', hit, bs.slot);
+          if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+            return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab slot restore aborted due to mute loss, cancel, or disconnect.' };
+          }
+          if (!slot) return { ok: false, error: 'Could not load cab “' + bs.name + '” into slot ' + bs.slot + '.' };
+          if (ui.demo) state.irNames.set(bs.slot, hit.name);
+          const listAfterLoad = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+          if (!listAfterLoad || !listAfterLoad.ok) {
+            return { ok: false, error: (listAfterLoad && listAfterLoad.error) || ('Could not confirm cab slot ' + bs.slot + ' metadata after load; skipped mic write.') };
+          }
+          verifiedListOk = true;
+        }
+        if (bs.source === 'factory' && bs.mic && Number.isInteger(bs.position)) {
+          // R3 P1 (5): Require fresh metadata confirmation AND exact expected cab name in slot BEFORE any persistent mic write!
+          if (!verifiedListOk) {
+            const freshMeta = await readFreshMetadataListOnly({ timeoutMs: 8000 });
+            if (!freshMeta || !freshMeta.ok) {
+              return { ok: false, error: (freshMeta && freshMeta.error) || ('Could not confirm cab slot ' + bs.slot + ' metadata before persistent mic write.') };
+            }
+          }
+          const confirmedCabName = String(state.irNames.get(bs.slot) || '').trim();
+          if (!sameName(confirmedCabName, bs.name)) {
+            return { ok: false, error: 'Cab slot ' + bs.slot + ' holds “' + (confirmedCabName || 'none') + '” instead of “' + bs.name + '”; aborted persistent mic write.' };
+          }
+          // P1 (5): Check live mute + return/confirmation on BOTH cab slot select AND mic/position write!
+          const sgMic = checkSwitchSafety();
+          if (!sgMic.ok) return { ok: false, aborted: true, code: sgMic.code, error: sgMic.error };
+          const selOk = await runTrackedWrite(() => selectCabIRSlot(bs.slot));
+          if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+            return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab mic restore aborted due to mute loss, cancel, or disconnect.' };
+          }
+          if (!selOk) return { ok: false, error: 'Failed to select cab slot ' + bs.slot + ' before writing microphone settings.' };
+          if (ui.demo) demo.pickIR(bs.slot);
+          if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+            return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab mic restore aborted before mic write.' };
+          }
+          const activeSlotName = String((activeIRSlot() && state.irNames.get(activeIRSlot())) || state.currentIR.shortName || '').trim();
+          if (!sameName(activeSlotName, bs.name)) {
+            return { ok: false, error: 'Active cab after slot select is “' + (activeSlotName || 'none') + '” instead of “' + bs.name + '”; aborted persistent mic write.' };
+          }
+          const micOk = await runTrackedWrite(() => setCabIRMicPosition(bs.mic, bs.position));
+          if (!here() || !isLiveMuteOn() || cancelRequested || unmuteAborted) {
+            return { ok: false, aborted: true, code: !here() ? 'disconnected' : !isLiveMuteOn() ? 'mute_lost' : 'cancelled', error: 'Cab mic restore aborted due to mute loss, cancel, or disconnect.' };
+          }
+          if (!micOk) return { ok: false, error: 'Failed to write mic “' + bs.mic + '” position ' + bs.position + ' to cab slot ' + bs.slot + '.' };
+        }
+        const cabMatches = sameName(state.irNames.get(bs.slot), bs.name);
+        return { ok: cabMatches, error: cabMatches ? null : ('Cab slot ' + bs.slot + ' did not confirm “' + bs.name + '”.') };
+      },
+    };
+
+    let result;
+    try {
+      progressModal = openRestoreProgressModal(() => { cancelRequested = true; });
+      result = await NanoBackupRestore.runRestore({
+        validatedBackup,
+        env: restoreEnv,
+        presetIO: NanoPresetIO,
+        effects: format.effects,
+        options,
+        resumeJournal,
+        timing: restoreTiming,
+        isCancelRequested: () => cancelRequested,
+        isUnmuteAborted: () => unmuteAborted,
+        onState(st) {
+          if (!progressModal) return;
+          if (st === NanoBackupRestore.RESTORE_STATES.PRECHECK) {
+            progressModal.update({ message: 'Reading pedal list and confirming Mute Guitar Output…', muteText: 'Mute Guitar Output: reading…' });
+          } else if (st === NanoBackupRestore.RESTORE_STATES.MUTE_OUTPUT) {
+            progressModal.update({ message: 'Confirming Mute Guitar Output ON…', muteText: 'Mute Guitar Output: confirming ON…' });
+          } else if (st === NanoBackupRestore.RESTORE_STATES.RESTORE_SLOTS) {
+            progressModal.update({ muteText: 'Mute Guitar Output: ON (confirmed)' });
+          } else if (st === NanoBackupRestore.RESTORE_STATES.RESTORE_PRESETS) {
+            progressModal.update({ muteText: 'Mute Guitar Output: ON (confirmed)' });
+          } else if (st === NanoBackupRestore.RESTORE_STATES.RESTORE_ORIGIN_AND_MUTE) {
+            progressModal.update({ muteText: 'Mute Guitar Output: verifying origin & restoring…' });
+          }
+        },
+        onProgress(p) {
+          if (p.message) { ui.lastAction = p.message; renderStatus(); }
+          if (progressModal) progressModal.update({ done: p.done, total: p.total, message: p.message });
+        },
+      });
+    } finally {
+      if (progressModal) { progressModal.close(); progressModal = null; }
+      activeRestoreUnmuteAbort = null;
+      activeRestoreMuteLost = null;
+      dev.restoreMuteConfirmedOn = false;
+      ui.restoreBusy = false;
+      ui.lastAction = '';
+      render();
+      if (dev.redraw) dev.redraw();
+      await refreshRestoreRecoveryBanner();
+    }
+
+    log('Pedal restore finished (' + result.state + ') for backups/' + (result.backupId || '?'));
+    if (!skipReportModal) {
+      await openRestoreReportModal(result, storage);
+    }
+    return result;
+  }
+
+  async function doResumeRestore(journal, { skipReportModal = false } = {}) {
+    if (!window.NanoBackupRestore || !window.NanoPresetFormat || !window.NanoPresetIO) return { ok: false, error: 'Restore support is not loaded.' };
+    if (ui.restoreBusy || ui.restoreRecoveryBusy || ui.backupBusy) {
+      return { ok: false, code: 'busy', error: 'A restore or recovery action is already in progress.', blocked: true };
+    }
+    const storage = getRestoreStorage();
+    if (!storage) return { ok: false, error: 'Restore storage requires the desktop app.' };
+    const j = journal || ui.activeRestoreJournal;
+    if (!j || !j.backupId) return { ok: false, error: 'No paused restore journal found.' };
+
+    // P0 (1): Claim exclusive recovery lock AND pin connection generation synchronously BEFORE first await!
+    const pinnedLink = ui.links;
+    ui.restoreRecoveryBusy = true;
+    renderRestoreRecoveryBanner();
+    renderBackupRecoveryBanner();
+    try {
+      // R5 P1: ALWAYS read a FRESH matching journal from disk before resuming so a stale pre-resume
+      // snapshot after a failed refresh can NEVER replay completed slots or overwrite newer progress!
+      if (typeof storage.journalGet !== 'function') {
+        return { ok: false, code: 'journal_stale', error: 'Cannot read fresh restore journal before resuming.', blocked: true };
+      }
+      const freshJRes = await storage.journalGet({}).catch((err) => ({ ok: false, error: (err && err.message) || String(err) }));
+      if (!state.connected || ui.links !== pinnedLink) {
+        return { ok: false, code: 'disconnected', error: 'Pedal disconnected or reconnected while reading restore journal.', blocked: true };
+      }
+      if (!freshJRes || !freshJRes.ok || freshJRes.journalInvalid || !freshJRes.journal) {
+        const errMsg = (freshJRes && freshJRes.error) || 'Could not read a fresh restore journal from disk; refusing to resume from a stale snapshot.';
+        ui.restoreJournalStale = true;
+        ui.restoreJournalError = errMsg;
+        renderRestoreRecoveryBanner();
+        return { ok: false, code: 'journal_stale', error: errMsg, blocked: true };
+      }
+      const freshJ = freshJRes.journal;
+      if (freshJ.backupId !== j.backupId || (j.runToken && freshJ.runToken !== j.runToken)) {
+        ui.activeRestoreJournal = freshJ;
+        ui.restoreJournalStale = false;
+        ui.restoreJournalError = '';
+        renderRestoreRecoveryBanner();
+        return { ok: false, code: 'journal_stale', error: 'Restore journal changed on disk; review the updated recovery banner before resuming.', blocked: true };
+      }
+      ui.activeRestoreJournal = freshJ;
+      ui.restoreJournalStale = false;
+      ui.restoreJournalError = '';
+
+      const pf = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv({ ignoreRecoveryBusy: true }));
+      if (!pf.ok) {
+        await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: pf.message })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, code: pf.code, error: pf.message, blocked: true };
+      }
+
+      let format;
+      try { format = await ensurePresetFormat(); } catch (err) {
+        await modal({ title: 'Cannot resume restore', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, error: err.message };
+      }
+
+      const got = await storage.backupGet({ backupId: freshJ.backupId });
+      if (!state.connected || ui.links !== pinnedLink) {
+        return { ok: false, code: 'disconnected', error: 'Pedal disconnected or reconnected while preparing resume.', blocked: true };
+      }
+      const validated = got && got.ok
+        ? NanoBackupRestore.validateBackupForRestore({ ...got, checker: format.checker })
+        : { ok: false, code: 'backup_load_failed', error: (got && got.error) || 'Could not load backup.' };
+      if (!validated.ok) {
+        await modal({ title: 'Cannot resume restore', content: el('div', { dataset: { fk: 'restore-blocked-modal' } }, el('p', { text: validated.error })), buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+        return { ok: false, code: validated.code, error: validated.error, blocked: true };
+      }
+
+      let res = await runRestoreEngine({ validatedBackup: validated, resumeJournal: freshJ, storage, skipReportModal });
+      if (res && res.code === 'unexpected_pedal_change' && Array.isArray(res.changedSlots) && res.changedSlots.length) {
+        const choice = await modal({
+          title: 'Pedal Changed While Restore Was Paused',
+          wide: true,
+          content: el('div', { dataset: { fk: 'restore-unexpected-change-modal' } },
+            el('p', { text: 'The following remaining preset slots changed on the pedal since restore paused:' }),
+            el('ul', { class: 'preset-io-list warn' },
+              ...res.changedSlots.map((c) => el('li', { text: 'Preset ' + c.slot + ': was ' + c.expected + ', now ' + c.actual }))),
+            el('p', { class: 'note', text: 'Continue overwriting these slots from the backup, or cancel?' })),
+          buttons: [{ id: 'cancel', label: 'Cancel' }, { id: 'ok', label: 'Resume Anyway', primary: true }],
+        });
+        if (choice === 'ok' && state.connected && ui.links === pinnedLink) {
+          res = await runRestoreEngine({
+            validatedBackup: validated,
+            options: { allowUnexpectedChanges: true },
+            resumeJournal: freshJ,
+            storage,
+            skipReportModal,
+          });
+        }
+      }
+      return res;
+    } finally {
+      ui.restoreRecoveryBusy = false;
+      renderRestoreRecoveryBanner();
+      renderBackupRecoveryBanner();
+    }
+  }
+
+  async function doRestoreFromBackup(backupIdArg = null, { skipReportModal = false } = {}) {
+    if (!window.NanoBackupRestore || !window.NanoPresetFormat || !window.NanoPresetIO) {
+      toast('Restore support is not loaded.');
+      return { ok: false, error: 'Restore support is not loaded.' };
+    }
+    const storage = getRestoreStorage();
+    if (!storage) {
+      await modal({ title: 'Cannot start restore', body: 'Restore storage requires the desktop app.', buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, code: 'no_storage', error: 'Restore storage requires the desktop app.' };
+    }
+
+    // Refuse starting a fresh restore while another journal is paused/in progress
+    const existingJ = await refreshRestoreRecoveryBanner();
+    if (existingJ) {
+      await modal({
+        title: 'Another Restore Is Paused',
+        content: el('div', { dataset: { fk: 'restore-blocked-modal' } },
+          el('p', { text: 'A restore for backup “' + existingJ.backupId + '” is already paused. Use the recovery banner to Resume Remaining or Restore Mute & Stop before starting a new restore.' })),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: 'journal_conflict', error: 'Another restore session is paused.', blocked: true };
+    }
+
+    let format;
+    try { format = await ensurePresetFormat(); } catch (err) {
+      await modal({ title: 'Cannot start restore', body: err.message, buttons: [{ id: 'ok', label: 'OK', primary: true }] });
+      return { ok: false, code: 'format_unavailable', error: err.message };
+    }
+
+    let backupId = backupIdArg;
+    if (!backupId) {
+      backupId = await pickBackupForRestoreModal(storage);
+      if (!backupId) return { canceled: true, switchedAny: false };
+    }
+
+    // 1. Load & strictly verify backup SHA-256 digest & schema BEFORE anything else (fail closed!)
+    const got = await storage.backupGet({ backupId });
+    const validated = got && got.ok
+      ? NanoBackupRestore.validateBackupForRestore({ ...got, checker: format.checker })
+      : { ok: false, code: 'backup_load_failed', error: (got && got.error) || 'Could not load backup.' };
+    if (!validated.ok) {
+      await modal({
+        title: 'Cannot Restore Backup',
+        content: el('div', { dataset: { fk: 'restore-blocked-modal', code: validated.code || 'invalid' } },
+          el('p', { text: validated.error })),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: validated.code, error: validated.error, blocked: true, switchedAny: false };
+    }
+
+    // 2. Check pedal pre-flight (connected, !busy, positionsKnown, !dirty)
+    const pf0 = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv());
+    if (!pf0.ok) {
+      await modal({
+        title: 'Cannot Start Restore',
+        content: el('div', { dataset: { fk: 'restore-blocked-modal', code: pf0.code } },
+          el('p', { text: pf0.message })),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: pf0.code, error: pf0.message, blocked: true, switchedAny: false };
+    }
+
+    if (!state.library.loaded) await ensureLibrary();
+
+    // 3. Interactive Pre-flight Dry-Run & Conflict Resolution Modal
+    const allPresetNums = (validated.backup.presets || [])
+      .filter((e) => e && Number.isInteger(e.number) && e.number >= 1 && e.number <= 64 && e.status !== 'failed')
+      .map((e) => e.number)
+      .sort((a, b) => a - b);
+    const usedPresetNums = (validated.backup.presets || [])
+      .filter((e) => e && (e.status === 'ok' || e.status === 'partial') && e.preset)
+      .map((e) => e.number)
+      .sort((a, b) => a - b);
+
+    const cfg = {
+      mode: 'full',
+      selectedSlots: new Set(usedPresetNums),
+      restoreSlots: false,         // OFF by default!
+      restoreFootswitches: true,   // ON by default for full restore
+      applyExpression: false,      // OFF by default!
+      ensureEmptyCleared: true,
+      safetyAcked: false,
+      missingCaptureChoices: {},
+      missingCabChoices: {},
+    };
+
+    let localIrMap = await lookupLocalIrsForBackup(validated.backup, storage);
+
+    const reviewOutcome = await new Promise((resolve) => {
+      const container = el('div', { class: 'restore-review', dataset: { fk: 'restore-review-modal' } });
+      const startBtn = el('button', { type: 'button', class: 'btn primary', dataset: { fk: 'restore-start-btn' } }, 'Restore 64 Presets');
+      const cancelBtn = el('button', { type: 'button', class: 'btn', dataset: { fk: 'restore-cancel-review-btn' } }, 'Cancel');
+      const bg = el('div', { class: 'modal-bg' },
+        el('div', { class: 'modal wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Restore from Backup' },
+          el('h2', { text: 'Restore from Backup · ' + backupId }),
+          container,
+          el('div', { class: 'row' }, cancelBtn, startBtn)));
+
+      const close = (val) => {
+        document.removeEventListener('keydown', onKey, true);
+        bg.remove();
+        resolve(val);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close({ canceled: true }); }
+      };
+      cancelBtn.addEventListener('click', () => close({ canceled: true }));
+      startBtn.addEventListener('click', () => {
+        if (startBtn.disabled) return;
+        close({
+          ok: true,
+          options: {
+            mode: cfg.mode,
+            selectedSlots: [...cfg.selectedSlots].sort((a, b) => a - b),
+            restoreSlots: cfg.restoreSlots,
+            restoreFootswitches: cfg.restoreFootswitches,
+            applyExpression: cfg.applyExpression,
+            ensureEmptyCleared: cfg.ensureEmptyCleared,
+            missingCaptureChoices: { ...cfg.missingCaptureChoices },
+            missingCabChoices: { ...cfg.missingCabChoices },
+          },
+        });
+      });
+
+      const renderReview = () => {
+        const dry = NanoBackupRestore.analyzeRestoreDryRun({
+          backup: validated.backup,
+          pedal: buildFullPedalSnapshotForRestore(),
+          localIrMap,
+          mode: cfg.mode,
+          selectedSlots: [...cfg.selectedSlots],
+          formatWarnings: validated.warnings || [],
+        });
+
+        // Update primary button label & enabled state (P1-5: require explicit overwrite acknowledgement in BOTH Full AND Selected modes!)
+        const targetCount = dry.targetSlots.length;
+        startBtn.textContent = 'Restore ' + targetCount + ' Preset' + (targetCount === 1 ? '' : 's');
+        startBtn.disabled = targetCount === 0 || !cfg.safetyAcked;
+
+        const c = dry.summary.counts;
+        const summaryEl = el('div', { class: 'restore-summary', dataset: { fk: 'restore-summary' } },
+          el('div', {}, el('span', { class: 'k', text: 'Backup date:' }), el('strong', { text: dry.summary.exportedAt || backupId })),
+          el('div', {}, el('span', { class: 'k', text: 'Firmware:' }), el('strong', { text: dry.summary.firmware || '—' })),
+          el('div', {}, el('span', { class: 'k', text: 'Presets:' }), el('strong', { text: c.ok + ' ok · ' + c.empty + ' empty' + (c.partial ? ' · ' + c.partial + ' partial' : '') + (c.failed ? ' · ' + c.failed + ' failed' : '') })),
+          el('div', {}, el('span', { class: 'k', text: 'Empty slots to clear:' }), el('strong', { text: dry.emptySlotOps.toDelete.length + ' used slot' + (dry.emptySlotOps.toDelete.length === 1 ? '' : 's') + ' on pedal' })));
+
+        // Mode switcher + one-click Back Up Current Pedal First + Re-check Pedal
+        const modeBar = el('div', { class: 'restore-mode-bar' },
+          el('div', { class: 'seg', role: 'group', 'aria-label': 'Restore mode' },
+            el('button', {
+              type: 'button',
+              class: cfg.mode === 'full' ? 'on' : '',
+              'aria-pressed': String(cfg.mode === 'full'),
+              dataset: { fk: 'restore-mode-full' },
+              onclick: () => { cfg.mode = 'full'; cfg.restoreFootswitches = true; renderReview(); },
+            }, 'Full Restore (64)'),
+            el('button', {
+              type: 'button',
+              class: cfg.mode === 'selected' ? 'on' : '',
+              'aria-pressed': String(cfg.mode === 'selected'),
+              dataset: { fk: 'restore-mode-selected' },
+              onclick: () => { cfg.mode = 'selected'; cfg.restoreFootswitches = false; renderReview(); },
+            }, 'Selected Presets Only')),
+          el('div', { class: 'lib-insp-actions' },
+            el('button', {
+              type: 'button',
+              class: 'btn small',
+              dataset: { fk: 'restore-backup-first-btn' },
+              onclick: async () => {
+                bg.hidden = true;
+                try { await doBackupPedal(); } finally { bg.hidden = false; }
+                renderReview();
+              },
+            }, 'Back Up Current Pedal First'),
+            el('button', {
+              type: 'button',
+              class: 'btn ghost small',
+              dataset: { fk: 'restore-recheck-btn' },
+              onclick: async () => {
+                state.library.loaded = false;
+                await ensureLibrary();
+                localIrMap = await lookupLocalIrsForBackup(validated.backup, storage);
+                renderReview();
+                toast('Re-checked pedal slots, library, and local IRs.');
+              },
+            }, 'Re-check Pedal')));
+
+        // Selected presets picker
+        let pickerEl = null;
+        if (cfg.mode === 'selected') {
+          const byNum = new Map((validated.backup.presets || []).map((e) => [e.number, e]));
+          pickerEl = el('div', { class: 'restore-slot-picker', dataset: { fk: 'restore-slot-picker' } },
+            el('div', { class: 'restore-slot-picker-bar' },
+              el('span', { text: cfg.selectedSlots.size + ' selected' }),
+              el('button', { type: 'button', class: 'btn ghost small', onclick: () => { cfg.selectedSlots = new Set(usedPresetNums); renderReview(); } }, 'Used Only'),
+              el('button', { type: 'button', class: 'btn ghost small', onclick: () => { cfg.selectedSlots = new Set(allPresetNums); renderReview(); } }, 'All 64'),
+              el('button', { type: 'button', class: 'btn ghost small', onclick: () => { cfg.selectedSlots = new Set(); renderReview(); } }, 'None')),
+            el('div', { class: 'restore-slot-grid' },
+              ...allPresetNums.map((n) => {
+                const entry = byNum.get(n);
+                const isEmpty = entry && entry.status === 'empty';
+                const label = isEmpty ? '(empty)' : ((entry && entry.preset && entry.preset.name) || ('Preset ' + n));
+                const cb = el('input', {
+                  type: 'checkbox',
+                  checked: cfg.selectedSlots.has(n),
+                  dataset: { fk: 'restore-slot-cb-' + n },
+                  onchange: () => {
+                    if (cb.checked) cfg.selectedSlots.add(n);
+                    else cfg.selectedSlots.delete(n);
+                    renderReview();
+                  },
+                });
+                return el('label', { class: 'restore-slot-item' + (isEmpty ? ' empty' : '') }, cb, el('span', { text: '#' + n + ' ' + label }));
+              })));
+        }
+
+        // Missing Captures table (no capture files ever stored!)
+        let missingCapEl = null;
+        if (dry.missingCaptures.length) {
+          missingCapEl = el('div', { dataset: { fk: 'restore-missing-captures' } },
+            el('h4', { class: 'lib-sec-title', text: 'Missing Captures (' + dry.missingCaptures.length + ')' }),
+            el('p', { class: 'note', text: 'Capture files are never stored in backups. Choose how to handle presets referencing missing captures:' }),
+            el('table', { class: 'restore-table' },
+              el('thead', {}, el('tr', {}, el('th', { text: 'Capture' }), el('th', { text: 'Presets' }), el('th', { text: 'Action' }))),
+              el('tbody', {}, ...dry.missingCaptures.map((mc) => {
+                const curChoice = cfg.missingCaptureChoices[mc.key] || mc.defaultChoice || 'keep';
+                cfg.missingCaptureChoices[mc.key] = curChoice;
+                const sel = el('select', {
+                  class: 'select',
+                  dataset: { fk: 'restore-missing-cap-select', key: mc.key },
+                  onchange: () => { cfg.missingCaptureChoices[mc.key] = sel.value; },
+                },
+                el('option', { value: 'keep', selected: curChoice === 'keep', text: 'Keep current capture' }),
+                el('option', { value: 'skip', selected: curChoice === 'skip', text: 'Skip presets using it' }),
+                el('option', { value: 'disable', selected: curChoice === 'disable', text: 'Disable capture block' }));
+                return el('tr', {},
+                  el('td', {}, el('strong', { text: mc.name }), mc.inLibrary ? el('div', { class: 'note', text: 'In pedal library (not in a slot)' }) : null),
+                  el('td', { text: mc.usedByPresets.map((n) => '#' + n).join(', ') }),
+                  el('td', { class: 'acts' },
+                    sel,
+                    mc.cloudId && openCloudCapture ? el('button', {
+                      type: 'button',
+                      class: 'btn ghost small',
+                      dataset: { fk: 'restore-missing-cap-cloud', key: mc.key },
+                      onclick: () => { Promise.resolve(openCloudCapture(mc.cloudId)).catch(() => {}); },
+                    }, 'Open in Cortex Cloud') : null));
+              }))));
+        }
+
+        // Missing Cabs / IRs table (with optional verified local IR WAV upload!)
+        let missingCabEl = null;
+        if (dry.missingCabs.length) {
+          missingCabEl = el('div', { dataset: { fk: 'restore-missing-cabs' } },
+            el('h4', { class: 'lib-sec-title', text: 'Missing Cabs / IRs (' + dry.missingCabs.length + ')' }),
+            el('table', { class: 'restore-table' },
+              el('thead', {}, el('tr', {}, el('th', { text: 'Cab / IR' }), el('th', { text: 'Presets' }), el('th', { text: 'Action' }))),
+              el('tbody', {}, ...dry.missingCabs.map((mb) => {
+                const curChoice = cfg.missingCabChoices[mb.key] || mb.defaultChoice || 'keep';
+                cfg.missingCabChoices[mb.key] = curChoice;
+                const sel = el('select', {
+                  class: 'select',
+                  dataset: { fk: 'restore-missing-cab-select', key: mb.key },
+                  onchange: () => { cfg.missingCabChoices[mb.key] = sel.value; },
+                },
+                el('option', { value: 'keep', selected: curChoice === 'keep', text: 'Keep current cab / IR' }),
+                el('option', { value: 'skip', selected: curChoice === 'skip', text: 'Skip presets using it' }),
+                el('option', { value: 'disable', selected: curChoice === 'disable', text: 'Disable cab block' }));
+                return el('tr', {},
+                  el('td', {}, el('strong', { text: mb.name }), mb.inLibrary ? el('div', { class: 'note', text: 'In pedal IR library (not in a slot)' }) : null),
+                  el('td', { text: mb.usedByPresets.map((n) => '#' + n).join(', ') }),
+                  el('td', { class: 'acts' },
+                    sel,
+                    mb.localIr ? el('button', {
+                      type: 'button',
+                      class: 'btn small',
+                      dataset: { fk: 'restore-missing-cab-wav', key: mb.key },
+                      onclick: async () => {
+                        const uploaded = await uploadVerifiedLocalIrToPedal(mb, storage);
+                        if (uploaded) renderReview();
+                      },
+                    }, 'Load Saved Local IR WAV') : null,
+                    mb.cloudId && openCloudCapture ? el('button', {
+                      type: 'button',
+                      class: 'btn ghost small',
+                      dataset: { fk: 'restore-missing-cab-cloud', key: mb.key },
+                      onclick: () => { Promise.resolve(openCloudCapture(mb.cloudId)).catch(() => {}); },
+                    }, 'Open in Cortex Cloud') : null));
+              }))));
+        }
+
+        // Shared slots warning & OFF-by-default options
+        const slotDiffCount = dry.slotDiffs.captureSlots.length + dry.slotDiffs.cabSlots.length;
+        const slotsCb = el('input', {
+          type: 'checkbox',
+          checked: cfg.restoreSlots,
+          dataset: { fk: 'restore-slots-opt' },
+          onchange: () => { cfg.restoreSlots = slotsCb.checked; },
+        });
+        const fsCb = el('input', {
+          type: 'checkbox',
+          checked: cfg.restoreFootswitches,
+          dataset: { fk: 'restore-footswitches-opt' },
+          onchange: () => { cfg.restoreFootswitches = fsCb.checked; },
+        });
+        const expCb = el('input', {
+          type: 'checkbox',
+          checked: cfg.applyExpression,
+          dataset: { fk: 'restore-expression-opt' },
+          onchange: () => { cfg.applyExpression = expCb.checked; },
+        });
+        const emptyCb = el('input', {
+          type: 'checkbox',
+          checked: cfg.ensureEmptyCleared,
+          dataset: { fk: 'restore-clear-empty-opt' },
+          onchange: () => { cfg.ensureEmptyCleared = emptyCb.checked; },
+        });
+
+        const optionsEl = el('div', { class: 'restore-opt-list' },
+          el('label', { class: 'preset-io-opt' }, slotsCb,
+            el('span', { text: 'Restore capture & cab slot assignments (' + slotDiffCount + ' difference' + (slotDiffCount === 1 ? '' : 's') + ' — OFF by default; changing a shared slot or factory cab mic affects every preset using it)' })),
+          el('label', { class: 'preset-io-opt' }, fsCb,
+            el('span', { text: 'Restore footswitch assignments (IA / IB / IIA / IIB; ' + dry.footswitchDiffs.length + ' difference' + (dry.footswitchDiffs.length === 1 ? '' : 's') + ')' })),
+          el('label', { class: 'preset-io-opt' }, emptyCb,
+            el('span', { text: 'Clear pedal slots marked empty in backup (' + dry.emptySlotOps.toDelete.length + ' currently used)' })),
+          el('label', { class: 'preset-io-opt' }, expCb,
+            el('span', { text: 'Restore expression pedal assignments (OFF by default)' })));
+
+        const relinkWarnEl = el('div', { class: 'backup-relink-warn', dataset: { fk: 'restore-cab-relink-warning' } },
+          el('strong', { text: 'Firmware cab-slot relink notice: ' }),
+          dry.cabRelinkWarning);
+
+        // P1 (5): Require explicit overwrite acknowledgement for BOTH Full Restore and Selected Presets Only!
+        const safetyCb = el('input', {
+          type: 'checkbox',
+          checked: cfg.safetyAcked,
+          dataset: { fk: 'restore-safety-confirm' },
+          onchange: () => { cfg.safetyAcked = safetyCb.checked; renderReview(); },
+        });
+        const safetyEl = el('label', { class: 'restore-safety-box' },
+          safetyCb,
+          el('span', {
+            text: cfg.mode === 'full'
+              ? 'I understand this will overwrite presets on my Nano Cortex (recommended: take a fresh backup first).'
+              : 'I understand this will overwrite the ' + targetCount + ' selected preset' + (targetCount === 1 ? '' : 's') + ' on my Nano Cortex (recommended: take a fresh backup first).',
+          }));
+
+        const warningsEl = dry.summary.warnings.length
+          ? el('div', { class: 'preset-io-section' },
+            el('h4', { text: 'Backup Warnings' }),
+            el('ul', { class: 'preset-io-list warn' }, ...dry.summary.warnings.map((w) => el('li', { text: w }))))
+          : null;
+
+        container.replaceChildren(...[
+          summaryEl,
+          modeBar,
+          pickerEl,
+          missingCapEl,
+          missingCabEl,
+          optionsEl,
+          relinkWarnEl,
+          warningsEl,
+          safetyEl,
+        ].filter(Boolean));
+      };
+
+      renderReview();
+      document.addEventListener('keydown', onKey, true);
+      document.body.append(bg);
+      cancelBtn.focus();
+    });
+
+    if (!reviewOutcome || reviewOutcome.canceled) return { canceled: true, switchedAny: false };
+
+    // Re-check preflight right after confirmation in case user dirtied/disconnected while dialog was open!
+    const pfAfter = NanoBackupRestore.checkRestorePreflight(buildRestorePreflightEnv());
+    if (!pfAfter.ok) {
+      await modal({
+        title: 'Cannot Start Restore',
+        content: el('div', { dataset: { fk: 'restore-blocked-modal', code: pfAfter.code } }, el('p', { text: pfAfter.message })),
+        buttons: [{ id: 'ok', label: 'OK', primary: true }],
+      });
+      return { ok: false, code: pfAfter.code, error: pfAfter.message, blocked: true, switchedAny: false };
+    }
+
+    return runRestoreEngine({
+      validatedBackup: validated,
+      options: reviewOutcome.options,
+      storage,
+      skipReportModal,
+    });
+  }
+
+  window.__restore = {
+    start: doRestoreFromBackup,
+    resume: doResumeRestore,
+    runDirect: async (backupId, options = {}, { skipReportModal = true } = {}) => {
+      const storage = getRestoreStorage();
+      const format = await ensurePresetFormat();
+      const got = await storage.backupGet({ backupId });
+      const validated = got && got.ok ? NanoBackupRestore.validateBackupForRestore({ ...got, checker: format.checker }) : { ok: false, error: (got && got.error) || 'load failed' };
+      if (!validated.ok) return validated;
+      return runRestoreEngine({ validatedBackup: validated, options, storage, skipReportModal });
+    },
+    refreshRecoveryBanner: refreshRestoreRecoveryBanner,
+    uploadLocalIr: (cabItem) => uploadVerifiedLocalIrToPedal(cabItem, getRestoreStorage()),
+    setTiming: (t) => { restoreTiming = t && typeof t === 'object' ? { ...t } : {}; },
+    setStorage: (s) => { restoreStorageOverride = s || null; },
+    getStorage: getRestoreStorage,
+    isBusy: () => ui.restoreBusy,
+  };
+
   // ------------------------------------------------------------------ wiring
   $('connectBtn').addEventListener('click', doConnect);
   $('refreshBtn').addEventListener('click', () => { refreshLists(); toast('Reading presets and captures from the pedal'); });
   $('saveBtn').addEventListener('click', () => doSave());
   $('discardBtn').addEventListener('click', doDiscard);
   $('saveAsBtn').addEventListener('click', () => doSaveAs());
+  if ($('exportBtn')) $('exportBtn').addEventListener('click', () => void doExportPreset());
+  if ($('importBtn')) $('importBtn').addEventListener('click', () => void doImportPreset());
   $('drawerBtn').addEventListener('click', toggleDrawer);
   $('keysBtn').addEventListener('click', showShortcuts);
   $('settingsBtn').addEventListener('click', () => openSettings());
@@ -7041,6 +10696,7 @@
     const field = (n, bytes) => [...encodeVarint((n << 3) | 2), ...encodeVarint(bytes.length), ...bytes];
     let running = false;
     let origWait = null;
+    let refused = null;   // the last preset change it refused: { preset, stays }
 
     // Test hooks for a newer pedal: ?demoFirmware=2.3.0 reports that firmware; ?demoUnknown=post2:7E makes that
     // slot report an effect id the tables don't have (on every preset), through the same model parse as a pedal's dump.
@@ -7154,6 +10810,7 @@
           if (state.stateMode === 'current') state.stateMode = 'idle';
           state.protocol.presetLoad = false;
           if (moved.current) { state.selectedPreset = moved.current; moved.current = 0; }   // field 13
+          if (refused && refused.stays && state.selectedPreset === refused.preset) state.selectedPreset = refused.stays;
           applyStateDump();   // the footswitches
           if (audition.capture) {   // the dump's capture, as the core's parse sets it
             if (!audition.presetCapture) audition.presetCapture = { ...state.currentCapture };
@@ -7198,19 +10855,34 @@
           // answer), hooks.ignoreAssign (not taken either).
           for (const k of FX_BLOCK_KEYS) fx.on[k] = storedOn(state.selectedPreset, k);
           if (!hooks.dropAssignReplies) { notify(buildFrame([0x08, 0x01], 31)); notify(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); }
-        } else { reply(buildFrame([0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
+        } else if (v(9) === 2 || v(9) === 3 || (hooks.refusePreset || []).includes(v(4) + 1)) {
+          // As NanOS 2.3.0 refuses: type 30 without field 4 (06 C0 08 01 1E 00 00 00), and it stays on its preset.
+          // Test hook: hooks.refusePreset [n, …] refuses those presets whatever is sent.
+          refused = { preset: v(4) + 1, stays: NanoLive.presetChange && NanoLive.presetChange.from };
+          reply(buildFrame([0x08, 0x01], MSG.SetPresetSlotsResponse));
+          // Test hook: the pedal holds unsaved edits then, and a later report already says it does not.
+          if (hooks.dirtyOnRefuse) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
+        } else if ((hooks.dropPresetAnswer || []).includes(v(4) + 1)) { refused = null;   // test hook: taken, but the answer gets lost
+        } else { refused = null;
+          // Test hook hooks.dirtyOnSwitch [n, …]: unsaved edits are reported while the change is out, then "clean" again.
+          if ((hooks.dirtyOnSwitch || []).includes(v(4) + 1)) { notify(buildFrame([0x08, 0x01, 0x18, 0x01], MSG.PresetDirtyStateChanged)); notify(buildFrame([0x08, 0x01], MSG.PresetDirtyStateChanged)); }
+          reply(buildFrame([0x08, 0x01, 0x20, 0x01], MSG.SetPresetSlotsResponse)); notify(buildFrame([], MSG.PresetDirtyStateChanged)); }
       }
       else if (type === 3) {
         const f = framePayloadFields(bytes);
         const index = f[3] ? f[3][0].value : 0;
         // Test hooks: hooks.saveReply 'refused' (4: 0, nothing stored), 'none' (stored, no answer), 'other' (only for another preset),
-        // 'lost' (nothing stored, no answer).
+        // 'lost' (nothing stored, no answer), 'saveReplyType112Preset1OmitField3' (real-pedal type-112 omitting field 3 for preset 1!).
         const reply4 = (at, ok) => notify(buildFrame([0x08, 0x06, 0x18, at, ...(ok ? [0x20, 0x01] : [])], 4));
         if (hooks.saveReply === 'refused') { reply4(index, false); return; }
         if (hooks.saveReply === 'lost') return;
+        if (hooks.saveReply === 'ambiguous_no_store') { notify(buildFrame([0x08, 0x06, 0x20, 0x01], MSG.RenamePresetResponse)); return; }
         presetList[index] = textField(f, 5);
         if (fwAtLeast23()) tempoBuf = tempoRun;
-        if (hooks.saveReply === 'other') reply4((index + 1) % 64, true);
+        if (hooks.saveReplyType112Preset1OmitField3 && index === 0) {
+          // Exact real-pedal preset 1 type-112 reply with field 3 omitted: 08 C0 08 06 20 01 70 00 00 00
+          notify(buildFrame([0x08, 0x06, 0x20, 0x01], MSG.RenamePresetResponse));
+        } else if (hooks.saveReply === 'other') reply4((index + 1) % 64, true);
         else if (hooks.saveReply !== 'none') reply4(index, true);
         notify(buildFrame([], MSG.PresetDirtyStateChanged)); }   // saved: clean
       else if (type === TEMPO_MSG && fwAtLeast23()) tempoScreen23(framePayloadFields(bytes));
@@ -7239,9 +10911,11 @@
       else if (type === 50) { const idx = bytes[5]; presetList[idx] = null; setTimeout(() => { notify(buildFrame([0x08, 0x01], 31)); if (!hooks.dropDeleteReply) notify(buildFrame([0x08, 0x06, 0x18, idx, 0x20, 0x01], 51)); }, hooks.deleteReplyDelay || 0); }   // via onC305, where the delete ack is read
       else if (type === MSG.RetrieveExpAssignmentsRequest) {
         // 60 {1:3 3:index} → 64 {1:1 3:2} (meaning unknown, seen in the trace) and 61 {1:1, records at field − 1}.
-        const n = framePayloadFields(bytes)[3][0].value + 1;
-        reply(buildFrame([0x08, 0x01, 0x18, 0x02], 64));
-        reply(buildFrame([0x08, 0x01, ...expOf(n).flatMap(([k, raw]) => field(k - 1, raw))], MSG.RetrieveExpAssignmentsResponse));
+        if (!hooks.dropExpReply) {
+          const n = framePayloadFields(bytes)[3][0].value + 1;
+          reply(buildFrame([0x08, 0x01, 0x18, 0x02], 64));
+          reply(buildFrame([0x08, 0x01, ...expOf(n).flatMap(([k, raw]) => field(k - 1, raw))], MSG.RetrieveExpAssignmentsResponse));
+        }
       } else if (type === MSG.SaveExpAssignmentsRequest) {
         // 62 replaces the whole set → 63 {1:1 3:1} and 115 dirty (clean again when it matches the saved set).
         const f = framePayloadFields(bytes);
@@ -7272,6 +10946,7 @@
       else if (type === MSG.SetCabinetSlotContentRequest) reply(buildFrame([0x18, 0x01], MSG.SetCabinetSlotContentResponse));
       else if (type === MSG.RetrieveLibraryContentRequest) {
         state.stateMode = 'idle';
+        state.libraryRx = null;
         state.library = { ...structuredClone(LIB), loaded: true, requested: true };
         render();
       } else if (type === MSG.TunerMode) {
@@ -7301,7 +10976,9 @@
         const enc = Array.from(new TextEncoder().encode(name));
         notify(buildFrame([0x08, 0x06, 0x18, ok ? 0x01 : 0x00, 0x22, enc.length + 2, 0x12, enc.length, ...enc], MSG_IR_PREVIEW_REPLY));
       } else if (type === DEV_MSG.ALIVE_REQ || type === DEV_MSG.INFO_REQ || type === DEV_MSG.SETTINGS_REQ || type === DEV_MSG.SET || type === DEV_MSG.CAPTURE_REQ) {
-        notify(deviceReply(type, framePayloadFields(bytes)));
+        if (type === DEV_MSG.SETTINGS_REQ && hooks.dropDeviceSettings) return;
+        const ans = deviceReply(type, framePayloadFields(bytes));
+        if (ans) notify(ans);
       }
     }
 
@@ -7324,13 +11001,25 @@
         if (f[4]) devStore.brightness = int(4);
         if (f[14] && f[14][0].wire === 5) devStore.usbDb = new DataView(Uint8Array.from(f[14][0].raw).buffer).getFloat32(0, true);
         if (f[12]) devStore.muteInput = int(12) !== 0;
-        if (f[13]) devStore.muteOutput = int(13) !== 0;
+        if (f[13] && hooks.delayedPreWriteMute66) {
+          // Emit a delayed/stale pre-write type-66 BEFORE type-65 is sent to verify it is ignored!
+          const staleVal = hooks.delayedPreWriteMute66 === 'on' ? 1 : 0;
+          hooks.delayedPreWriteMute66 = false;
+          const staleFrame = longFrame([0x08, 0x01, 0x18, 0x01, ...pbStr(5, 'Neural DSP Nano Cortex'), 0x30, ...varint(devStore.brightness), 0x38, 0x01, 0x40, 0x01,
+            0x58, 0x00, 0x60, 0x01, 0x68, 0x81, 0x01, 0x70, 0x01,
+            ...(staleVal ? [0x80, 0x01, staleVal] : []),
+            0x8D, 0x01, ...float32LE(devStore.usbDb)], DEV_MSG.SETTINGS);
+          window.onC305({ target: { value: { buffer: staleFrame.buffer.slice(staleFrame.byteOffset, staleFrame.byteOffset + staleFrame.byteLength) } } });
+        }
+        if (f[13] && hooks.refuseMuteOutput) return longFrame([0x08, 0x01, 0x18, 0x00], DEV_MSG.SET_ACK);
+        if (f[13] && !hooks.ignoreMuteOutput) devStore.muteOutput = int(13) !== 0;
         return longFrame([0x08, 0x01, 0x18, 0x01], DEV_MSG.SET_ACK);
       }
       if (type === DEV_MSG.SETTINGS_REQ) {
+        const muteRaw = hooks.muteRawValue !== undefined ? hooks.muteRawValue : (devStore.muteOutput ? 1 : 0);
         return longFrame([0x08, 0x01, 0x18, 0x01, ...pbStr(5, 'Neural DSP Nano Cortex'), 0x30, ...varint(devStore.brightness), 0x38, 0x01, 0x40, 0x01,
           0x58, 0x00, 0x60, 0x01, 0x68, 0x81, 0x01, 0x70, 0x01,
-          ...(devStore.muteInput ? [0x78, 0x01] : []), ...(devStore.muteOutput ? [0x80, 0x01] : []),
+          ...(devStore.muteInput ? [0x78, 0x01] : []), ...(muteRaw ? [0x80, 0x01, muteRaw] : []),
           0x8D, 0x01, ...float32LE(devStore.usbDb)], DEV_MSG.SETTINGS);
       }
       // 17 → 18: the slot's capture, with the library's author and kind when the library has it by name.
@@ -7434,19 +11123,22 @@
       Object.assign(state.capture, { on: true, selectedSlot: null, lastActiveSlot: null, fromLibrary: true });
       state.currentCapture = { name, id: '', inBank: false };
     }
+    let activeIrSlot = 0;
     function pickLibraryIR(name) {        // cab slot 6
+      activeIrSlot = 0;
       Object.assign(state.cabIR, { on: true, selectedSlot: null, fromLibrary: true });
       state.currentIR = { shortName: name, fullName: 'Factory/Dynamic 57/' + name, inBank: false };
       state.cabIR.libraryIndex = 4;
     }
     function pickIR(i) {
+      activeIrSlot = Number(i) || 0;
       state.cabIR.on = true; state.cabIR.selectedSlot = i; state.cabIR.lastActiveSlot = i; state.cabIR.fromLibrary = false;
       state.currentIR = { shortName: state.irNames.get(i), fullName: FULL_IR(i), inBank: true, slot: i };
       state.cabIR.mic = IRS[i - 1].split('/')[1];
       state.cabIR.libraryIndex = i + 2; // where the (demo) pedal's library keeps this cab
     }
     function load(n) {
-      if (!running) return;
+      if (!running || (refused && refused.preset === n)) return;
       audition.capture = ''; audition.presetCapture = null;
       if (saved.has(n)) applySnapshot(saved.get(n)); else if (origin[n - 1] <= 24) fromPreset(origin[n - 1]); else blank();
       for (const k of FX_BLOCK_KEYS) { fx.on[k] = state.blocks[k].on; delete fxReads.at[k]; fxReads.off[k] = !fx.on[k]; }
@@ -7518,7 +11210,7 @@
     const store = (n) => { saved.set(n, snapshot()); expSaved.set(n, expOf(state.selectedPreset)); expLive.delete(n); };
     const erase = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };
     const forget = (n) => { saved.delete(n); expSaved.delete(n); expLive.delete(n); };   // for the test: the preset as it came
-    return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
+    return { start, stop, load, store, erase, forget, fx, pickCapture, pickIR, currentIRSlot: () => activeIrSlot, stateDump, hooks, get running() { return running; }, get tempo() { return { buf: tempoBuf, run: tempoRun }; },
       reportTempo: () => { state.stateAskedAt = scr.readSince = Date.now(); reportTempo(); },   // a whole read: asked for and answered
       setScreen: (open) => { screenOpen = Boolean(open); }, get pedalTempo() { return { open: screenOpen, global: Boolean(hooks.globalTempo), globalTempo, clock: Boolean(hooks.midiClock), now: tempoNow(), metro: pedalMetro }; } };
   })();
@@ -7569,6 +11261,13 @@
     goToPreset, discardNow, doSave, doSaveAs, doRename, assignFootswitch,
     ensureLibrary, loadFromLibrary, scanUsage, startIRPreview, stopIRPreview, stopCapturePreview,
     receivePreview, receiveCapture,
+    ensurePresetFormat, buildPedalSnapshot, exportCurrentPresetData, runAgentImport,
+    stageColor, setViewTab, getViewTab: () => ui.viewTab || 'editor', canSendToPedal, sendLibraryPresetToPedal,
+    openCloudCapture: (id) => (openCloudCapture ? openCloudCapture(id) : false),
+    hasCloudCaptureOpener: () => Boolean(openCloudCapture),
+    onRender: (fn) => { if (typeof fn === 'function') renderListeners.push(fn); },
+    doBackupPedal,
+    doRestoreFromBackup,
     modal, toast, render, el, keyLabel, openLink, linkEl, toggleSwitch, setRow, setNote,
     openSettings, addSettingsPage: (page) => { settingsPages.push(page); }, addGeneralRows: (fn) => { generalRows.push(fn); },
     log: (line) => log(line),
@@ -7580,6 +11279,8 @@
   for (const n of document.querySelectorAll('kbd')) n.textContent = keyLabel(n.textContent);
   applyDevTools();
   render();
+  void refreshBackupRecoveryBanner();
+  void refreshRestoreRecoveryBanner();
   if (devTools && pref.get('drawerAtLaunch', false)) toggleDrawer();
   if (shellBridge) shellBridge.setAccent(pref.get('accent', ACCENTS[0].hex), pref.get('dockFollowsAccent', true)).catch(() => {});
   if (shellBridge && shellBridge.setDevTools) shellBridge.setDevTools(devTools).catch(() => {});   // the menu follows the page's setting
