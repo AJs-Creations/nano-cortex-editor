@@ -10,7 +10,8 @@
 An unofficial desktop editor for the Neural DSP Nano Cortex, for macOS, Windows and Linux. It connects to the pedal over
 Bluetooth and gives you a full-size editor: browse and manage your 64 presets, edit every block in the signal chain,
 load captures and IRs from the pedal's library, set up footswitches and the expression pedal, and tune or practise
-with the built-in tuner and metronome. A second tab opens the Cortex Cloud website, where you sign in with your own
+with the built-in tuner and metronome. Back up the whole pedal, and keep any number of presets in a library on your
+computer. Another tab opens the Cortex Cloud website, where you sign in with your own
 account and send captures straight to the pedal. Free and open source (MIT). No pedal handy? Demo mode runs the
 whole editor on sample data.
 
@@ -35,6 +36,13 @@ whole editor on sample data.
   (amp head, combo, pedal, preamp, rack, cab…) and instrument; **Info…** shows author, tags and description, and a
   usage scan shows which presets use each slot.
 - **Save, Save as…, Rename, Delete and Discard**: edits are live; **Save** (⌘S, or Ctrl+S on Windows and Linux) commits them.
+- **Backup and restore** (new in 1.4.0): save all 64 presets to your computer with Outputs 1L/2R muted, and restore all
+  or selected ones after a preview, with every preset read back to check it. See
+  [the manual](docs/MANUAL.md#18-preset-files-library-backup-and-restore).
+- **Local Library** (new in 1.4.0): any number of presets on your computer, browsable without a pedal, with folders,
+  tags, notes and search. The folder is shared with the Mac edition.
+- **Preset export and import** (new in 1.4.0): one preset as a JSON file in an [open format](format/FORMAT.md); an import
+  arrives as unsaved live edits. Files refer to captures and cabs; capture audio is never saved.
 - **Footswitch assignment** for the four 4-Preset-mode slots IA, IB, IIA and IIB.
 - **Expression pedal assignments** per preset: sweeps with heel and toe values and invert; block switches with
   heel-toe, switch or stop modes, delay, latch and invert.
@@ -46,10 +54,11 @@ whole editor on sample data.
   **Device** page with the pedal's details, LED brightness and USB playback volume, and **About**.
 - **Cortex Cloud tab**: the Cortex Cloud website with your own login; on a capture's page, **Send to Nano Cortex**
   puts it in the pedal's library over Bluetooth.
-- **AI assistants** (new in 1.3.0, off by default): Claude, Codex, the ChatGPT desktop app, Cursor and other
+- **AI assistants** (off by default, 37 tools over MCP): Claude, Codex, the ChatGPT desktop app, Cursor and other
   assistants on this computer can read the pedal and build tones as live edits ("a Tim Henson style clean from
-  what's on my pedal"). Saving and anything stored on the pedal still needs your click in the editor. Setup in
-  Settings → General → AI assistants; see [the manual](docs/MANUAL.md#17-ai-assistants).
+  what's on my pedal") and work with your preset library. Saving and anything stored on the pedal still needs your
+  click in the editor. Setup in Settings → General → AI assistants; see [the manual](docs/MANUAL.md#17-ai-assistants).
+  **Updating from 1.3.x with the `.mcpb` bundle? Install the 1.4.0 one**; the old one no longer connects.
 - **A log file for bug reports** (Help → Show Log File), and for developers an Activity log and session recording of
   the Bluetooth traffic (Settings → Developer tools).
 - **Keyboard shortcuts** for everything common (press `?` in the app).

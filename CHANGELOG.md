@@ -2,20 +2,65 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.4.0 — December 2026
+
+Keep your presets on your computer: export and import single presets, back up the whole pedal, browse everything offline
+in a local library, and restore all or some of it.
+
+> **Using the Claude Desktop bundle (`.mcpb`) from 1.3.x? Install the new `nano-cortex-1.4.0.mcpb`** from this release
+> and restart Claude Desktop. The connection between assistants and the editor changed from contract v1 to v2, and the
+> editor refuses the old bundle. If you set up your assistant with **Add to Claude Desktop…**, **Add to ChatGPT…** or a
+> command from the manual, that entry updates with the app: just restart the assistant. If you use both editions of the
+> editor, update both to 1.4.0.
 
 ### Added
 
-- **Single-preset JSON export and import (`nano-preset`):** export the current preset to a `.nano-preset.json` file (referencing captures and cabs with factory microphone and position, never capture audio) and import a preset file as unsaved live edits (never auto-saving). Validates strictly against the shared `format/` schema, applies switched-off blocks without ever querying their values on the pedal, stops safely if the pedal switches presets or disconnects mid-import, warns without substituting when a referenced capture or cab is missing, and reads back the result to report any differences.
-- **The preset and backup file format is final (`1.0`):** everything the editor writes now says version `1.0`. Backups and library presets made with earlier builds (`1.0-draft.1`) still open and restore as before, and are left as they are. Files from a later `1.x` open with a warning.
+- **Export and import a preset as a file** (File → Export Preset… / Import Preset…, ⇧⌘E / ⇧⌘O): a `.nano-preset.json`
+  file holds the whole chain, with captures and cabs by reference. An import is checked first, then applied to the
+  current preset as **unsaved live edits**; it never saves by itself. It stops if the pedal switches presets or
+  disconnects, warns about a missing capture or cab instead of picking another one, and reads the result back.
+- **Back up all 64 presets** (File → Back Up Pedal…, ⇧⌘B): the editor steps through your presets, saves them with the
+  footswitch assignments and slot references, and returns to the preset you were on. It mutes **Outputs 1L/2R** first and
+  starts only after the pedal has confirmed that. **The headphone output (HP OUT) is not muted**: take your headphones
+  off or turn down whatever is connected there. If a backup is interrupted, a banner offers to put the mute back.
+- **Local Library** (new tab, ⌘2; Cortex Cloud is now ⌘3): keep as many presets as you like on your computer and browse
+  them without a pedal. Folders, tags, notes, favorites, search and filters, a view of every block's settings, drag and
+  drop, your pedal backups, and **Send to Pedal** (as unsaved live edits). It lives in
+  `Documents/Nano Cortex Library`, shared with the Mac edition; change the folder in Settings → General. A backup that
+  finishes while the Library is open is listed at once.
+- **Restore all or selected presets** from a backup (File → Restore from Backup…, ⇧⌘R): you first see what would change
+  and choose what to do about missing captures and cabs. The restore runs with Outputs 1L/2R muted, reads every preset
+  back to check it, and can be resumed after an interruption. Slot and expression pedal assignments are restored only if
+  you turn that on. Restoring overwrites presets on the pedal: make a fresh backup first.
+- **Captures and WAV files are not saved by default:** presets and backups only refer to captures and cabs on your pedal
+  or on Cortex Cloud. Keep the originals there. Capture audio is never saved.
+- **Assistants can work with preset files and the library:** 7 new tools, 37 in total (MCP contract v2), to export, check
+  and import presets and to list, search, read and add to the library. An import still needs your click and is never
+  saved for you.
+- **Preset and backup file format `1.0`** (`nano-preset`, `nano-backup`), the same in both editions. Files from
+  pre-release builds (`1.0-draft.1`) still open, and files from a later `1.x` open with a warning (`format.newer`). A few
+  details are not yet verified on a pedal; none blocks 1.0. They are listed in
+  [FORMAT.md](https://github.com/AJs-Creations/nano-cortex-editor/blob/main/format/FORMAT.md#known-hardware-verification-notes-non-blocking-for-10).
 
 ### Fixed
 
-- **Presets on footswitch IIA or IIB load again:** NanOS 2.3.0 refused the change the editor sent for them and stayed where it was. If the pedal refuses a preset change now, the editor says so at once, and backup and restore report it instead of waiting for an answer that never comes. If that leaves unsaved edits on the pedal, backup, restore and the slot usage scan stop switching presets and leave Mute Guitar Output on, so nothing is lost.
-- **Effect values are exported exactly:** preset files and backups hold the pedal's own effect values for everything you have not changed (a delay's Sync Note could come out one step off), and importing or restoring a file writes the values it holds.
-- **Deleted presets count as empty:** NanOS 2.3.0 keeps the old capture and cab names in the list entry of a preset you delete, so the editor went on treating it as in use: it wasn't offered as free, backups included it, and restore reported that deleting it had failed.
-- **The Library lists a new backup at once:** with the Library open, a backup that finished only appeared after you left the Library and came back. If the backups can't be read, Pedal Backups says so instead of showing the old list.
-- **The level and filters of a cab played from the library are no longer made up:** the pedal doesn't report them, and a backup held those of the preset before it. Backups now mark them as unread, as the Mac edition does, and importing or restoring such a preset (also from a Mac backup) leaves the pedal's own level and filters alone instead of writing 0 dB or another preset's values. Backups made with an earlier build don't have the mark: make a new one before you restore.
+- **Presets on footswitch IIA or IIB load again:** firmware 2.3.0 refused the change the editor sent for them. If the pedal
+  refuses a preset change, the editor now says so at once. Backup, restore and the slot usage scan stop switching when
+  that leaves unsaved edits on the pedal, and backup and restore keep the outputs muted, so nothing is lost.
+- **Deleted presets count as empty:** firmware 2.3.0 keeps the old capture and cab names of a deleted preset, so the editor
+  treated it as in use and didn't offer it as free.
+- **A preset is read when the pedal sends its state in one piece:** the editor could throw such an answer away and report
+  that the preset had not been read.
+- **The shortcuts list** (press `?`) names the Library tab.
+
+### Good to know
+
+- Tested on a Nano Cortex with firmware 2.3.0: a backup of all 64 presets was restored and read back equal, 64 of 64.
+- **Effect values are kept exactly:** files hold the pedal's own numbers for everything you haven't changed (an Analog Delay
+  Sync Note of `0.5` stays `0.5`), and import and restore write those numbers.
+- **Cabs played straight from the pedal's library:** the pedal doesn't report their level and filters. Files mark them as
+  unread, as the Mac edition does, and import and restore leave the pedal's own values alone. Backups made with a
+  pre-release build don't have that mark: make a new one before you restore.
 
 ## 1.3.1 — December 2026
 
