@@ -10,8 +10,9 @@ in a local library, and restore all or some of it.
 > **Using the Claude Desktop bundle (`.mcpb`) from 1.3.x? Install the new `nano-cortex-1.4.0.mcpb`** from this release
 > and restart Claude Desktop. The connection between assistants and the editor changed from contract v1 to v2, and the
 > editor refuses the old bundle. If you set up your assistant with **Add to Claude Desktop…**, **Add to ChatGPT…** or a
-> command from the manual, that entry updates with the app: just restart the assistant. If you use both editions of the
-> editor, update both to 1.4.0.
+> command from the manual, that entry updates with the app (on a Windows portable exe or Linux AppImage with a new
+> filename, update the entry's path too): just restart the assistant. If you use both editions of the editor, update
+> both to 1.4.0.
 
 ### Added
 

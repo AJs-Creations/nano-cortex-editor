@@ -258,6 +258,32 @@ function setUpAgent() {
   agentT.libraryExportsDir = path.join(agentT.home, 'exports');
   agentT.libraryReveals = 0;
   agentT.nextExportFilename = null;
+  agentT.exports = [];
+  agentT._exportWaiters = [];
+  const recordAgentExport = (entry) => {
+    agentT.exports.push(entry);
+    const waiters = agentT._exportWaiters.splice(0);
+    for (const wake of waiters) wake();
+  };
+  agentT.waitForExport = (afterIndex, kind, timeoutMs = 10000) => {
+    const find = () => agentT.exports.slice(afterIndex).find((e) => !kind || e.kind === kind);
+    const existing = find();
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const onUpdate = () => {
+        const hit = find();
+        if (!hit) { agentT._exportWaiters.push(onUpdate); return; }
+        clearTimeout(timer);
+        resolve(hit);
+      };
+      const timer = setTimeout(() => {
+        const i = agentT._exportWaiters.indexOf(onUpdate);
+        if (i >= 0) agentT._exportWaiters.splice(i, 1);
+        reject(new Error(`Timed out waiting for agentT ${kind || 'any'} export after index ${afterIndex}`));
+      }, timeoutMs);
+      agentT._exportWaiters.push(onUpdate);
+    });
+  };
   ipcMain.handle('preset-library', async (e, op, arg) => {
     if (!(wc && !wc.isDestroyed() && e.sender === wc)) return { ok: false, error: 'Not allowed.' };
     const cleanOp = String(op);
@@ -277,19 +303,23 @@ function setUpAgent() {
         includeIrWav: Boolean(cleanArg.includeIrWav),
         targetPath,
       });
+      recordAgentExport({ kind: 'preset', subDir, targetPath, res });
       return res && res.ok ? { ...res, targetPath } : res;
     }
     if (cleanOp === 'export-backup') {
       const subDir = path.join(agentT.libraryExportsDir, 'bk-' + Date.now());
       fs.mkdirSync(subDir, { recursive: true });
       const targetPath = path.join(subDir, 'backup-' + cleanArg.backupId + '.nano-backup.json');
-      return agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
+      const res = await agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
+      recordAgentExport({ kind: 'backup', subDir, targetPath, res });
+      return res;
     }
     if (cleanOp === 'export-restore-report') {
       const subDir = path.join(agentT.libraryExportsDir, 'rr-' + Date.now());
       fs.mkdirSync(subDir, { recursive: true });
       const targetPath = path.join(subDir, 'restore-report-' + (cleanArg.backupId || 'restore') + '.txt');
       const res = await agentT.library.exportRestoreReportToPath({ text: String(cleanArg.text || ''), targetPath });
+      recordAgentExport({ kind: 'restore-report', subDir, targetPath, res });
       return res && res.ok ? { ...res, targetPath } : res;
     }
     const r = await agentT.library.handle(cleanOp, cleanArg);
@@ -7643,23 +7673,70 @@ async function run() {
       await discardEdits();
 
       // 7. Preset switch mid-import stops immediately: capture log mark BEFORE switching, NO fake dirty reset!
+      // Synchronize deterministically on the write/notify pipeline instead of racing a wall-clock writeDelay against
+      // the demo's 30ms dirty notification timer: let Step 0 (Gate) complete, pause Step 1 (TX Amp gain) in-flight
+      // until every queued preset-3 type-115 dirty notification has been delivered, then atomically switch to preset 4
+      // and release the held write so zero stale notify timers remain pending.
       nextOpenPath = exportedFile;
-      await js('__demo.hooks.writeDelay = 150; 0');
-      await click('#importBtn');
-      await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
-      await click('.modal-bg .modal .row button.primary');
-      // Wait for first write's 30ms dirty notification to land on preset 3 while write 1 is still in flight (150ms),
-      // so zero stale preset-3 notify timers remain pending when we switch to preset 4.
-      await waitFor('__ui.presetIOBusy && state.presetDirty');
-      // Capture log sequence atomically BEFORE triggering the preset switch (never call settle() mid-import!).
-      const switchMark = await js('(() => { const m = __ui.logSeq; NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); return m; })()');
-      await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
-      await sleep(200);
-      const abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
-      const leakedTx = (await txSince(switchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
-      const p4State = await js('({ preset: state.selectedPreset, dirty: state.presetDirty, pre1: state.blocks.pre1.model, pre2: state.blocks.pre2.model, post1: state.blocks.post1.model, post2: state.blocks.post2.model })');
+      await js(`(() => {
+        const origWrite = state.c304.writeValueWithResponse.bind(state.c304);
+        const origOnC305 = window.onC305;
+        let releaseGate = null;
+        const gatePromise = new Promise((r) => { releaseGate = r; });
+        const DIRTY_TYPES = new Set([26, 28, 31, 94, 99, 136]);
+        const gate = {
+          expected115: 0,
+          received115: 0,
+          paused: false,
+          release() { if (releaseGate) { const fn = releaseGate; releaseGate = null; fn(); } },
+          restore() {
+            this.release();
+            if (state.c304 && state.c304.writeValueWithResponse === wrappedWrite) state.c304.writeValueWithResponse = origWrite;
+            if (window.onC305 === wrappedOnC305) window.onC305 = origOnC305;
+            delete window.__importSwitchGate;
+          },
+        };
+        const wrappedOnC305 = (e) => {
+          const buf = e && e.target && e.target.value && e.target.value.buffer;
+          if (buf && frameType(new Uint8Array(buf)) === MSG.PresetDirtyStateChanged) gate.received115++;
+          return origOnC305(e);
+        };
+        const wrappedWrite = async (bytes) => {
+          const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const t = frameType(u);
+          if (DIRTY_TYPES.has(t)) gate.expected115++;
+          const label = (window.__ui.logs.at(-1) || { text: '' }).text;
+          const res = await origWrite(bytes);
+          if (!gate.paused && label.startsWith('TX Amp gain')) {
+            gate.paused = true;
+            await gatePromise;
+          }
+          return res;
+        };
+        window.onC305 = wrappedOnC305;
+        state.c304.writeValueWithResponse = wrappedWrite;
+        window.__importSwitchGate = gate;
+        return 0;
+      })()`);
+      let switchMark, abortTxt, leakedTx, p4State;
+      try {
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('window.__importSwitchGate && __importSwitchGate.paused && __importSwitchGate.expected115 > 0 && __importSwitchGate.received115 >= __importSwitchGate.expected115 && __ui.presetIOBusy && state.presetDirty', 10000);
+        // Capture log sequence, trigger preset switch, and release the held write atomically (never call settle() mid-import!).
+        switchMark = await js('(() => { const m = __ui.logSeq; NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); window.__importSwitchGate.release(); return m; })()');
+        await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
+        await sleep(200);
+        abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
+        leakedTx = (await txSince(switchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
+        p4State = await js('({ preset: state.selectedPreset, dirty: state.presetDirty, pre1: state.blocks.pre1.model, pre2: state.blocks.pre2.model, post1: state.blocks.post1.model, post2: state.blocks.post2.model })');
+      } finally {
+        await js('window.__importSwitchGate && window.__importSwitchGate.restore(); 0');
+      }
       check('preset switch mid-import stops immediately: preset 4 stays clean (without fake reset) with its own FX intact and zero leaked edit writes',
         /switched to another preset mid-import/i.test(abortTxt) && /Nothing was saved/i.test(abortTxt)
+        && !/\b0 settings sent before stopping/i.test(abortTxt)
         && p4State.preset === 4 && p4State.dirty === false
         && p4State.pre1 === 'OD250' && p4State.pre2 === 'Utility Gate' && p4State.post1 === 'Parametric 3' && p4State.post2 === 'None'
         && leakedTx.length === 0,
@@ -8829,6 +8906,7 @@ async function run() {
     await waitFor('document.querySelector(\'[data-fk="lib-insp-name"]\')?.textContent === "Cloud IR Stage"', 5000);
 
     // Open Export JSON… modal -> check IR WAV checkbox is OFF by default and NO capture export option exists!
+    const exportsBefore = agentT.exports.length;
     agentT.nextExportFilename = 'stage-no-ir.nano-preset.json';
     await click('[data-fk="lib-export-btn"]');
     await waitFor('!!document.querySelector(\'[data-fk="lib-export-modal"]\')', 4000);
@@ -8839,15 +8917,15 @@ async function run() {
     })()`);
     await click('.modal-bg .modal .row button.primary');
     await waitFor('!document.querySelector(".modal-bg")', 5000);
-
-    const exportedDirs = fs.readdirSync(agentT.libraryExportsDir);
-    const expOffDir = path.join(agentT.libraryExportsDir, exportedDirs[0]);
-    const expOffJson = JSON.parse(fs.readFileSync(path.join(expOffDir, 'stage-no-ir.nano-preset.json'), 'utf8'));
+    const expOffRec = await agentT.waitForExport(exportsBefore, 'preset', 10000);
+    const expOffDir = expOffRec.subDir;
+    const expOffJson = JSON.parse(fs.readFileSync(expOffRec.targetPath, 'utf8'));
     check('Phase C Export JSON: IR WAV checkbox is OFF by default, no capture export offered, exported JSON omits cab.wav',
       exportModalState.exists === true && exportModalState.checked === false && exportModalState.disabled === false
       && exportModalState.mentionsCaptureExport === false
+      && expOffRec.res && expOffRec.res.ok && path.basename(expOffRec.targetPath) === 'stage-no-ir.nano-preset.json'
       && !expOffJson.preset.cab.wav && !fs.existsSync(path.join(expOffDir, 'irs')),
-      JSON.stringify({ exportModalState, hasWav: Boolean(expOffJson.preset.cab.wav) }));
+      JSON.stringify({ exportModalState, exportRes: expOffRec.res, hasWav: Boolean(expOffJson.preset.cab.wav) }));
 
     // Also test dropping a .nano-backup.json -> offers Add to Backups / Extract modal -> Add to Backups!
     const backupDropPromise = js(`__libraryUI.handleDroppedPayloads([{
@@ -9207,8 +9285,9 @@ async function run() {
       })()`);
 
       // Test Export Report (.txt)… button
+      const reportsBefore = agentT.exports.length;
       await click('[data-fk="restore-export-report-btn"]');
-      await sleep(150);
+      await agentT.waitForExport(reportsBefore, 'restore-report', 10000);
       await click('.modal-bg .modal .row button.primary');
       await waitFor('!document.querySelector(".modal-bg")', 4000);
 

@@ -979,21 +979,68 @@ function isValidV1IndexShape(parsed) {
   return true;
 }
 
-function createPresetLibrary({
-  dir,
-  getDir,
-  formatDir,
-  maxIndexBytes = MAX_INDEX_BYTES,
-  lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
-  log = () => {},
-}) {
+const ALLOWED_LIBRARY_OPTIONS = new Set([
+  'dir',
+  'getDir',
+  'useDefaultDir',
+  'formatDir',
+  'maxIndexBytes',
+  'lockTimeoutMs',
+  'log',
+]);
+
+function createPresetLibrary(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('createPresetLibrary requires an options object with dir, getDir, or useDefaultDir: true.');
+  }
+  for (const key of Object.keys(options)) {
+    if (!ALLOWED_LIBRARY_OPTIONS.has(key)) {
+      throw new TypeError('createPresetLibrary: unrecognized option "' + key + '". Pass dir, getDir, or useDefaultDir: true.');
+    }
+  }
+  const {
+    dir,
+    getDir,
+    useDefaultDir = false,
+    formatDir,
+    maxIndexBytes = MAX_INDEX_BYTES,
+    lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    log = () => {},
+  } = options;
+
+  if (typeof useDefaultDir !== 'boolean') {
+    throw new TypeError('createPresetLibrary: useDefaultDir must be a boolean.');
+  }
+  if (dir !== undefined && (typeof dir !== 'string' || !dir.trim())) {
+    throw new TypeError('createPresetLibrary: dir must be a non-empty string.');
+  }
+  if (getDir !== undefined && typeof getDir !== 'function') {
+    throw new TypeError('createPresetLibrary: getDir must be a function.');
+  }
+  if (dir !== undefined && getDir !== undefined) {
+    throw new TypeError('createPresetLibrary: pass either dir or getDir, not both.');
+  }
+  if (dir !== undefined && useDefaultDir) {
+    throw new TypeError('createPresetLibrary: pass either dir or useDefaultDir: true, not both.');
+  }
+  if (dir === undefined && getDir === undefined && !useDefaultDir) {
+    throw new TypeError('createPresetLibrary requires an explicit dir, getDir, or useDefaultDir: true.');
+  }
+
   let cachedFormat = null;
   let cachedChecker = null;
   let queue = Promise.resolve();
 
   function currentDir() {
-    const d = typeof getDir === 'function' ? getDir() : dir;
-    return typeof d === 'string' && d.trim() ? d.trim() : defaultLibraryDir();
+    if (typeof getDir === 'function') {
+      const d = getDir();
+      if (typeof d === 'string' && d.trim()) return d.trim();
+      if (useDefaultDir) return defaultLibraryDir();
+      throw new Error('createPresetLibrary: getDir() returned an empty or invalid path and useDefaultDir is not enabled.');
+    }
+    if (typeof dir === 'string' && dir.trim()) return dir.trim();
+    if (useDefaultDir) return defaultLibraryDir();
+    throw new Error('createPresetLibrary: no library folder configured.');
   }
 
   function getFormat() {

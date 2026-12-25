@@ -628,6 +628,7 @@ ipcMain.handle('preset-library', async (e, op, arg) => {
   if (!presetLibrary) {
     presetLibrary = createPresetLibrary({
       getDir: libraryDir,
+      useDefaultDir: true,
       formatDir: path.join(__dirname, '..', 'format'),
       log: (m) => activityLog().write('[preset-library] ' + m),
     });
