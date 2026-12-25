@@ -423,7 +423,7 @@ keeps it). The panel then says "♩ follows preset".
 
 ## 11. Cortex Cloud tab
 
-The **Cortex Cloud** tab (⌘2) shows Neural DSP's own Cortex Cloud website inside the app.
+The **Cortex Cloud** tab (⌘3) shows Neural DSP's own Cortex Cloud website inside the app.
 
 - You **sign in on the site's own login page** with your own account. The editor never sees or stores your password;
   the site's session is kept in the app's own browser storage. **Sign out** in the toolbar clears it.
