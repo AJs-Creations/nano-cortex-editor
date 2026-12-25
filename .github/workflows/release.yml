@@ -253,6 +253,7 @@ jobs:
             dist/*.mcpb
             dist/latest*.yml
           if-no-files-found: error
+          retention-days: 3
 
   # A version tag: create (or update) the release and upload everything.
   release:
