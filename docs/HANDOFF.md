@@ -114,7 +114,7 @@ Produces the ground truth every later step is tested against. Back up presets in
 5i. **Settings** (Opus, done in PR on `feature/settings`): ⌘, / Ctrl+, (app menu → Settings…, Edit menu on Windows,
    "Settings" in the status bar). Accent colour from Cortex Control's palette (live, stored in `settings.accent`,
    Dock / window icon re-rendered in the accent and cached under `userData/icons/`), metronome defaults and click
-   sound (Click, Woodblock, Tick, Beep, Cowbell, synthesized), reconnect to the remembered pedal at launch, Forget
+   sound (Click, Woodblock, Low Woodblock, Warm Click, Tick, Beep, Cowbell, synthesized), reconnect to the remembered pedal at launch, Forget
    pedal, Activity drawer at launch, Show recordings folder. **Not yet tried on the pedal**: the launch reconnect.
 5j. **Advanced metronome** (Opus, done in PR on `feature/advanced-metronome`): Simple / Advanced switch in the overlay
    (Settings → "Opens in"). Advanced: beats 1–16 over 4 / 8 / 16, accent cells (Accent → Normal → Soft → Mute) with

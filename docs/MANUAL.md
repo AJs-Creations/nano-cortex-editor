@@ -261,7 +261,9 @@ Right-clicking a node offers **Bypass** / **Enable**, **Change effect…** and *
 ![The chain node menu: Bypass, Change effect… and Clear slot](images/node-menu.png)
 
 **Capture.** The amp knobs (**Gain**, **Bass**, **Mid**, **Treble**, **Level**) and **Capture volume**, then the
-**Captures on the pedal**: 25 slots. Click a slot to load it into the preset.
+**Captures on the pedal**: 25 slots. Click a slot to load it into the preset. **Level** is the Nano Cortex's
+device-wide master output (its physical **LEVEL** knob): it applies across all presets and is not stored per preset.
+Use **Capture volume** (−24.0 to +12.0 dB) for per-preset loudness; it is saved with the preset.
 
 **Load from library…** lists every capture stored in the pedal's library, factory captures first, then yours. Each
 row shows icons for the kind of capture (amp head, combo, pedal, preamp, rack, power amp, full rig, cab) and the
@@ -414,8 +416,11 @@ for microphone permission; that is only how browsers reveal output names. Nothin
 ![The Levels popover with Accent, Main ticks and Subdivisions sliders](images/metronome-levels.png)
 
 **Your own sounds** ([Settings](#12-settings) → Metronome → Sounds): the accent, the main beat and the subdivisions
-can each play a built-in sound or **Custom sample…**, a WAV, AIFF, MP3, M4A/AAC, FLAC or Ogg file up to 5 MB, played
-in mono and cut to its first 2 seconds. The app keeps its own copy of the file; **Reset** goes back to the built-in sound.
+can each play a built-in sound (**Click**, **Woodblock**, **Low Woodblock**, **Warm Click**, **Tick**, **Beep**,
+**Cowbell**) or **Custom sample…**, a WAV, AIFF, MP3, M4A/AAC, FLAC or Ogg file up to 5 MB, played in mono,
+peak-normalised to about 95 %, and cut to its first 2 seconds. All metronome audio runs through a soft-clipping
+limiter so 100 % volume is loud without digital clipping, and subdivisions sit a gentle major third above the main
+pitch. The app keeps its own copy of the file; **Reset** goes back to the built-in sound.
 
 **Follow the preset tempo** ([Settings](#12-settings) → Metronome): when on and connected, the metronome plays the
 current preset's tempo and follows preset changes, and changing the metronome's tempo writes it to the preset (Save
@@ -472,7 +477,8 @@ Open Settings with ⌘, (Ctrl+, on Windows), from the app menu, or with **Settin
   recolours the app icon too.
 - **Metronome**: output, volume, default tempo, **Follow the preset tempo**, beats per bar, which mode the panel
   **Opens in**, the Advanced defaults (pattern, subdivision, count-in and the three levels), and **Sounds**: for the
-  accent, the main beat and the subdivisions, a built-in sound (Click, Woodblock, Tick, Beep, Cowbell) or your own
+  accent, the main beat and the subdivisions, a built-in sound (Click, Woodblock, Low Woodblock, Warm Click, Tick, Beep,
+  Cowbell) or your own
   sample ([section 10](#10-metronome)), with ▶ to hear it.
 - **Connection**: **Reconnect to the last pedal at launch** and **Forget pedal**.
 - **Advanced**: **Check for updates automatically** (on by default; see Updates in
