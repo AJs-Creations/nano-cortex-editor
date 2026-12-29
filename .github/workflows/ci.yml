@@ -76,6 +76,7 @@ jobs:
         with:
           name: ux-test-output
           path: test-output/
+          retention-days: 7
 
   # The same UX test on Linux under a virtual display. Not one of the required checks on staging/main.
   ux-test-linux:
@@ -101,3 +102,4 @@ jobs:
         with:
           name: ux-test-output-linux
           path: test-output/
+          retention-days: 7
