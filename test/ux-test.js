@@ -460,8 +460,8 @@ async function run() {
     const cap = document.querySelector('[data-fk="cap-vol"]');
     const tag = lvl && lvl.querySelector('.knob-tag');
     return !!(lvl && cap && lvl.classList.contains('device-wide') && tag && tag.textContent === 'Device-wide'
-      && /Master output volume/i.test(lvl.title) && /not stored per preset/i.test(lvl.title)
-      && /Capture volume/i.test(lvl.title) && /Per-preset loudness/i.test(cap.title) && /Saved with the preset/i.test(cap.title));
+      && /Drag or scroll to adjust/i.test(lvl.title) && /Master output volume/i.test(lvl.title) && /not stored per preset/i.test(lvl.title)
+      && /Capture volume/i.test(lvl.title) && /Drag or scroll to adjust/i.test(cap.title) && /Per-preset loudness/i.test(cap.title) && /Saved with the preset/i.test(cap.title));
   })()`));
   await drag('[data-fk="amp-gain"] svg', 40, [], async () => {
     const live = await waitFor(async () => (await txSince(n0)).some(t => /Amp gain/.test(t)));
@@ -3168,7 +3168,7 @@ async function run() {
   await click('[data-fk="set-play-main"]');
   await checkSoon('▶ plays Warm Click', async () => (await js('__metro.state.lastVoice')) === 'warmClick');
   check('subdivision pitch ratio is 1.25 (major third)', await M('m.ROLE_MIX.sub.pitch === 1.25'), await M('String(m.ROLE_MIX.sub.pitch)'));
-  // Offline render check: peak <= 1.0 across all 7 voices through master bus, lower pitch for new voices, and >= +5.5 dB RMS lift vs old envelope.
+  // Offline render check: peak <= 0.95 across all 7 voices at 48 kHz & 44.1 kHz, >= +6 dB click RMS lift, preserved accent/normal contrast (>= 2.0 dB), lower pitch for new voices, and capped sample normalization.
   const dsp = await js(`(async () => {
     const stats = (buf) => {
       const d = buf.getChannelData(0);
@@ -3192,29 +3192,46 @@ async function run() {
       return stats(await ctx.startRendering());
     };
     const voices = {};
+    const voices44 = {};
     for (const id of __metro.VOICE_IDS) {
       voices[id] = {
-        norm: stats(await __metro.renderVoiceOffline(id, { accent: false, vol: 1 })),
-        acc: stats(await __metro.renderVoiceOffline(id, { accent: true, vol: 1 })),
+        norm: stats(await __metro.renderVoiceOffline(id, { accent: false, vol: 1, sampleRate: 48000 })),
+        acc: stats(await __metro.renderVoiceOffline(id, { accent: true, vol: 1, sampleRate: 48000 })),
+      };
+      voices44[id] = {
+        norm: stats(await __metro.renderVoiceOffline(id, { accent: false, vol: 1, sampleRate: 44100 })),
+        acc: stats(await __metro.renderVoiceOffline(id, { accent: true, vol: 1, sampleRate: 44100 })),
       };
     }
     const oc = await oldClick(false), oca = await oldClick(true);
     const liftNorm = 20 * Math.log10(voices.click.norm.rms / oc.rms);
     const liftAcc = 20 * Math.log10(voices.click.acc.rms / oca.rms);
-    // Quiet buffer peak-normalizes to ~0.95; near-silence stays untouched.
+    const contrastClick = 20 * Math.log10(voices.click.acc.rms / voices.click.norm.rms);
+    const contrastClick60 = 20 * Math.log10(
+      stats(await __metro.renderVoiceOffline('click', { accent: true, vol: 0.6 })).rms /
+      stats(await __metro.renderVoiceOffline('click', { accent: false, vol: 0.6 })).rms
+    );
+    // Quiet buffer peak-normalizes to ~0.95; very quiet (-60 dBFS) caps at +30 dB; near-silence stays untouched.
     const quiet = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
     quiet.getChannelData(0).fill(0.2);
     const qNorm = __metro.prepSample(quiet).getChannelData(0)[100];
+    const veryQuiet = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
+    veryQuiet.getChannelData(0).fill(0.001);
+    const vqNorm = __metro.prepSample(veryQuiet).getChannelData(0)[100];
     const silent = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
     silent.getChannelData(0).fill(0.00001);
     const sNorm = __metro.prepSample(silent).getChannelData(0)[100];
-    return { voices, liftNorm, liftAcc, qNorm, sNorm };
+    return { voices, voices44, liftNorm, liftAcc, contrastClick, contrastClick60, qNorm, vqNorm, sNorm, maxGain: __metro.SAMPLE_MAX_GAIN };
   })()`);
-  const allBounded = Object.values(dsp.voices).every(v => v.norm.finite && v.acc.finite && v.norm.peak <= 1.0 && v.acc.peak <= 1.0 && v.norm.rms > 0.01);
-  check('metronome master bus keeps all 7 voices bounded (peak <= 1.0, finite, audible)', allBounded, JSON.stringify(Object.fromEntries(Object.entries(dsp.voices).map(([k, v]) => [k, { pN: +v.norm.peak.toFixed(3), pA: +v.acc.peak.toFixed(3), rN: +v.norm.rms.toFixed(3) }]))));
+  const allBounded = [...Object.values(dsp.voices), ...Object.values(dsp.voices44)].every(v => v.norm.finite && v.acc.finite && v.norm.peak <= 0.95 && v.acc.peak <= 0.95 && v.norm.rms > 0.01);
+  check('metronome voice bus keeps all 7 voices bounded at 48 kHz and 44.1 kHz (peak <= 0.95, finite, audible)', allBounded, JSON.stringify({
+    r48: Object.fromEntries(Object.entries(dsp.voices).map(([k, v]) => [k, { pN: +v.norm.peak.toFixed(3), pA: +v.acc.peak.toFixed(3), rN: +v.norm.rms.toFixed(3) }])),
+    r44: Object.fromEntries(Object.entries(dsp.voices44).map(([k, v]) => [k, { pN: +v.norm.peak.toFixed(3), pA: +v.acc.peak.toFixed(3) }])),
+  }));
   check('metronome loudness lift is >= +6 dB RMS on normal and accent click vs old graph', dsp.liftNorm >= 6 && dsp.liftAcc >= 6, `norm=+${dsp.liftNorm.toFixed(1)}dB acc=+${dsp.liftAcc.toFixed(1)}dB`);
+  check('metronome preserves accent vs normal contrast (>= 2.0 dB at 100% and 60%)', dsp.contrastClick >= 2.0 && dsp.contrastClick60 >= 2.0, `100%=${dsp.contrastClick.toFixed(2)}dB 60%=${dsp.contrastClick60.toFixed(2)}dB`);
   check('lowWoodblock and warmClick are lower-pitched than woodblock and click', dsp.voices.lowWoodblock.norm.zc < dsp.voices.woodblock.norm.zc && dsp.voices.warmClick.norm.zc < dsp.voices.click.norm.zc, `zc lowWood=${dsp.voices.lowWoodblock.norm.zc} vs wood=${dsp.voices.woodblock.norm.zc}, warm=${dsp.voices.warmClick.norm.zc} vs click=${dsp.voices.click.norm.zc}`);
-  check('prepSample peak-normalizes quiet sample to ~0.95 and leaves near-silence untouched', Math.abs(dsp.qNorm - 0.95) < 1e-4 && Math.abs(dsp.sNorm - 0.00001) < 1e-6, `q=${dsp.qNorm} s=${dsp.sNorm}`);
+  check('prepSample peak-normalizes quiet sample to ~0.95, caps gain at +30 dB, and leaves near-silence untouched', Math.abs(dsp.qNorm - 0.95) < 1e-4 && Math.abs(dsp.vqNorm - 0.001 * dsp.maxGain) < 1e-5 && dsp.vqNorm < 0.05 && Math.abs(dsp.sNorm - 0.00001) < 1e-6, `q=${dsp.qNorm} vq=${dsp.vqNorm} s=${dsp.sNorm}`);
   await setSel('set-sound-main', 'woodblock');
   check('each role\'s sound is stored with the metronome settings', await js('(() => { const m = JSON.parse(localStorage.getItem("metronome")); return m.sounds.main === "woodblock" && m.sounds.accent === "click" && m.sounds.sub === "click" && !("sound" in m); })()'));
   await js('{ const b = document.querySelector(\'[data-fk="set-bpm"]\'); b.value = "200"; b.dispatchEvent(new Event("change")); const v = document.querySelector(\'[data-fk="set-volume"]\'); v.value = "0.4"; v.dispatchEvent(new Event("input")); }');

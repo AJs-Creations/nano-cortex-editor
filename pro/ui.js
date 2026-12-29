@@ -1187,40 +1187,39 @@
     try { await audio.setSinkId(metro.output || ''); }
     catch (err) { log('Metronome output: could not switch (' + err.message + '), using the system default.'); metro.output = ''; saveMetro(); }
   }
-  // Master bus: gain boost + soft-clipping limiter targeting ~-0.5 dBFS so 100% is genuinely loud with zero clipping.
-  const METRO_MASTER_GAIN = 2.4;
+  // Per-voice soft-clipping bus for built-in synth voices: gain boost + tanh curve targeting ~-0.5 dBFS (~0.944).
+  // Applied BEFORE role/volume gain so accent vs normal, soft vs normal, and Levels sliders keep full dynamic contrast.
+  // oversample='none' avoids Chromium's 2x downsampling filter overshoot (> 1.0) on saturated square edges.
+  // Custom samples bypass this drive completely so user recordings stay transparent.
+  const METRO_VOICE_DRIVE = 2.4;
+  const METRO_NORMAL_SCALE = 0.72;   // ~2.85 dB accent vs normal contrast at every volume
   const METRO_MASTER_LIMIT = Math.pow(10, -0.5 / 20);   // ~0.944 (-0.5 dBFS)
   function softClipCurve(limit = METRO_MASTER_LIMIT, n = 4097) {
     const curve = new Float32Array(n);
     const mid = (n - 1) / 2;
     for (let i = 0; i < n; i++) {
       const x = ((i - mid) / mid) * 4;
-      curve[i] = limit * Math.tanh((x * METRO_MASTER_GAIN) / limit);
+      curve[i] = limit * Math.tanh((x * METRO_VOICE_DRIVE) / limit);
     }
     return curve;
   }
-  function createMasterBus(ctx) {
+  const SOFT_CLIP_CURVE = softClipCurve(METRO_MASTER_LIMIT);
+  function createVoiceBus(ctx) {
     // Web Audio WaveShaperNode clamps its input to [-1, 1] before looking up the curve, so scale the input into
     // [-1, 1] with a headroom factor (1 / 4) and multiply the drive inside the curve so peaks up to 4.0 soft-clip smoothly.
     const gain = ctx.createGain();
     gain.gain.value = 0.25;
     const shaper = ctx.createWaveShaper();
-    shaper.curve = softClipCurve(METRO_MASTER_LIMIT);
-    shaper.oversample = '2x';
+    shaper.curve = SOFT_CLIP_CURVE;
+    shaper.oversample = 'none';
     gain.connect(shaper);
-    shaper.connect(ctx.destination);
     return { input: gain, output: shaper, gain, shaper };
   }
-  let audio = null, masterBus = null, metroTimer = null, noiseBuf = null;
+  let audio = null, metroTimer = null, noiseBuf = null;
   function ensureAudio() {
-    if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); masterBus = null; applyOutput(); }
+    if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); applyOutput(); }
     if (audio.state === 'suspended') audio.resume();
     return audio;
-  }
-  function ensureMasterBus() {
-    ensureAudio();
-    if (!masterBus) masterBus = createMasterBus(audio);
-    return masterBus.input;
   }
   // Click sounds, synthesized from Web Audio nodes (no sample files). `p` scales the pitch
   // (subdivision ticks use a higher variant of the same sound). Each click's nodes end in `voiceOut`, the click's own
@@ -1253,38 +1252,38 @@
   }
   const VOICES = {
     click: { name: 'Click', play(at, accent, vol, p = 1) {   // classic square blip
-      tone(at, 'square', (accent ? 1200 : 800) * p, envelope(at, vol * (accent ? 1 : 0.88), 0.0015, 0.058, 0.005), 0.075);
+      tone(at, 'square', (accent ? 1200 : 800) * p, envelope(at, vol, 0.0015, 0.075, 0.008), 0.095);
     } },
-    woodblock: { name: 'Woodblock', play(at, accent, vol, p = 1) {   // resonant 800 Hz (accent 1.2 kHz), sharp attack, ~45 ms decay
+    woodblock: { name: 'Woodblock', play(at, accent, vol, p = 1) {   // resonant 800 Hz (accent 1.2 kHz), sharp attack, ~55 ms decay
       const f = (accent ? 1200 : 800) * p;
-      const g = envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.045, 0.004);
-      const o = tone(at, 'sine', f * 1.08, g, 0.065);
+      const g = envelope(at, vol, 0.0015, 0.055, 0.006);
+      const o = tone(at, 'sine', f * 1.08, g, 0.075);
       o.frequency.exponentialRampToValueAtTime(f, at + 0.01);
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = 10;
-      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 0.65 : 0.55), 0.0005, 0.012, 0.001)); n.start(at); n.stop(at + 0.025);
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * 0.6, 0.0005, 0.012, 0.001)); n.start(at); n.stop(at + 0.025);
     } },
     lowWoodblock: { name: 'Low Woodblock', play(at, accent, vol, p = 1) {   // warm woody body: 440->380 Hz (accent 640->560 Hz) + knock
       const f0 = (accent ? 640 : 440) * p;
       const f1 = (accent ? 560 : 380) * p;
-      const g = envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.05, 0.004);
-      const o = tone(at, 'sine', f0, g, 0.07);
+      const g = envelope(at, vol, 0.0015, 0.06, 0.006);
+      const o = tone(at, 'sine', f0, g, 0.08);
       o.frequency.exponentialRampToValueAtTime(f1, at + 0.01);
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f1 * 1.4; bp.Q.value = 5;
-      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 0.65 : 0.55), 0.0005, 0.01, 0.001)); n.start(at); n.stop(at + 0.025);
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * 0.6, 0.0005, 0.01, 0.001)); n.start(at); n.stop(at + 0.025);
     } },
     warmClick: { name: 'Warm Click', play(at, accent, vol, p = 1) {   // warm pitched triangle (587 / 880 Hz), lowpass-smoothed
       const f = (accent ? 880 : 587) * p;
       const lp = audio.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = f * 3.2; lp.Q.value = 0.7;
-      lp.connect(envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.045, 0.004));
-      tone(at, 'triangle', f, lp, 0.065);
+      lp.connect(envelope(at, vol, 0.0015, 0.06, 0.006));
+      tone(at, 'triangle', f, lp, 0.08);
     } },
     tick: { name: 'Tick', play(at, accent, vol, p = 1) {   // short band-passed noise burst around 4 kHz
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = (accent ? 5000 : 4000) * p; bp.Q.value = 2.5;
-      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 1.8 : 1.55), 0.0005, 0.022, 0.003)); n.start(at); n.stop(at + 0.035);
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * 1.8, 0.0005, 0.026, 0.004)); n.start(at); n.stop(at + 0.04);
     } },
     beep: { name: 'Beep', play(at, accent, vol, p = 1) {   // longer 880 Hz sine, accent an octave up
       const g = audio.createGain();
-      const top = Math.max(0.0002, vol * (accent ? 0.9 : 0.8));
+      const top = Math.max(0.0002, vol * 0.9);
       g.gain.setValueAtTime(0.0001, at);
       g.gain.linearRampToValueAtTime(top, at + 0.004);
       g.gain.setValueAtTime(top, at + 0.09);
@@ -1295,7 +1294,7 @@
     cowbell: { name: 'Cowbell', play(at, accent, vol, p = 1) {   // two detuned square partials ~560/845 Hz through a band-pass, short
       const k = (accent ? 1.19 : 1) * p;
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 800 * k; bp.Q.value = 3;
-      bp.connect(envelope(at, vol * (accent ? 1.35 : 1.2), 0.001, 0.09, 0.004));
+      bp.connect(envelope(at, vol * 1.35, 0.001, 0.09, 0.005));
       tone(at, 'square', 560 * k, bp, 0.115); tone(at, 'square', 845 * k, bp, 0.115);
     } },
   };
@@ -1362,15 +1361,16 @@
     if (!buf || !buf.length) throw new Error('not audio');
     return buf;
   }
-  // What plays: mono (the channels averaged and peak-normalised to ~0.95), the first 2 s, with a 5 ms fade where it was cut.
+  // What plays: mono (the channels averaged and peak-normalised to ~0.95, capped at +30 dB), the first 2 s, with a 5 ms fade where it was cut.
   const SAMPLE_PEAK = 0.95;
+  const SAMPLE_MAX_GAIN = Math.pow(10, 30 / 20);   // +30 dB (~31.62x) so nearly silent noisy files are not over-boosted
   function prepSample(buf) {
     const max = Math.round(buf.sampleRate * SAMPLE_MAX_S), len = Math.min(buf.length, max), n = buf.numberOfChannels;
     const d = new Float32Array(len);
     for (let c = 0; c < n; c++) { const x = buf.getChannelData(c); for (let i = 0; i < len; i++) d[i] += x[i] / n; }
     let peak = 0;
     for (let i = 0; i < len; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
-    if (peak > 1e-4) { const s = SAMPLE_PEAK / peak; for (let i = 0; i < len; i++) d[i] *= s; }
+    if (peak > 1e-4) { const s = Math.min(SAMPLE_PEAK / peak, SAMPLE_MAX_GAIN); for (let i = 0; i < len; i++) d[i] *= s; }
     if (buf.length > max) { const fade = Math.min(len, Math.round(buf.sampleRate * 0.005)); for (let i = 0; i < fade; i++) d[len - 1 - i] *= i / fade; }
     const out = new AudioBuffer({ numberOfChannels: 1, length: len, sampleRate: buf.sampleRate });
     out.copyToChannel(d, 0);
@@ -1443,13 +1443,14 @@
     const m = ROLE_MIX[role];
     if (!m) return null;
     const buf = sampleBufs[m.sound];
-    if (buf) return { id: 'sample', buffer: buf, play: (at, gain) => playSample(buf, at, gain) };
+    if (buf) return { id: 'sample', isSample: true, buffer: buf, play: (at, gain) => playSample(buf, at, gain) };
     const id = VOICES[metro.sounds[m.sound]] ? metro.sounds[m.sound] : 'click';
-    return { id, play: (at, gain) => VOICES[id].play(at, m.accent, gain, m.pitch) };
+    return { id, isSample: false, accent: m.accent, play: (at, gain) => VOICES[id].play(at, m.accent, gain, m.pitch) };
   }
   // One click at `at`. Clicks don't overlap: the one still sounding is cut where this one starts (its own gain node
   // fades to 0 over 5 ms, a sample's source stops there), so long sounds never ring over each other. A muted or
-  // silent event cuts nothing. Returns the gain, the sound id and the click (the scheduler hangs its info on it).
+  // silent event cuts nothing. Built-in voices saturate through createVoiceBus BEFORE role/volume gain so accent vs
+  // normal, soft vs normal, and Levels sliders keep full dynamic contrast; custom samples bypass the drive cleanly.
   const CUT_S = 0.005;
   let sounding = null;   // { out, node, at, info }
   function click(at, role) {
@@ -1463,10 +1464,20 @@
       if (sounding.info) sounding.info.cut = at + CUT_S;
     }
     const out = audio.createGain();
-    out.connect(ensureMasterBus());
-    voiceOut = out;
+    out.connect(audio.destination);
     let node = null;
-    try { node = src.play(at, gain) || null; } finally { voiceOut = null; }
+    if (src.isSample) {
+      voiceOut = out;
+      try { node = src.play(at, gain) || null; } finally { voiceOut = null; }
+    } else {
+      const bus = createVoiceBus(audio);
+      const level = audio.createGain();
+      level.gain.value = gain * (src.accent ? 1 : METRO_NORMAL_SCALE);
+      bus.output.connect(level);
+      level.connect(out);
+      voiceOut = bus.input;
+      try { node = src.play(at, 1) || null; } finally { voiceOut = null; }
+    }
     sounding = { out, node, at, info: null };
     return { gain, sound: src.id, handle: sounding };
   }
@@ -1825,9 +1836,18 @@
     const prevAudio = audio, prevOut = voiceOut, prevNoise = noiseBuf;
     try {
       audio = ctx; noiseBuf = null;
-      const bus = useBus ? createMasterBus(ctx) : null;
-      voiceOut = bus ? bus.input : ctx.destination;
-      v.play(0, accent, vol, pitch);
+      if (useBus) {
+        const bus = createVoiceBus(ctx);
+        const level = ctx.createGain();
+        level.gain.value = vol * (accent ? 1 : METRO_NORMAL_SCALE);
+        bus.output.connect(level);
+        level.connect(ctx.destination);
+        voiceOut = bus.input;
+        v.play(0, accent, 1, pitch);
+      } else {
+        voiceOut = ctx.destination;
+        v.play(0, accent, vol, pitch);
+      }
     } finally {
       audio = prevAudio; voiceOut = prevOut; noiseBuf = prevNoise;
     }
@@ -1835,7 +1855,8 @@
   }
   window.__metro = {
     state: metro, start: startMetro, stop: stopMetro, tap: tapTempo, setBpm, setMode: setMetroMode, listOutputs, VOICES, VOICE_IDS, ROLE_MIX,
-    MASTER_GAIN: METRO_MASTER_GAIN, MASTER_LIMIT: METRO_MASTER_LIMIT, SAMPLE_PEAK, prepSample, createMasterBus, softClipCurve, renderVoiceOffline,
+    VOICE_DRIVE: METRO_VOICE_DRIVE, NORMAL_SCALE: METRO_NORMAL_SCALE, MASTER_LIMIT: METRO_MASTER_LIMIT, SAMPLE_PEAK, SAMPLE_MAX_GAIN,
+    prepSample, createVoiceBus, softClipCurve, renderVoiceOffline,
     ROLE, PATTERNS: METRO_PATTERNS, patternCells, barEvents: metroBarEvents, rampBpm: metroRampBpm, normSetup, effectiveBpm, soundFor, roleGain,
     // Custom samples: the decoded buffers, the AIFF reader, and the test's bridge (setting it runs the launch-time load).
     samples: { buffers: sampleBufs, decode: decodeSample, readAiff, setBridge: (b) => { samples.bridge = b; return loadSamples(); } },
@@ -5864,7 +5885,8 @@
     const snap = (v) => roundToStep(clamp(v, min, max), step);
     const zero = min < 0 && max > 0 ? toNorm(0) : 0;
 
-    const tip = o.locked ? (o.title ? o.lockedTip + ' — ' + o.title : o.lockedTip) : (o.title || 'Drag or scroll to adjust. Shift for fine control. Double-click to reset.');
+    const BASE_KNOB_TIP = 'Drag or scroll to adjust. Shift for fine control. Double-click to reset.';
+    const tip = o.locked ? (o.title ? o.lockedTip + ' — ' + o.title : o.lockedTip) : (o.title ? BASE_KNOB_TIP + ' ' + o.title : BASE_KNOB_TIP);
     const root = el('div', {
       class: 'knob' + (o.locked ? ' locked' : '') + (o.cls ? ' ' + o.cls : ''),
       style: '--c:' + o.color,
