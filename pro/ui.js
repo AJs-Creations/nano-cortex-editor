@@ -1079,7 +1079,7 @@
   // sample, which replaces it (metro.samples[role] = { name }; the copy lives in the shell, src/metro-samples.js).
   const SOUND_ROLES = [['accent', 'Accent'], ['main', 'Main beat'], ['sub', 'Subdivision']];
   const soundDefaults = (v = 'click') => ({ accent: v, main: v, sub: v });
-  const VOICE_IDS = ['click', 'woodblock', 'tick', 'beep', 'cowbell'];   // the built-in voices (VOICES below), in menu order
+  const VOICE_IDS = ['click', 'woodblock', 'lowWoodblock', 'warmClick', 'tick', 'beep', 'cowbell'];   // the built-in voices (VOICES below), in menu order
 
   // Off-beat position inside a beat. Swing 0 % is straight; 100 % moves the off-beat to the
   // triplet position (2/3 for eighths; each sixteenth pair likewise inside its half beat).
@@ -1187,21 +1187,52 @@
     try { await audio.setSinkId(metro.output || ''); }
     catch (err) { log('Metronome output: could not switch (' + err.message + '), using the system default.'); metro.output = ''; saveMetro(); }
   }
-  let audio = null, metroTimer = null, noiseBuf = null;
+  // Master bus: gain boost + soft-clipping limiter targeting ~-0.5 dBFS so 100% is genuinely loud with zero clipping.
+  const METRO_MASTER_GAIN = 2.4;
+  const METRO_MASTER_LIMIT = Math.pow(10, -0.5 / 20);   // ~0.944 (-0.5 dBFS)
+  function softClipCurve(limit = METRO_MASTER_LIMIT, n = 4097) {
+    const curve = new Float32Array(n);
+    const mid = (n - 1) / 2;
+    for (let i = 0; i < n; i++) {
+      const x = ((i - mid) / mid) * 4;
+      curve[i] = limit * Math.tanh((x * METRO_MASTER_GAIN) / limit);
+    }
+    return curve;
+  }
+  function createMasterBus(ctx) {
+    // Web Audio WaveShaperNode clamps its input to [-1, 1] before looking up the curve, so scale the input into
+    // [-1, 1] with a headroom factor (1 / 4) and multiply the drive inside the curve so peaks up to 4.0 soft-clip smoothly.
+    const gain = ctx.createGain();
+    gain.gain.value = 0.25;
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = softClipCurve(METRO_MASTER_LIMIT);
+    shaper.oversample = '2x';
+    gain.connect(shaper);
+    shaper.connect(ctx.destination);
+    return { input: gain, output: shaper, gain, shaper };
+  }
+  let audio = null, masterBus = null, metroTimer = null, noiseBuf = null;
   function ensureAudio() {
-    if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); applyOutput(); }
+    if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); masterBus = null; applyOutput(); }
     if (audio.state === 'suspended') audio.resume();
     return audio;
+  }
+  function ensureMasterBus() {
+    ensureAudio();
+    if (!masterBus) masterBus = createMasterBus(audio);
+    return masterBus.input;
   }
   // Click sounds, synthesized from Web Audio nodes (no sample files). `p` scales the pitch
   // (subdivision ticks use a higher variant of the same sound). Each click's nodes end in `voiceOut`, the click's own
   // gain node (see click()), so the next click can cut it.
   let voiceOut = null;
-  const envelope = (at, peak, attack, decay) => {
+  const envelope = (at, peak, attack, decay, hold = 0.004) => {
     const g = audio.createGain();
+    const top = Math.max(0.0002, peak);
     g.gain.setValueAtTime(0.0001, at);
-    g.gain.linearRampToValueAtTime(Math.max(0.0002, peak), at + attack);
-    g.gain.exponentialRampToValueAtTime(0.0001, at + attack + decay);
+    g.gain.linearRampToValueAtTime(top, at + attack);
+    if (hold > 0) g.gain.setValueAtTime(top, at + attack + hold);
+    g.gain.exponentialRampToValueAtTime(0.001, at + attack + hold + decay);
     g.connect(voiceOut || audio.destination);
     return g;
   };
@@ -1221,35 +1252,51 @@
     return src;
   }
   const VOICES = {
-    click: { name: 'Click', play(at, accent, vol, p = 1) {   // today's square blip
-      tone(at, 'square', (accent ? 1200 : 800) * p, envelope(at, vol * (accent ? 1 : 0.7), 0.002, 0.058), 0.07);
+    click: { name: 'Click', play(at, accent, vol, p = 1) {   // classic square blip
+      tone(at, 'square', (accent ? 1200 : 800) * p, envelope(at, vol * (accent ? 1 : 0.88), 0.0015, 0.058, 0.005), 0.075);
     } },
-    woodblock: { name: 'Woodblock', play(at, accent, vol, p = 1) {   // resonant 800 Hz (accent 1.2 kHz), sharp attack, ~40 ms decay
+    woodblock: { name: 'Woodblock', play(at, accent, vol, p = 1) {   // resonant 800 Hz (accent 1.2 kHz), sharp attack, ~45 ms decay
       const f = (accent ? 1200 : 800) * p;
-      const g = envelope(at, vol * (accent ? 1 : 0.75), 0.001, 0.04);
-      const o = tone(at, 'sine', f * 1.08, g, 0.06);
+      const g = envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.045, 0.004);
+      const o = tone(at, 'sine', f * 1.08, g, 0.065);
       o.frequency.exponentialRampToValueAtTime(f, at + 0.01);
-      const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = 12;
-      const n = noise(); n.connect(bp).connect(envelope(at, vol * 0.5, 0.0005, 0.012)); n.start(at); n.stop(at + 0.02);
+      const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f; bp.Q.value = 10;
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 0.65 : 0.55), 0.0005, 0.012, 0.001)); n.start(at); n.stop(at + 0.025);
+    } },
+    lowWoodblock: { name: 'Low Woodblock', play(at, accent, vol, p = 1) {   // warm woody body: 440->380 Hz (accent 640->560 Hz) + knock
+      const f0 = (accent ? 640 : 440) * p;
+      const f1 = (accent ? 560 : 380) * p;
+      const g = envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.05, 0.004);
+      const o = tone(at, 'sine', f0, g, 0.07);
+      o.frequency.exponentialRampToValueAtTime(f1, at + 0.01);
+      const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f1 * 1.4; bp.Q.value = 5;
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 0.65 : 0.55), 0.0005, 0.01, 0.001)); n.start(at); n.stop(at + 0.025);
+    } },
+    warmClick: { name: 'Warm Click', play(at, accent, vol, p = 1) {   // warm pitched triangle (587 / 880 Hz), lowpass-smoothed
+      const f = (accent ? 880 : 587) * p;
+      const lp = audio.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = f * 3.2; lp.Q.value = 0.7;
+      lp.connect(envelope(at, vol * (accent ? 1 : 0.9), 0.0015, 0.045, 0.004));
+      tone(at, 'triangle', f, lp, 0.065);
     } },
     tick: { name: 'Tick', play(at, accent, vol, p = 1) {   // short band-passed noise burst around 4 kHz
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = (accent ? 5000 : 4000) * p; bp.Q.value = 2.5;
-      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 1.6 : 1.1), 0.0005, 0.018)); n.start(at); n.stop(at + 0.03);
+      const n = noise(); n.connect(bp).connect(envelope(at, vol * (accent ? 1.8 : 1.55), 0.0005, 0.022, 0.003)); n.start(at); n.stop(at + 0.035);
     } },
     beep: { name: 'Beep', play(at, accent, vol, p = 1) {   // longer 880 Hz sine, accent an octave up
       const g = audio.createGain();
+      const top = Math.max(0.0002, vol * (accent ? 0.9 : 0.8));
       g.gain.setValueAtTime(0.0001, at);
-      g.gain.linearRampToValueAtTime(vol * (accent ? 0.9 : 0.7), at + 0.005);
-      g.gain.setValueAtTime(vol * (accent ? 0.9 : 0.7), at + 0.09);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + 0.13);
+      g.gain.linearRampToValueAtTime(top, at + 0.004);
+      g.gain.setValueAtTime(top, at + 0.09);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.135);
       g.connect(voiceOut || audio.destination);
-      tone(at, 'sine', (accent ? 1760 : 880) * p, g, 0.14);
+      tone(at, 'sine', (accent ? 1760 : 880) * p, g, 0.15);
     } },
     cowbell: { name: 'Cowbell', play(at, accent, vol, p = 1) {   // two detuned square partials ~560/845 Hz through a band-pass, short
       const k = (accent ? 1.19 : 1) * p;
       const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 800 * k; bp.Q.value = 3;
-      bp.connect(envelope(at, vol * (accent ? 1.1 : 0.8), 0.001, 0.09));
-      tone(at, 'square', 560 * k, bp, 0.11); tone(at, 'square', 845 * k, bp, 0.11);
+      bp.connect(envelope(at, vol * (accent ? 1.35 : 1.2), 0.001, 0.09, 0.004));
+      tone(at, 'square', 560 * k, bp, 0.115); tone(at, 'square', 845 * k, bp, 0.115);
     } },
   };
   // Per role: which Levels slider scales it, a fixed trim, which sound plays it (Settings → Metronome → Sounds), and how
@@ -1258,7 +1305,7 @@
     accent: { level: 'accent', sound: 'accent', trim: 1, accent: true, pitch: 1 },
     normal: { level: 'main', sound: 'main', trim: 1, accent: false, pitch: 1 },
     soft: { level: 'main', sound: 'main', trim: 0.45, accent: false, pitch: 1 },
-    sub: { level: 'sub', sound: 'sub', trim: 0.5, accent: false, pitch: 1.5 },
+    sub: { level: 'sub', sound: 'sub', trim: 0.5, accent: false, pitch: 1.25 },
   };
   const roleGain = (role) => { const m = ROLE_MIX[role]; return m ? metro.volume * metro.levels[m.level] * m.trim : 0; };
 
@@ -1315,11 +1362,15 @@
     if (!buf || !buf.length) throw new Error('not audio');
     return buf;
   }
-  // What plays: mono (the channels averaged, not normalised), the first 2 s, with a 5 ms fade where it was cut.
+  // What plays: mono (the channels averaged and peak-normalised to ~0.95), the first 2 s, with a 5 ms fade where it was cut.
+  const SAMPLE_PEAK = 0.95;
   function prepSample(buf) {
     const max = Math.round(buf.sampleRate * SAMPLE_MAX_S), len = Math.min(buf.length, max), n = buf.numberOfChannels;
     const d = new Float32Array(len);
     for (let c = 0; c < n; c++) { const x = buf.getChannelData(c); for (let i = 0; i < len; i++) d[i] += x[i] / n; }
+    let peak = 0;
+    for (let i = 0; i < len; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
+    if (peak > 1e-4) { const s = SAMPLE_PEAK / peak; for (let i = 0; i < len; i++) d[i] *= s; }
     if (buf.length > max) { const fade = Math.min(len, Math.round(buf.sampleRate * 0.005)); for (let i = 0; i < fade; i++) d[len - 1 - i] *= i / fade; }
     const out = new AudioBuffer({ numberOfChannels: 1, length: len, sampleRate: buf.sampleRate });
     out.copyToChannel(d, 0);
@@ -1412,7 +1463,7 @@
       if (sounding.info) sounding.info.cut = at + CUT_S;
     }
     const out = audio.createGain();
-    out.connect(audio.destination);
+    out.connect(ensureMasterBus());
     voiceOut = out;
     let node = null;
     try { node = src.play(at, gain) || null; } finally { voiceOut = null; }
@@ -1767,8 +1818,24 @@
   $('metroOut').addEventListener('pointerdown', async () => { if (!metro.outputs.length || metro.outputs.some(o => /^Output \d+$/.test(o.label))) { await listOutputs(true); renderMetro(); } });
   $('metroOut').addEventListener('change', (e) => { metro.output = e.target.value; saveMetro(); applyOutput(); });
   listOutputs(false).then(renderMetro);
+  async function renderVoiceOffline(id, { accent = false, vol = 1, pitch = 1, duration = 0.25, sampleRate = 48000, useBus = true } = {}) {
+    const v = VOICES[id];
+    if (!v) throw new Error('unknown voice: ' + id);
+    const ctx = new OfflineAudioContext(1, Math.round(sampleRate * duration), sampleRate);
+    const prevAudio = audio, prevOut = voiceOut, prevNoise = noiseBuf;
+    try {
+      audio = ctx; noiseBuf = null;
+      const bus = useBus ? createMasterBus(ctx) : null;
+      voiceOut = bus ? bus.input : ctx.destination;
+      v.play(0, accent, vol, pitch);
+    } finally {
+      audio = prevAudio; voiceOut = prevOut; noiseBuf = prevNoise;
+    }
+    return ctx.startRendering();
+  }
   window.__metro = {
-    state: metro, start: startMetro, stop: stopMetro, tap: tapTempo, setBpm, setMode: setMetroMode, listOutputs, VOICES,
+    state: metro, start: startMetro, stop: stopMetro, tap: tapTempo, setBpm, setMode: setMetroMode, listOutputs, VOICES, VOICE_IDS, ROLE_MIX,
+    MASTER_GAIN: METRO_MASTER_GAIN, MASTER_LIMIT: METRO_MASTER_LIMIT, SAMPLE_PEAK, prepSample, createMasterBus, softClipCurve, renderVoiceOffline,
     ROLE, PATTERNS: METRO_PATTERNS, patternCells, barEvents: metroBarEvents, rampBpm: metroRampBpm, normSetup, effectiveBpm, soundFor, roleGain,
     // Custom samples: the decoded buffers, the AIFF reader, and the test's bridge (setting it runs the launch-time load).
     samples: { buffers: sampleBufs, decode: decodeSample, readAiff, setBridge: (b) => { samples.bridge = b; return loadSamples(); } },
@@ -5393,10 +5460,13 @@
     const out = [head(s, [], bypassSwitch('capture', state.capture.on))];
 
     // amp + level
+    const LEVEL_TIP = 'Master output volume of the Nano Cortex (its LEVEL knob). Applies across all presets and is not stored per preset. Use Capture volume for per-preset loudness.';
+    const CAP_VOL_TIP = 'Per-preset loudness (\u221224.0 to +12.0 dB). Saved with the preset.';
     const amp = el('div', { class: 'params' });
     [['gain', 'Gain'], ['bass', 'Bass'], ['mid', 'Mid'], ['treble', 'Treble'], ['level', 'Level']].forEach(([k, label]) => {
       amp.append(knobControl({
         fk: 'amp-' + k, label, color: s.color, locked: !state.capture.on, lockedTip: 'Capture is bypassed',
+        ...(k === 'level' ? { cls: 'device-wide', badge: 'Device-wide', title: LEVEL_TIP } : {}),
         min: 0, max: 255, step: 1, defaultValue: 128,
         get: () => state.amp[k],
         fmt: (v) => Math.round((v / 255) * 100) + '%',
@@ -5408,6 +5478,7 @@
     });
     amp.append(knobControl({
       fk: 'cap-vol', label: 'Capture volume', color: s.color, locked: !state.capture.on, lockedTip: 'Capture is bypassed',
+      title: CAP_VOL_TIP,
       min: -24, max: 12, step: 0.1, defaultValue: 0,
       get: () => Number(state.captureVolumeDb || 0),
       fmt: (v) => (v > 0 ? '+' : '') + Number(v).toFixed(1) + ' dB',
@@ -5793,14 +5864,15 @@
     const snap = (v) => roundToStep(clamp(v, min, max), step);
     const zero = min < 0 && max > 0 ? toNorm(0) : 0;
 
+    const tip = o.locked ? (o.title ? o.lockedTip + ' — ' + o.title : o.lockedTip) : (o.title || 'Drag or scroll to adjust. Shift for fine control. Double-click to reset.');
     const root = el('div', {
-      class: 'knob' + (o.locked ? ' locked' : ''),
+      class: 'knob' + (o.locked ? ' locked' : '') + (o.cls ? ' ' + o.cls : ''),
       style: '--c:' + o.color,
       tabindex: o.locked ? '-1' : '0',
       role: 'slider',
       'aria-label': o.label,
       'aria-valuemin': min, 'aria-valuemax': max,
-      title: o.locked ? o.lockedTip : 'Drag or scroll to adjust. Shift for fine control. Double-click to reset.',
+      title: tip,
       dataset: { fk: o.fk },
     });
     const svg = sv('svg', { viewBox: '0 0 54 54', 'aria-hidden': 'true' });
@@ -5809,9 +5881,10 @@
     const cap = sv('circle', { class: 'cap', cx: C, cy: C, r: 15, 'stroke-width': 1 });
     const ptr = sv('line', { class: 'ptr', 'stroke-width': 2.2, 'stroke-linecap': 'round' });
     svg.append(bg, arc, cap, ptr);
-    const label = el('div', { class: 'label', text: o.label });
+    const label = el('div', { class: 'label', text: o.label, ...(o.title ? { title: o.title } : {}) });
     let val = el('div', { class: 'val' });
-    root.append(label, svg, val);
+    const badge = o.badge ? el('span', { class: 'knob-tag', text: o.badge, ...(o.title ? { title: o.title } : {}) }) : null;
+    root.append(label, svg, val, ...(badge ? [badge] : []));
 
     // The knob belongs to the preset it was drawn for: once another one loads, nothing begun here may be sent to it. One
     // drawn while a preset loads still shows the last one's value, so nothing may start from it: the read redraws it.
