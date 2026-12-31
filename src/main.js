@@ -591,13 +591,14 @@ const { createPresetLibrary, defaultLibraryDir, checkSafeDir } = require('./pres
 let presetFiles = null;
 let presetLibrary = null;
 let presetLastDir = '';
+function documentsDir() {
+  try { return app.getPath('documents'); } catch { return null; }
+}
 function libraryDir() {
   if (typeof shellSettings.libraryDir === 'string' && shellSettings.libraryDir.trim() && path.isAbsolute(shellSettings.libraryDir.trim())) {
     return shellSettings.libraryDir.trim();
   }
-  let docs = null;
-  try { docs = app.getPath('documents'); } catch { /* fallback */ }
-  return defaultLibraryDir({ documentsDir: docs });
+  return defaultLibraryDir({ documentsDir: documentsDir() });
 }
 ipcMain.handle('preset-file', (e, op, arg) => {
   if (!fromEditor(e)) return null;
@@ -628,6 +629,7 @@ ipcMain.handle('preset-library', async (e, op, arg) => {
   if (!presetLibrary) {
     presetLibrary = createPresetLibrary({
       getDir: libraryDir,
+      getDocumentsDir: documentsDir,
       useDefaultDir: true,
       formatDir: path.join(__dirname, '..', 'format'),
       log: (m) => activityLog().write('[preset-library] ' + m),

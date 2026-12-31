@@ -58,6 +58,8 @@ jobs:
       - run: npm ci
       - run: npm run build:core
       - run: git diff --exit-code pro/core.js
+      - name: Windows lock path & reparse-tag tests
+        run: npm run test:lock
 
   ux-test:
     runs-on: macos-latest
