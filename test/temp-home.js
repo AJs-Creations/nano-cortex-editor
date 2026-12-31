@@ -13,6 +13,7 @@ process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
 for (const key of Object.keys(process.env)) if (key.startsWith('XDG_')) delete process.env[key];
 process.env.HOME = home;
 process.env.USERPROFILE = home;   // Windows
+process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');   // Windows lock files stay isolated too
 if (os.homedir() !== home) throw new Error('The tests could not get a temporary home folder: ' + os.homedir());
 
 module.exports = home;

@@ -4,7 +4,7 @@
 // Folder layout (shared with the native macOS edition and future iOS app):
 //   <libraryDir>/
 //     index.json                              # Local-only sidecar (tags, folders, favorites, notes, search cache)
-//     .index.lock                             # Persistent cross-process lock file (OS flock(LOCK_EX), never unlinked)
+//     .index.lock                             # Persistent cross-process lock file on macOS/Linux (OS flock(LOCK_EX), never unlinked; Windows stores locks under %LOCALAPPDATA%\Nano Cortex Editor\locks\)
 //     presets/<slug>-<short8>.nano-preset.json # Open nano-preset JSON (UTF-8, <= 256 KB; no capture data, no serial)
 //     backups/                                # Whole-pedal backups (Phase B)
 //     irs/                                    # Optional local cache of Cortex Cloud IR WAVs (NEVER captures)
@@ -116,24 +116,163 @@ const PYTHON_FLOCK_SCRIPT = [
   'sys.stdout.write("LOCKED\\n"); sys.stdout.flush(); sys.stdin.read()',
 ].join('\n');
 
+const WIN_REPARSE_TAGS = Object.freeze({
+  SYMLINK: 0xA000000C,        // IO_REPARSE_TAG_SYMLINK
+  MOUNT_POINT: 0xA0000003,    // IO_REPARSE_TAG_MOUNT_POINT (junction / volume mount point)
+  CLOUD: 0x9000001A,          // IO_REPARSE_TAG_CLOUD (0x9000001A..0x9000F01A via mask 0xFFFF0FFF)
+  CLOUD_INV_MASK: 0xFFFF0FFF, // ~IO_REPARSE_TAG_CLOUD_MASK (0x0000F000)
+  ONEDRIVE: 0x80000021,       // legacy IO_REPARSE_TAG_ONEDRIVE
+});
+
+function classifyWindowsReparseTag(tag) {
+  if (typeof tag !== 'number' || !Number.isInteger(tag) || tag < 0 || tag > 0xFFFFFFFF) {
+    return 'unknown';
+  }
+  const u = tag >>> 0;
+  if (u === WIN_REPARSE_TAGS.SYMLINK) return 'symlink';
+  if (u === WIN_REPARSE_TAGS.MOUNT_POINT) return 'junction';
+  if (((u & WIN_REPARSE_TAGS.CLOUD_INV_MASK) >>> 0) === WIN_REPARSE_TAGS.CLOUD) return 'cloud';
+  if (u === WIN_REPARSE_TAGS.ONEDRIVE) return 'cloud';
+  return 'unknown';
+}
+
+function isAllowedWindowsReparseTag(tag) {
+  return classifyWindowsReparseTag(tag) === 'cloud';
+}
+
+function canonicalizeWinLibraryKey(libraryDir, { realpathFn = fs.realpathSync, pMod = path.win32 } = {}) {
+  let abs = pMod.resolve(String(libraryDir).replace(/\//g, '\\'));
+  const suffix = [];
+  let cur = abs;
+  let resolved = null;
+  for (let i = 0; i < 64; i++) {
+    try {
+      resolved = realpathFn(cur);
+      break;
+    } catch {
+      const parent = pMod.dirname(cur);
+      if (!parent || parent === cur) break;
+      suffix.unshift(pMod.basename(cur));
+      cur = parent;
+    }
+  }
+  if (resolved !== null) {
+    abs = suffix.length ? pMod.join(resolved, ...suffix) : resolved;
+  }
+  let norm = abs.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!/^[a-zA-Z]:\/$/.test(norm)) {
+    norm = norm.replace(/\/+$/, '');
+  }
+  return norm.toLowerCase();
+}
+
+// Resolve the OS lock file path for a library folder.
+// - macOS / Linux: <libraryDir>/.index.lock (unchanged, preserving same-machine cross-app locking with LibraryStore.swift).
+// - Windows: %LOCALAPPDATA%\Nano Cortex Editor\locks\<sha256(canonicalKey)>.lock (outside OneDrive/synced folders).
+function resolveIndexLockPath(libraryDir, {
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+  lockDir = null,
+  fallbackLockBase = null,
+  realpathFn = fs.realpathSync,
+} = {}) {
+  if (platform !== 'win32') {
+    return path.join(libraryDir, '.index.lock');
+  }
+  const envLocal = env && typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim()
+    ? env.LOCALAPPDATA.trim()
+    : null;
+  const base = (typeof lockDir === 'string' && lockDir.trim())
+    ? lockDir.trim()
+    : (envLocal
+      || (typeof fallbackLockBase === 'string' && fallbackLockBase.trim() ? fallbackLockBase.trim() : null)
+      || path.win32.join(home, 'AppData', 'Local'));
+  const canonicalKey = canonicalizeWinLibraryKey(libraryDir, { realpathFn });
+  const hash = crypto.createHash('sha256').update(canonicalKey, 'utf8').digest('hex');
+  const pMod = (platform === 'win32' && process.platform === 'win32') || path.win32.isAbsolute(base)
+    ? path.win32
+    : path;
+  return pMod.join(base, 'Nano Cortex Editor', 'locks', hash + '.lock');
+}
+
+const _hexU32 = (n) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0') + 'u';
+
 const WIN_LOCK_SCRIPT = [
   '$p = $env:NANO_LOCK_PATH',
   '$ms = [int]$env:NANO_LOCK_TIMEOUT_MS',
   '$deadline = [DateTime]::UtcNow.AddMilliseconds($ms)',
   '$fs = $null',
+  'function Test-SafeReparsePoint([string]$path) {',
+  '  if (-not ("NanoLockReparse" -as [type])) {',
+  '    Add-Type -TypeDefinition @"',
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class NanoLockReparse {',
+  '  [StructLayout(LayoutKind.Sequential)]',
+  '  struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }',
+  '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+  '  static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
+  '  [DllImport("kernel32.dll", SetLastError = true)]',
+  '  static extern bool GetFileInformationByHandleEx(IntPtr hFile, int FileInformationClass, out FILE_ATTRIBUTE_TAG_INFO lpFileInformation, uint dwBufferSize);',
+  '  [DllImport("kernel32.dll", SetLastError = true)]',
+  '  static extern bool CloseHandle(IntPtr hObject);',
+  '  public static long GetTag(string path) {',
+  '    IntPtr h = CreateFileW(path, 0x80u, 7u, IntPtr.Zero, 3u, 0x02200000u, IntPtr.Zero);',
+  '    if (h == new IntPtr(-1)) { int e = Marshal.GetLastWin32Error(); return e == 2 ? -2 : -(1000L + e); }',
+  '    try {',
+  '      FILE_ATTRIBUTE_TAG_INFO info;',
+  '      if (!GetFileInformationByHandleEx(h, 9, out info, 8u)) { return -(2000L + Marshal.GetLastWin32Error()); }',
+  '      if ((info.FileAttributes & 0x400u) == 0u) return 0L;',
+  '      return (long)info.ReparseTag;',
+  '    } finally { CloseHandle(h); }',
+  '  }',
+  '  public static string Classify(uint tag) {',
+  `    if (tag == ${_hexU32(WIN_REPARSE_TAGS.SYMLINK)} || tag == ${_hexU32(WIN_REPARSE_TAGS.MOUNT_POINT)}) return "symlink";`,
+  `    if ((tag & ${_hexU32(WIN_REPARSE_TAGS.CLOUD_INV_MASK)}) == ${_hexU32(WIN_REPARSE_TAGS.CLOUD)} || tag == ${_hexU32(WIN_REPARSE_TAGS.ONEDRIVE)}) return "cloud";`,
+  '    return "reparse";',
+  '  }',
+  '}',
+  '"@',
+  '  }',
+  '  $tag = [NanoLockReparse]::GetTag($path)',
+  '  if ($tag -eq -2 -or $tag -eq 0) { return }',
+  '  if ($tag -lt 0) { [Console]::Error.WriteLine("ERR:io:reparse-query:" + $tag); exit 5 }',
+  '  $u = [uint32]$tag',
+  '  $kind = [NanoLockReparse]::Classify($u)',
+  '  if ($kind -eq "symlink") { [Console]::Error.WriteLine("ERR:symlink"); exit 2 }',
+  '  if ($kind -ne "cloud") { [Console]::Error.WriteLine(("ERR:reparse:0x{0:X8}" -f $u)); exit 2 }',
+  '}',
   'while ($null -eq $fs) {',
   '  try {',
   '    $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue',
-  '    if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { [Console]::Error.WriteLine("ERR:symlink"); exit 2 }',
+  '    if ($null -ne $item) {',
+  '      if ($item.PSIsContainer) {',
+  '        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Test-SafeReparsePoint $p }',
+  '        [Console]::Error.WriteLine("ERR:nonregular"); exit 3',
+  '      }',
+  '      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {',
+  '        if ($item.LinkType -eq "SymbolicLink" -or $item.LinkType -eq "Junction") { [Console]::Error.WriteLine("ERR:symlink"); exit 2 }',
+  '        Test-SafeReparsePoint $p',
+  '      }',
+  '    }',
   '    $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
   '  } catch {',
-  '    if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine("ERR:timeout"); exit 4 }',
-  '    Start-Sleep -Milliseconds 15',
+  '    $ex = $_.Exception',
+  '    while ($null -ne $ex.InnerException -and -not ($ex -is [System.IO.IOException])) { $ex = $ex.InnerException }',
+  '    $hr = if ($null -ne $ex) { $ex.HResult } else { 0 }',
+  '    if (($ex -is [System.IO.IOException]) -and ($hr -eq 0x80070020 -or $hr -eq 0x80070021)) {',
+  '      if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine("ERR:timeout"); exit 4 }',
+  '      Start-Sleep -Milliseconds 15',
+  '    } else {',
+  '      $msg = if ($null -ne $ex) { $ex.Message } else { $_.ToString() }',
+  '      [Console]::Error.WriteLine("ERR:io:" + $msg); exit 5',
+  '    }',
   '  }',
   '}',
   '[Console]::Out.WriteLine("LOCKED"); [Console]::Out.Flush()',
   'try { [Console]::In.ReadToEnd() | Out-Null } finally { $fs.Dispose() }',
-].join('; ');
+].join('\n');
 
 function isLockReadyOutput(stdout) {
   return typeof stdout === 'string' && /(?:^|\r?\n)LOCKED\r?\n/.test(stdout);
@@ -837,10 +976,11 @@ async function writeAtomicFile(targetPath, buf, { noOverwrite = false } = {}) {
 
 function spawnFlockHolder(lockPath, timeoutMs, { platform = process.platform, spawnFn = spawn } = {}) {
   const candidates = buildLockCommandSpec(platform, lockPath, timeoutMs);
+  const lockName = (platform === 'win32' ? path.win32 : path).basename(lockPath);
 
   const tryCandidate = (idx) => new Promise((resolve) => {
     if (idx >= candidates.length) {
-      resolve({ ok: false, error: 'Could not acquire OS file lock on .index.lock (no lock helper available).' });
+      resolve({ ok: false, error: 'Could not acquire OS file lock on ' + lockName + ' (no lock helper available).' });
       return;
     }
     const { cmd, args, env } = candidates[idx];
@@ -853,7 +993,7 @@ function spawnFlockHolder(lockPath, timeoutMs, { platform = process.platform, sp
     const done = (res) => { if (!settled) { settled = true; clearTimeout(safetyTimer); resolve(res); } };
     const safetyTimer = setTimeout(() => {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      done({ ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' });
+      done({ ok: false, error: 'Timed out waiting for shared library lock (' + lockName + '); another editor process may be updating the library.' });
     }, timeoutMs + 2000);
 
     child.stdout.on('data', (chunk) => {
@@ -871,12 +1011,16 @@ function spawnFlockHolder(lockPath, timeoutMs, { platform = process.platform, sp
     });
     child.on('close', (code) => {
       if (settled) return;
-      if (/ERR:symlink/.test(stderr)) done({ ok: false, error: 'Library lock file .index.lock cannot be a symbolic link.' });
-      else if (/ERR:nonregular/.test(stderr)) done({ ok: false, error: 'Library lock file .index.lock must be a regular file.' });
+      const reparseMatch = /ERR:reparse:(0x[0-9a-fA-F]+)/.exec(stderr);
+      const ioMatch = /ERR:io:([^\r\n]+)/.exec(stderr);
+      if (/ERR:symlink/.test(stderr)) done({ ok: false, error: 'Library lock file ' + lockName + ' cannot be a symbolic link.' });
+      else if (reparseMatch) done({ ok: false, error: 'Library lock file ' + lockName + ' cannot be an unsupported reparse point (' + reparseMatch[1] + ').' });
+      else if (/ERR:nonregular/.test(stderr)) done({ ok: false, error: 'Library lock file ' + lockName + ' must be a regular file.' });
+      else if (ioMatch) done({ ok: false, error: 'Could not access shared library lock (' + lockName + '): ' + ioMatch[1].trim() });
       else if (/ERR:timeout/.test(stderr) || code === 4) {
-        done({ ok: false, error: 'Timed out waiting for shared library lock (.index.lock); another editor process may be updating the library.' });
+        done({ ok: false, error: 'Timed out waiting for shared library lock (' + lockName + '); another editor process may be updating the library.' });
       } else {
-        done({ ok: false, error: 'Could not acquire shared library lock (.index.lock): ' + (stderr.trim() || 'exit ' + code) });
+        done({ ok: false, error: 'Could not acquire shared library lock (' + lockName + '): ' + (stderr.trim() || 'exit ' + code) });
       }
     });
   });
@@ -884,15 +1028,36 @@ function spawnFlockHolder(lockPath, timeoutMs, { platform = process.platform, sp
   return tryCandidate(0);
 }
 
-// Persistent .index.lock coordinated via OS flock(LOCK_EX) — aligned with Mac LibraryStore.swift.
-// NEVER unlinks .index.lock so Electron and Mac always lock the exact same persistent inode!
-async function withIndexLock(rootDir, { lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {}, fn) {
-  const lockPath = path.join(rootDir, '.index.lock');
+// Persistent .index.lock (macOS/Linux) or %LOCALAPPDATA% hash lock (Windows) coordinated via OS flock(LOCK_EX).
+// NEVER unlinks the lock file so concurrent processes always lock the exact same persistent inode/file!
+async function withIndexLock(rootDir, {
+  lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+  lockDir = null,
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+  fallbackLockBase = null,
+  spawnFn = spawn,
+} = {}, fn) {
+  const lockPath = resolveIndexLockPath(rootDir, { platform, env, home, lockDir, fallbackLockBase });
+  const lockName = (platform === 'win32' ? path.win32 : path).basename(lockPath);
+  if (platform === 'win32') {
+    const lockParent = path.dirname(lockPath);
+    const parentErr = await checkSafeDir(lockParent, { allowMissing: true });
+    if (parentErr) return { ok: false, error: 'Library lock folder is not safe: ' + parentErr };
+    try {
+      fs.mkdirSync(lockParent, { recursive: true });
+    } catch (err) {
+      return { ok: false, error: 'Could not create library lock folder: ' + err.message };
+    }
+    const postErr = await checkSafeDir(lockParent, { allowMissing: false });
+    if (postErr) return { ok: false, error: 'Library lock folder is not safe: ' + postErr };
+  }
   const pathErr = await checkSafePath(lockPath, { allowMissingTarget: true });
-  if (pathErr) return { ok: false, error: 'Library lock file .index.lock is not safe: ' + pathErr };
+  if (pathErr) return { ok: false, error: 'Library lock file ' + lockName + ' is not safe: ' + pathErr };
 
   const timeoutMs = Math.max(50, Number(lockTimeoutMs) || DEFAULT_LOCK_TIMEOUT_MS);
-  const acquired = await spawnFlockHolder(lockPath, timeoutMs);
+  const acquired = await spawnFlockHolder(lockPath, timeoutMs, { platform, spawnFn });
   if (!acquired.ok) return acquired;
 
   const { child } = acquired;
@@ -983,6 +1148,9 @@ const ALLOWED_LIBRARY_OPTIONS = new Set([
   'dir',
   'getDir',
   'useDefaultDir',
+  'documentsDir',
+  'getDocumentsDir',
+  'lockDir',
   'formatDir',
   'maxIndexBytes',
   'lockTimeoutMs',
@@ -1002,6 +1170,9 @@ function createPresetLibrary(options) {
     dir,
     getDir,
     useDefaultDir = false,
+    documentsDir,
+    getDocumentsDir,
+    lockDir,
     formatDir,
     maxIndexBytes = MAX_INDEX_BYTES,
     lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
@@ -1017,6 +1188,18 @@ function createPresetLibrary(options) {
   if (getDir !== undefined && typeof getDir !== 'function') {
     throw new TypeError('createPresetLibrary: getDir must be a function.');
   }
+  if (documentsDir !== undefined && documentsDir !== null && (typeof documentsDir !== 'string' || !documentsDir.trim())) {
+    throw new TypeError('createPresetLibrary: documentsDir must be a non-empty string or null.');
+  }
+  if (getDocumentsDir !== undefined && typeof getDocumentsDir !== 'function') {
+    throw new TypeError('createPresetLibrary: getDocumentsDir must be a function.');
+  }
+  if (documentsDir !== undefined && getDocumentsDir !== undefined) {
+    throw new TypeError('createPresetLibrary: pass either documentsDir or getDocumentsDir, not both.');
+  }
+  if (lockDir !== undefined && lockDir !== null && (typeof lockDir !== 'string' || !lockDir.trim())) {
+    throw new TypeError('createPresetLibrary: lockDir must be a non-empty string or null.');
+  }
   if (dir !== undefined && getDir !== undefined) {
     throw new TypeError('createPresetLibrary: pass either dir or getDir, not both.');
   }
@@ -1031,15 +1214,27 @@ function createPresetLibrary(options) {
   let cachedChecker = null;
   let queue = Promise.resolve();
 
+  function currentDefaultDir() {
+    if (typeof getDocumentsDir === 'function') {
+      const docs = getDocumentsDir();
+      if (docs && typeof docs === 'string' && path.isAbsolute(docs)) {
+        return defaultLibraryDir({ documentsDir: docs });
+      }
+    } else if (documentsDir && typeof documentsDir === 'string' && path.isAbsolute(documentsDir)) {
+      return defaultLibraryDir({ documentsDir });
+    }
+    return defaultLibraryDir();
+  }
+
   function currentDir() {
     if (typeof getDir === 'function') {
       const d = getDir();
       if (typeof d === 'string' && d.trim()) return d.trim();
-      if (useDefaultDir) return defaultLibraryDir();
+      if (useDefaultDir) return currentDefaultDir();
       throw new Error('createPresetLibrary: getDir() returned an empty or invalid path and useDefaultDir is not enabled.');
     }
     if (typeof dir === 'string' && dir.trim()) return dir.trim();
-    if (useDefaultDir) return defaultLibraryDir();
+    if (useDefaultDir) return currentDefaultDir();
     throw new Error('createPresetLibrary: no library folder configured.');
   }
 
@@ -1196,7 +1391,7 @@ function createPresetLibrary(options) {
       const rootDir = currentDir();
       const prep = await ensureStructure(rootDir);
       if (!prep.ok) return prep;
-      return withIndexLock(rootDir, { lockTimeoutMs }, () => fn(rootDir));
+      return withIndexLock(rootDir, { lockTimeoutMs, lockDir }, () => fn(rootDir));
     });
   }
 
@@ -2207,7 +2402,7 @@ function createPresetLibrary(options) {
       const rootDir = currentDir();
       const prep = await ensureStructure(rootDir);
       if (!prep.ok) return prep;
-      return withIndexLock(rootDir, { lockTimeoutMs }, async () => {
+      return withIndexLock(rootDir, { lockTimeoutMs, lockDir }, async () => {
         const loaded = await loadAndSyncIndexLocked(rootDir);
         if (!loaded.ok) return loaded;
         return fn(loaded);
@@ -3470,7 +3665,7 @@ function createPresetLibrary(options) {
 
   function info() {
     const dirNow = currentDir();
-    const defDir = defaultLibraryDir();
+    const defDir = currentDefaultDir();
     return { ok: true, dir: dirNow, defaultDir: defDir, isCustom: path.resolve(dirNow) !== path.resolve(defDir) };
   }
 
@@ -3569,6 +3764,13 @@ module.exports = {
   buildLockCommandSpec,
   isLockReadyOutput,
   spawnFlockHolder,
+  withIndexLock,
+  resolveIndexLockPath,
+  canonicalizeWinLibraryKey,
+  classifyWindowsReparseTag,
+  isAllowedWindowsReparseTag,
+  WIN_LOCK_SCRIPT,
+  WIN_REPARSE_TAGS,
   LIBRARY_FOLDER_NAME,
   INDEX_SCHEMA_VERSION,
   MANIFEST_SCHEMA_VERSION,
