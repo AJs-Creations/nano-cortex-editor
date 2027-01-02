@@ -2,6 +2,47 @@
 
 All notable changes to Nano Cortex Editor (Electron edition). Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.4.1 — January 2027
+
+Reliability fixes for Windows OneDrive libraries, a better tuner reference pitch control, a louder metronome with two
+new voices, and clearer labelling for the device-wide amp Level knob.
+
+### Added
+
+- **Tuner reference pitch stepper and guards** (`#77`, matching Mac `#66`/`#67`): the label is now **Reference A4** with
+  accessible **−** / **+** buttons (`400–480 Hz`, disabled at the bounds). Empty or non-numeric input reverts instead of
+  clamping to `400`, out-of-range values visibly snap back to `400`/`480`, `Escape` inside the field reverts without
+  closing the tuner, and `ArrowUp`/`ArrowDown` step from the typed value while preserving mute.
+- **Metronome voices and subdivision pitch** (`#74`): added **Low Woodblock** and **Warm Click** voices in
+  Settings → Metronome → Sounds, and lowered the subdivision pitch ratio from `1.5×` to `1.25×`.
+- **Device-wide master Level label** (`#74`): added a **Device-wide** pill and tooltips marking the amp **Level** knob as
+  the pedal's global master volume (as opposed to per-preset Capture volume).
+
+### Fixed
+
+- **Windows OneDrive library lock failure** (`#76`, closes `#75`): Windows now stores the library lock file outside
+  OneDrive in `%LOCALAPPDATA%\Nano Cortex Editor\locks\<sha256>.lock` instead of `<libraryDir>/.index.lock`. Windows
+  locks are now **per-user and per-machine**; macOS and Linux keep `<libraryDir>/.index.lock` for cross-app parity with
+  the Mac edition. The lock script also inspects NTFS reparse tags (allowing OneDrive cloud placeholders while rejecting
+  symlinks, junctions, and unknown tags), retries only sharing/lock violations (`0x80070020` / `0x80070021`), fixes
+  `info()` `documentsDir` reporting under OneDrive Known Folder Move, and runs live Windows lock tests in CI.
+- **Tuner state-dump, demo mode, and disconnect reset** (`#77`): guards state-dump fields `46`/`63` while the tuner is
+  open, validates/clamps field `46` (finite positive values to `400–480 Hz`, otherwise `440 Hz`), supports fields
+  `46`/`63` in demo mode, and resets `baseFrequency`, `muted`, and `live` on disconnect (and when leaving demo mode).
+- **Louder, non-clipping metronome** (`#74`): added a per-voice soft-clipping bus (`oversample: 'none'`, `0.944` /
+  ~−0.5 dBFS ceiling, ~+8.0 dB click RMS lift) placed before role/volume gain so accent/normal dynamics stay intact.
+  Custom samples bypass the soft-clipping drive bit-exact and cap peak normalization at `+30 dB`.
+- **Library safety and reliability** (`#72`): `createPresetLibrary` now validates option keys and requires an explicit
+  folder or `useDefaultDir: true` opt-in (preventing accidental fallback to `~/Documents/Nano Cortex Library/`). Fixed
+  two macOS `ux-test` timing flakes and documentation nits (`⌘3` Cloud shortcut, 3 tabs, and the portable/AppImage MCP
+  path note).
+- **CI hygiene** (`#73`): added explicit artifact `retention-days` (`7` days in CI, `3` days in release builds).
+
+### Good to know
+
+- The MCP contract is unchanged at v2 (`1.4.0` `.mcpb` bundles continue to work; `1.4.1` also publishes
+  `nano-cortex-1.4.1.mcpb`). The preset and backup file format (`1.0`) is unchanged.
+
 ## 1.4.0 — December 2026
 
 Keep your presets on your computer: export and import single presets, back up the whole pedal, browse everything offline
