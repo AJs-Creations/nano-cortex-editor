@@ -659,7 +659,7 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 
 /* ---- tuner */
 .tuner { position: fixed; inset: 0; z-index: 45; display: flex; align-items: center; justify-content: center; background: #0008; }
-.tuner-card { width: min(420px, calc(100% - 32px)); padding: 26px 24px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 60px #000c; text-align: center; }
+.tuner-card { width: min(460px, calc(100% - 32px)); padding: 26px 24px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 60px #000c; text-align: center; }
 .tuner-note { font-size: 64px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; min-height: 64px; }
 .tuner-scale { position: relative; height: 14px; margin: 18px 10px 6px; border-radius: 7px; background: linear-gradient(90deg, var(--danger), var(--raised-hi) 45%, var(--raised-hi) 55%, var(--danger)); }
 .tuner-scale::before { content: ''; position: absolute; left: 50%; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--text); opacity: .6; }
@@ -667,8 +667,10 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 .tuner.in-tune .tuner-needle, .tuner.in-tune .tuner-note { color: var(--ok); background-color: var(--ok); }
 .tuner.in-tune .tuner-note { background: none; }
 .tuner-cents { min-height: 20px; color: var(--dim); font-variant-numeric: tabular-nums; }
-.tuner-row { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 16px; color: var(--dim); font-size: 13px; }
-.tuner-row input { width: 64px; padding: 4px 6px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-sm); font: inherit; }
+.tuner-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; color: var(--dim); font-size: 13px; }
+.tuner-ref { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.tuner-stepper input { width: 44px; padding: 0; border: 0; background: none; border-radius: 0; }
+.tuner-stepper button:disabled { opacity: .4; cursor: default; }
 .tuner-row .btn.on { background: var(--warn); color: #000; }
 
 /* ---- session recording */

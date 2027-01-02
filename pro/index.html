@@ -91,7 +91,15 @@
       <div class="tuner-scale"><div class="tuner-needle" id="tunerNeedle"></div></div>
       <div class="tuner-cents" id="tunerCents"></div>
       <div class="tuner-row">
-        <label>Reference <input id="tunerFreq" type="number" min="400" max="480" step="1" value="440"> Hz</label>
+        <div class="tuner-ref">
+          <label for="tunerFreq">Reference A4</label>
+          <div class="stepper tuner-stepper">
+            <button type="button" id="tunerFreqDown" tabindex="-1" aria-label="Decrease reference pitch" title="Lower reference pitch (−1 Hz)">−</button>
+            <input id="tunerFreq" type="number" min="400" max="480" step="1" value="440" aria-label="Reference A4 in hertz">
+            <button type="button" id="tunerFreqUp" tabindex="-1" aria-label="Increase reference pitch" title="Raise reference pitch (+1 Hz)">+</button>
+          </div>
+          <span>Hz</span>
+        </div>
         <button class="btn ghost" id="tunerMute" aria-pressed="false" title="Mute the output while tuning">Mute</button>
         <button class="btn" id="tunerClose">Close <kbd>Esc</kbd></button>
       </div>
