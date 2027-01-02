@@ -1605,6 +1605,7 @@ async function run() {
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz\)/.test(x)));
   check('typing 432 + Enter sends 432 Hz float32 (00 00 D8 43)', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432" && document.activeElement.id !== "tunerFreq"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   check('demo stateDump reports tuner field 46 as 432 Hz', await js('(() => { const f = framePayloadFields(__demo.stateDump()); return f[46] && f[46][0] && Math.round(new DataView(Uint8Array.from(f[46][0].raw).buffer).getFloat32(0, true)) === 432; })()'));
+  await shot('xx-tuner');
   // Up / Down inside #tunerFreq step cleanly (Electron key names: Up / Down)
   await click('#tunerFreq');
   n0 = await mark();
@@ -1691,8 +1692,10 @@ async function run() {
   check('state-dump field 46/63 ignored while tuner is open', dumpResult.whileOpen.baseFrequency === 432 && dumpResult.whileOpen.muted === true, JSON.stringify(dumpResult.whileOpen));
   check('state-dump field 46 parses valid Hz, clamps 550->480 and 300->400, defaults Infinity->440', dumpResult.normal.baseFrequency === 415 && dumpResult.normal.muted === false && dumpResult.high.baseFrequency === 480 && dumpResult.high.muted === true && dumpResult.low.baseFrequency === 400 && dumpResult.inf.baseFrequency === 440, JSON.stringify(dumpResult));
   // Reset both UI state and demo pedal back to default 440 Hz / unmuted for subsequent tests (real onDisconnected is checked below).
-  await js('openTuner(false); setTunerOption({ baseFrequency: 440, muted: false }); closeTuner(true); renderTuner();');
-  await checkSoon('tuner back at 440 Hz, unmuted, closed', '!state.tuner.open && state.tuner.baseFrequency === 440 && !state.tuner.muted && document.getElementById("tunerFreq").value === "440"');
+  await js('openTuner(false); setTunerOption({ baseFrequency: 440, muted: false }); closeTuner(true);');
+  await click('#tunerBtn');
+  await click('#tunerClose');
+  await checkSoon('tuner back at 440 Hz, unmuted, closed', '!state.tuner.open && state.tuner.baseFrequency === 440 && !state.tuner.muted && document.getElementById("tunerFreq").value === "440" && document.getElementById("tunerMute").getAttribute("aria-pressed") === "false" && document.getElementById("tunerOverlay").hidden && !document.getElementById("tunerBtn").classList.contains("on")');
   // P2-2: blur/change fired when disconnect or close hides the overlay must revert stale typed Hz instead of overwriting 440
   await click('#tunerBtn');
   await checkSoon('tuner reopens for disconnect-blur check', 'state.tuner.open && state.tuner.baseFrequency === 440');
@@ -1701,7 +1704,8 @@ async function run() {
   await js('{ const f = document.getElementById("tunerFreq"); state.tuner.baseFrequency = 440; state.tuner.muted = false; state.tuner.live = true; closeTuner(false); if (document.activeElement === f) f.blur(); else f.dispatchEvent(new FocusEvent("blur")); }');
   await settle({ quiet: 300 });
   check('blur after close/disconnect reverts to 440 without committing stale 465', await js('!state.tuner.open && state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
-  await js('openTuner(false); closeTuner(true); renderTuner();');
+  await click('#tunerBtn');
+  await click('#tunerClose');
   await settle();
 
   // ---------------------------------------------------------------- header Mute and the tuner's mute re-arm
