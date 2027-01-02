@@ -214,6 +214,68 @@ async function run() {
   check('the library’s own default folder is inside this test’s temporary home',
     os.homedir() === TEMP_HOME && defaultLibraryDir().startsWith(TEMP_HOME + path.sep), defaultLibraryDir());
 
+  // 4b. createPresetLibrary fails loudly on missing folder or unrecognized option keys (never silently hits ~/Documents)
+  {
+    const throwsWith = (fn, re) => {
+      try { fn(); return false; } catch (err) { return re.test(String(err && err.message || err)); }
+    };
+    check('createPresetLibrary throws when options or dir are omitted without useDefaultDir',
+      throwsWith(() => createPresetLibrary(), /options object/i)
+      && throwsWith(() => createPresetLibrary(null), /options object/i)
+      && throwsWith(() => createPresetLibrary({}), /explicit dir|useDefaultDir/i)
+      && throwsWith(() => createPresetLibrary({ formatDir: FORMAT_DIR }), /explicit dir|useDefaultDir/i)
+      && throwsWith(() => createPresetLibrary({ dir: '', formatDir: FORMAT_DIR }), /non-empty string/i)
+      && throwsWith(() => createPresetLibrary({ dir: '   ', formatDir: FORMAT_DIR }), /non-empty string/i));
+
+    check('createPresetLibrary throws on unrecognized/typo option keys (e.g. rootDir)',
+      throwsWith(() => createPresetLibrary({ rootDir: TEMP_HOME, formatDir: FORMAT_DIR }), /unrecognized option "rootDir"/i)
+      && throwsWith(() => createPresetLibrary({ dir: TEMP_HOME, rootDir: TEMP_HOME, formatDir: FORMAT_DIR }), /unrecognized option "rootDir"/i)
+      && throwsWith(() => createPresetLibrary({ libraryDir: TEMP_HOME, formatDir: FORMAT_DIR }), /unrecognized option "libraryDir"/i)
+      && throwsWith(() => createPresetLibrary({ dir: TEMP_HOME, getDir: () => TEMP_HOME }), /either dir or getDir/i)
+      && throwsWith(() => createPresetLibrary({ dir: TEMP_HOME, useDefaultDir: true }), /either dir or useDefaultDir/i));
+
+    const emptyGetterLib = createPresetLibrary({ getDir: () => '', formatDir: FORMAT_DIR });
+    check('createPresetLibrary with getDir returning empty throws loudly instead of falling back to default',
+      throwsWith(() => emptyGetterLib.currentDir(), /empty or invalid path/i));
+
+    const explicitTmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'nano-lib-explicit-'));
+    try {
+      const explicitDir = path.join(explicitTmp, 'Explicit Library');
+      const explicitLib = createPresetLibrary({ dir: explicitDir, formatDir: FORMAT_DIR });
+      const explicitList = await explicitLib.list();
+      check('createPresetLibrary with explicit temp dir succeeds cleanly',
+        explicitLib.currentDir() === explicitDir && explicitList.ok && explicitList.total === 0 && fs.existsSync(path.join(explicitDir, 'index.json')),
+        { dir: explicitLib.currentDir(), explicitList });
+    } finally {
+      fs.rmSync(explicitTmp, { recursive: true, force: true });
+    }
+
+    // Explicit opt-in default (useDefaultDir: true) resolves under stubbed/overridden HOME
+    const stubHome = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'nano-lib-defhome-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    try {
+      process.env.HOME = stubHome;
+      process.env.USERPROFILE = stubHome;
+      const expectedDefault = path.join(stubHome, 'Documents', 'Nano Cortex Library');
+      const defLib = createPresetLibrary({ useDefaultDir: true, formatDir: FORMAT_DIR });
+      const defList = await defLib.list();
+      const defSaved = await defLib.save({ preset: makePreset({ name: 'Default Opt-In Tone' }) });
+      const defAfter = await defLib.list();
+      check('createPresetLibrary with explicit useDefaultDir: true works cleanly under overridden HOME',
+        os.homedir() === stubHome
+        && defLib.currentDir() === expectedDefault
+        && defList.ok && defList.total === 0
+        && defSaved.ok && defAfter.ok && defAfter.total === 1
+        && fs.existsSync(path.join(expectedDefault, 'index.json')),
+        { homedir: os.homedir(), dir: defLib.currentDir(), expectedDefault, defSaved, total: defAfter.total });
+    } finally {
+      process.env.HOME = prevHome;
+      process.env.USERPROFILE = prevUserProfile;
+      fs.rmSync(stubHome, { recursive: true, force: true });
+    }
+  }
+
   // 5. Backend Phase C operations on a temporary library directory
   const tmpRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'nano-lib-c-'));
   try {

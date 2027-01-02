@@ -261,7 +261,9 @@ Right-clicking a node offers **Bypass** / **Enable**, **Change effect…** and *
 ![The chain node menu: Bypass, Change effect… and Clear slot](images/node-menu.png)
 
 **Capture.** The amp knobs (**Gain**, **Bass**, **Mid**, **Treble**, **Level**) and **Capture volume**, then the
-**Captures on the pedal**: 25 slots. Click a slot to load it into the preset.
+**Captures on the pedal**: 25 slots. Click a slot to load it into the preset. **Level** is the Nano Cortex's
+device-wide master output (its physical **LEVEL** knob): it applies across all presets and is not stored per preset.
+Use **Capture volume** (−24.0 to +12.0 dB) for per-preset loudness; it is saved with the preset.
 
 **Load from library…** lists every capture stored in the pedal's library, factory captures first, then yours. Each
 row shows icons for the kind of capture (amp head, combo, pedal, preamp, rack, power amp, full rig, cab) and the
@@ -367,8 +369,10 @@ Press **T** or click **Tuner** in the header.
 ![The tuner showing E, a needle at +13.7 cents, the 440 Hz reference, Mute and Close](images/tuner.png)
 
 The tuner shows the note and how many cents sharp or flat you are; the needle centres when you are in tune. The pedal
-only reports pitch while a string is sounding. Set the **Reference** (400–480 Hz, default 440) and click **Mute** to
-silence the pedal's output while you tune. **Esc** or **Close** ends the tuner. If the guitar input was muted
+only reports pitch while a string is sounding. Set **Reference A4** (400–480 Hz, default 440) with **−** / **+**, the
+arrow keys, or by typing a number and pressing **Enter**; leaving the field empty reverts to the previous value, and
+pressing **Esc** while editing the field reverts your edit without closing the tuner. Click **Mute** to silence the
+pedal's output while you tune. **Esc** (outside the field) or **Close** ends the tuner. If the guitar input was muted
 (header **Mute**) when you opened the tuner, it is muted again when the tuner closes.
 
 ## 10. Metronome
@@ -414,8 +418,11 @@ for microphone permission; that is only how browsers reveal output names. Nothin
 ![The Levels popover with Accent, Main ticks and Subdivisions sliders](images/metronome-levels.png)
 
 **Your own sounds** ([Settings](#12-settings) → Metronome → Sounds): the accent, the main beat and the subdivisions
-can each play a built-in sound or **Custom sample…**, a WAV, AIFF, MP3, M4A/AAC, FLAC or Ogg file up to 5 MB, played
-in mono and cut to its first 2 seconds. The app keeps its own copy of the file; **Reset** goes back to the built-in sound.
+can each play a built-in sound (**Click**, **Woodblock**, **Low Woodblock**, **Warm Click**, **Tick**, **Beep**,
+**Cowbell**) or **Custom sample…**, a WAV, AIFF, MP3, M4A/AAC, FLAC or Ogg file up to 5 MB, played in mono,
+peak-normalised to about 95 %, and cut to its first 2 seconds. All metronome audio runs through a soft-clipping
+limiter so 100 % volume is loud without digital clipping, and subdivisions sit a gentle major third above the main
+pitch. The app keeps its own copy of the file; **Reset** goes back to the built-in sound.
 
 **Follow the preset tempo** ([Settings](#12-settings) → Metronome): when on and connected, the metronome plays the
 current preset's tempo and follows preset changes, and changing the metronome's tempo writes it to the preset (Save
@@ -423,7 +430,7 @@ keeps it). The panel then says "♩ follows preset".
 
 ## 11. Cortex Cloud tab
 
-The **Cortex Cloud** tab (⌘2) shows Neural DSP's own Cortex Cloud website inside the app.
+The **Cortex Cloud** tab (⌘3) shows Neural DSP's own Cortex Cloud website inside the app.
 
 - You **sign in on the site's own login page** with your own account. The editor never sees or stores your password;
   the site's session is kept in the app's own browser storage. **Sign out** in the toolbar clears it.
@@ -472,7 +479,8 @@ Open Settings with ⌘, (Ctrl+, on Windows), from the app menu, or with **Settin
   recolours the app icon too.
 - **Metronome**: output, volume, default tempo, **Follow the preset tempo**, beats per bar, which mode the panel
   **Opens in**, the Advanced defaults (pattern, subdivision, count-in and the three levels), and **Sounds**: for the
-  accent, the main beat and the subdivisions, a built-in sound (Click, Woodblock, Tick, Beep, Cowbell) or your own
+  accent, the main beat and the subdivisions, a built-in sound (Click, Woodblock, Low Woodblock, Warm Click, Tick, Beep,
+  Cowbell) or your own
   sample ([section 10](#10-metronome)), with ▶ to hear it.
 - **Connection**: **Reconnect to the last pedal at launch** and **Forget pedal**.
 - **Advanced**: **Check for updates automatically** (on by default; see Updates in

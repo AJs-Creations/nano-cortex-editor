@@ -258,6 +258,32 @@ function setUpAgent() {
   agentT.libraryExportsDir = path.join(agentT.home, 'exports');
   agentT.libraryReveals = 0;
   agentT.nextExportFilename = null;
+  agentT.exports = [];
+  agentT._exportWaiters = [];
+  const recordAgentExport = (entry) => {
+    agentT.exports.push(entry);
+    const waiters = agentT._exportWaiters.splice(0);
+    for (const wake of waiters) wake();
+  };
+  agentT.waitForExport = (afterIndex, kind, timeoutMs = 10000) => {
+    const find = () => agentT.exports.slice(afterIndex).find((e) => !kind || e.kind === kind);
+    const existing = find();
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const onUpdate = () => {
+        const hit = find();
+        if (!hit) { agentT._exportWaiters.push(onUpdate); return; }
+        clearTimeout(timer);
+        resolve(hit);
+      };
+      const timer = setTimeout(() => {
+        const i = agentT._exportWaiters.indexOf(onUpdate);
+        if (i >= 0) agentT._exportWaiters.splice(i, 1);
+        reject(new Error(`Timed out waiting for agentT ${kind || 'any'} export after index ${afterIndex}`));
+      }, timeoutMs);
+      agentT._exportWaiters.push(onUpdate);
+    });
+  };
   ipcMain.handle('preset-library', async (e, op, arg) => {
     if (!(wc && !wc.isDestroyed() && e.sender === wc)) return { ok: false, error: 'Not allowed.' };
     const cleanOp = String(op);
@@ -277,19 +303,23 @@ function setUpAgent() {
         includeIrWav: Boolean(cleanArg.includeIrWav),
         targetPath,
       });
+      recordAgentExport({ kind: 'preset', subDir, targetPath, res });
       return res && res.ok ? { ...res, targetPath } : res;
     }
     if (cleanOp === 'export-backup') {
       const subDir = path.join(agentT.libraryExportsDir, 'bk-' + Date.now());
       fs.mkdirSync(subDir, { recursive: true });
       const targetPath = path.join(subDir, 'backup-' + cleanArg.backupId + '.nano-backup.json');
-      return agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
+      const res = await agentT.library.exportBackupToPath({ backupId: cleanArg.backupId, targetPath });
+      recordAgentExport({ kind: 'backup', subDir, targetPath, res });
+      return res;
     }
     if (cleanOp === 'export-restore-report') {
       const subDir = path.join(agentT.libraryExportsDir, 'rr-' + Date.now());
       fs.mkdirSync(subDir, { recursive: true });
       const targetPath = path.join(subDir, 'restore-report-' + (cleanArg.backupId || 'restore') + '.txt');
       const res = await agentT.library.exportRestoreReportToPath({ text: String(cleanArg.text || ''), targetPath });
+      recordAgentExport({ kind: 'restore-report', subDir, targetPath, res });
       return res && res.ok ? { ...res, targetPath } : res;
     }
     const r = await agentT.library.handle(cleanOp, cleanArg);
@@ -425,6 +455,14 @@ async function run() {
 
   n0 = await mark();
   const gain0 = await js('state.amp.gain');
+  check('Capture Level knob shows device-wide master label and tooltip; Capture volume shows per-preset tooltip', await js(`(() => {
+    const lvl = document.querySelector('[data-fk="amp-level"]');
+    const cap = document.querySelector('[data-fk="cap-vol"]');
+    const tag = lvl && lvl.querySelector('.knob-tag');
+    return !!(lvl && cap && lvl.classList.contains('device-wide') && tag && tag.textContent === 'Device-wide'
+      && /Drag or scroll to adjust/i.test(lvl.title) && /Master output volume/i.test(lvl.title) && /not stored per preset/i.test(lvl.title)
+      && /Capture volume/i.test(lvl.title) && /Drag or scroll to adjust/i.test(cap.title) && /Per-preset loudness/i.test(cap.title) && /Saved with the preset/i.test(cap.title));
+  })()`));
   await drag('[data-fk="amp-gain"] svg', 40, [], async () => {
     const live = await waitFor(async () => (await txSince(n0)).some(t => /Amp gain/.test(t)));
     check('drag sends Gain while the pointer is held', live && (await txSince(n0)).some(t => /Amp gain/.test(t)), JSON.stringify(await txSince(n0)));
@@ -1540,6 +1578,134 @@ async function run() {
   await checkSoon('Tuner button opens the tuner and lights up', 'state.tuner.open && document.getElementById("tunerBtn").classList.contains("on")');
   await click('#tunerClose');
   await checkSoon('Close button ends the tuner and the Tuner button un-lights', '!state.tuner.open && !document.getElementById("tunerBtn").classList.contains("on")');
+  await settle();
+
+  // ---------------------------------------------------------------- tuner reference pitch (A4, 400-480 Hz)
+  await click('#tunerBtn');
+  await checkSoon('tuner opens with Reference A4 label and 440 Hz', 'state.tuner.open && document.querySelector("#tunerOverlay label[for=\\"tunerFreq\\"]")?.textContent === "Reference A4" && document.getElementById("tunerFreq").value === "440"');
+  // Earlier tuner test left state.tuner.muted === true (closeTuner preserves muted), so explicitly unmute first.
+  if (await js('state.tuner.muted')) {
+    n0 = await mark();
+    await click('#tunerMute');
+    await txWait(n0, t => t.some(x => /^TX Tuner settings \(440 Hz\): /.test(x)));
+  }
+  check('reference pitch test starts unmuted', await js('state.tuner.muted === false && document.getElementById("tunerMute").getAttribute("aria-pressed") === "false"'));
+  // − / + steppers update baseFrequency and TX type 127 field 5 float32 bytes
+  n0 = await mark();
+  await click('#tunerFreqDown');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(439 Hz\)/.test(x)));
+  check('tuner − stepper decrements to 439 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 439 && document.getElementById("tunerFreq").value === "439"') && tx.some(x => /^TX Tuner settings \(439 Hz\): .*2D 00 80 DB 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  n0 = await mark();
+  await click('#tunerFreqUp');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(440 Hz\)/.test(x)));
+  check('tuner + stepper increments back to 440 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && tx.some(x => /^TX Tuner settings \(440 Hz\): .*2D 00 00 DC 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  // Typing 432 + Enter sends 00 00 D8 43 and demo stateDump reports field 46
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('432'); await key('Return');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz\)/.test(x)));
+  check('typing 432 + Enter sends 432 Hz float32 (00 00 D8 43)', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432" && document.activeElement.id !== "tunerFreq"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  check('demo stateDump reports tuner field 46 as 432 Hz', await js('(() => { const f = framePayloadFields(__demo.stateDump()); return f[46] && f[46][0] && Math.round(new DataView(Uint8Array.from(f[46][0].raw).buffer).getFloat32(0, true)) === 432; })()'));
+  await shot('xx-tuner');
+  // Up / Down inside #tunerFreq step cleanly (Electron key names: Up / Down)
+  await click('#tunerFreq');
+  n0 = await mark();
+  await key('Up');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(433 Hz\)/.test(x)));
+  check('Up inside #tunerFreq steps to 433 Hz', await js('state.tuner.baseFrequency === 433 && document.getElementById("tunerFreq").value === "433"') && tx.some(x => /^TX Tuner settings \(433 Hz\): .*2D 00 80 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  n0 = await mark();
+  await key('Down');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz\)/.test(x)));
+  check('Down inside #tunerFreq steps back to 432 Hz', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  // Clearing input reverts to previous Hz (does NOT send 400)
+  n0 = await mark();
+  await js('{ const f = document.getElementById("tunerFreq"); f.focus(); f.value = ""; }');
+  await key('Return');
+  await settle({ quiet: 300 });
+  check('empty input + Enter reverts to 432 Hz without sending 400', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  n0 = await mark();
+  await js('{ const f = document.getElementById("tunerFreq"); f.focus(); f.value = ""; f.blur(); }');
+  await settle({ quiet: 300 });
+  check('empty input + blur reverts to 432 Hz without sending 400', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  // Typing 450 without committing and pressing Up steps from typed value (451, not 433)
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('450');
+  await key('Up');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(451 Hz\)/.test(x)));
+  check('Up after typing 450 at 432 steps to 451 Hz', await js('state.tuner.baseFrequency === 451 && document.getElementById("tunerFreq").value === "451"') && tx.some(x => /^TX Tuner settings \(451 Hz\): .*2D 00 80 E1 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  // Typing 500 + Enter clamps to 480 and visibly displays 480; 350 clamps to 400
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('500'); await key('Return');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(480 Hz\)/.test(x)));
+  check('typing 500 + Enter clamps, sends 480, displays 480, and disables +', await js('state.tuner.baseFrequency === 480 && document.getElementById("tunerFreq").value === "480" && document.getElementById("tunerFreqUp").disabled') && tx.some(x => /^TX Tuner settings \(480 Hz\): .*2D 00 00 F0 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('350'); await key('Return');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(400 Hz\)/.test(x)));
+  check('typing 350 + Enter clamps, sends 400, displays 400, and disables −', await js('state.tuner.baseFrequency === 400 && document.getElementById("tunerFreq").value === "400" && document.getElementById("tunerFreqDown").disabled') && tx.some(x => /^TX Tuner settings \(400 Hz\): .*2D 00 00 C8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  // Changing reference pitch preserves state.tuner.muted (and demo stateDump emits field 63)
+  check('tuner is unmuted before testing mute preservation', await js('state.tuner.muted === false'));
+  n0 = await mark();
+  await click('#tunerMute');
+  await txWait(n0, t => t.some(x => /^TX Tuner settings \(400 Hz, muted\)/.test(x)));
+  check('mute toggle transitions false -> true', await js('state.tuner.muted === true && document.getElementById("tunerMute").getAttribute("aria-pressed") === "true"'));
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('432'); await key('Return');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz, muted\)/.test(x)));
+  check('changing reference pitch preserves muted state and demo reports field 63', await js('state.tuner.muted === true && state.tuner.baseFrequency === 432 && (() => { const f = framePayloadFields(__demo.stateDump()); return f[63] && f[63][0] && f[63][0].value === 1; })()') && tx.some(x => /^TX Tuner settings \(432 Hz, muted\): .*2D 00 00 D8 43 30 01 38 01 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  // Escape inside #tunerFreq reverts text and keeps tuner open; second Escape closes it
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('450');
+  await key('Escape');
+  await settle({ quiet: 300 });
+  check('Escape inside #tunerFreq reverts to 432, blurs, keeps tuner open, and sends nothing', await js('state.tuner.open && !document.getElementById("tunerOverlay").hidden && state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432" && document.activeElement.id !== "tunerFreq"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  await key('Escape');
+  await checkSoon('second Escape closes the tuner', 'document.getElementById("tunerOverlay").hidden && !state.tuner.open');
+  // State-dump field 46 and 63 are ignored while tuner is open; clamped / defaulted when closed
+  const dumpResult = await js(`(() => {
+    const snap = {
+      selectedPreset: state.selectedPreset,
+      presetSlots: structuredClone(state.presetSlots),
+      fourPresetMode: state.fourPresetMode,
+      presetDirty: state.presetDirty,
+      capture: structuredClone(state.capture),
+      cabIR: structuredClone(state.cabIR),
+      amp: structuredClone(state.amp),
+      gate: structuredClone(state.gate),
+      stateBytes: state.stateBytes.slice(),
+      stateMode: state.stateMode,
+      tuner: structuredClone(state.tuner),
+    };
+    const run = (hz, muted) => {
+      state.stateBytes = [0x68, snap.selectedPreset - 1, 0xF5, 0x02, ...float32LE(hz), ...(muted ? [0xF8, 0x03, 1] : [])];
+      parseBufferedCurrentState();
+      return { baseFrequency: state.tuner.baseFrequency, muted: state.tuner.muted };
+    };
+    state.tuner.baseFrequency = 432; state.tuner.muted = true; state.tuner.open = true;
+    const whileOpen = run(415, false);
+    state.tuner.open = false;
+    const normal = run(415, false);
+    const high = run(550, true);
+    const low = run(300, false);
+    const inf = run(Infinity, false);
+    Object.assign(state, snap);
+    return { whileOpen, normal, high, low, inf };
+  })()`);
+  check('state-dump field 46/63 ignored while tuner is open', dumpResult.whileOpen.baseFrequency === 432 && dumpResult.whileOpen.muted === true, JSON.stringify(dumpResult.whileOpen));
+  check('state-dump field 46 parses valid Hz, clamps 550->480 and 300->400, defaults Infinity->440', dumpResult.normal.baseFrequency === 415 && dumpResult.normal.muted === false && dumpResult.high.baseFrequency === 480 && dumpResult.high.muted === true && dumpResult.low.baseFrequency === 400 && dumpResult.inf.baseFrequency === 440, JSON.stringify(dumpResult));
+  // Reset both UI state and demo pedal back to default 440 Hz / unmuted for subsequent tests (real onDisconnected is checked below).
+  await js('openTuner(false); setTunerOption({ baseFrequency: 440, muted: false }); closeTuner(true);');
+  await click('#tunerBtn');
+  await click('#tunerClose');
+  await checkSoon('tuner back at 440 Hz, unmuted, closed', '!state.tuner.open && state.tuner.baseFrequency === 440 && !state.tuner.muted && document.getElementById("tunerFreq").value === "440" && document.getElementById("tunerMute").getAttribute("aria-pressed") === "false" && document.getElementById("tunerOverlay").hidden && !document.getElementById("tunerBtn").classList.contains("on")');
+  // P2-2: blur/change fired when disconnect or close hides the overlay must revert stale typed Hz instead of overwriting 440
+  await click('#tunerBtn');
+  await checkSoon('tuner reopens for disconnect-blur check', 'state.tuner.open && state.tuner.baseFrequency === 440');
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('465');
+  await js('{ const f = document.getElementById("tunerFreq"); state.tuner.baseFrequency = 440; state.tuner.muted = false; state.tuner.live = true; closeTuner(false); if (document.activeElement === f) f.blur(); else f.dispatchEvent(new FocusEvent("blur")); }');
+  await settle({ quiet: 300 });
+  check('blur after close/disconnect reverts to 440 without committing stale 465', await js('!state.tuner.open && state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  await click('#tunerBtn');
+  await click('#tunerClose');
   await settle();
 
   // ---------------------------------------------------------------- header Mute and the tuner's mute re-arm
@@ -3116,13 +3282,84 @@ async function run() {
   await click('#settingsBtn'); await waitFor(settingsOpen);
   check('Connection: reconnect at launch is shown disabled, with the reason, outside the desktop app', await js('document.querySelector(\'[data-fk="set-autoconnect"]\').disabled && /Web Bluetooth/.test(document.querySelector(\'[data-fk="set-pedal"]\').textContent)'));
   const soundRows = () => js('[...document.querySelectorAll(\'[data-fk^="set-snd-"]\')].map(r => r.querySelector(".set-label").textContent + ": " + [...r.querySelector("select").options].map(o => o.textContent).join(",")).join(" | ")');
-  check('Metronome → Sounds: Accent, Main beat and Subdivision, each with Click, Woodblock, Tick, Beep, Cowbell and Custom sample…',
-    (await soundRows()) === ['Accent', 'Main beat', 'Subdivision'].map(l => l + ': Click,Woodblock,Tick,Beep,Cowbell,Custom sample…').join(' | ') && (await js('document.querySelector(".set-sub").textContent')) === 'Sounds', await soundRows());
+  check('Metronome → Sounds: Accent, Main beat and Subdivision, each with Click, Woodblock, Low Woodblock, Warm Click, Tick, Beep, Cowbell and Custom sample…',
+    (await soundRows()) === ['Accent', 'Main beat', 'Subdivision'].map(l => l + ': Click,Woodblock,Low Woodblock,Warm Click,Tick,Beep,Cowbell,Custom sample…').join(' | ') && (await js('document.querySelector(".set-sub").textContent')) === 'Sounds', await soundRows());
   check('a sound row without a custom sample is just its menu and ▶ (no stray text)', await js('[...document.querySelectorAll(\'[data-fk^="set-snd-"] .set-ctl\')].every(c => c.childNodes.length === 2 && c.children.length === 2 && c.textContent === c.querySelector("select").textContent)'));
   check('outside the desktop app "Custom sample…" is disabled', await js('[...document.querySelectorAll(\'[data-fk^="set-sound-"] option[value=pick]\')].every(o => o.disabled)'));
   await setSel('set-sound-main', 'tick');
   await click('[data-fk="set-play-main"]');
   await checkSoon('▶ plays that role\'s sound', async () => (await js('__metro.state.lastVoice')) === 'tick');
+  await setSel('set-sound-main', 'lowWoodblock');
+  await click('[data-fk="set-play-main"]');
+  await checkSoon('▶ plays Low Woodblock', async () => (await js('__metro.state.lastVoice')) === 'lowWoodblock');
+  await setSel('set-sound-main', 'warmClick');
+  await click('[data-fk="set-play-main"]');
+  await checkSoon('▶ plays Warm Click', async () => (await js('__metro.state.lastVoice')) === 'warmClick');
+  check('subdivision pitch ratio is 1.25 (major third)', await M('m.ROLE_MIX.sub.pitch === 1.25'), await M('String(m.ROLE_MIX.sub.pitch)'));
+  // Offline render check: peak <= 0.95 across all 7 voices at 48 kHz & 44.1 kHz, >= +6 dB click RMS lift, preserved accent/normal contrast (>= 2.0 dB), lower pitch for new voices, and capped sample normalization.
+  const dsp = await js(`(async () => {
+    const stats = (buf) => {
+      const d = buf.getChannelData(0);
+      let sum = 0, peak = 0, zc = 0;
+      const z0 = Math.round(buf.sampleRate * 0.012), z1 = Math.min(d.length, Math.round(buf.sampleRate * 0.05));
+      for (let i = 0; i < d.length; i++) {
+        const x = d[i]; sum += x * x; const a = Math.abs(x); if (a > peak) peak = a;
+        if (i > z0 && i < z1 && ((d[i - 1] < 0 && x >= 0) || (d[i - 1] >= 0 && x < 0))) zc++;
+      }
+      return { rms: Math.sqrt(sum / d.length), peak, zc, finite: Number.isFinite(sum) && Number.isFinite(peak) };
+    };
+    const oldClick = async (accent) => {
+      const ctx = new OfflineAudioContext(1, 12000, 48000);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, 0);
+      g.gain.linearRampToValueAtTime(accent ? 1 : 0.7, 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0001, 0.06);
+      g.connect(ctx.destination);
+      const o = ctx.createOscillator(); o.type = 'square'; o.frequency.setValueAtTime(accent ? 1200 : 800, 0);
+      o.connect(g); o.start(0); o.stop(0.07);
+      return stats(await ctx.startRendering());
+    };
+    const voices = {};
+    const voices44 = {};
+    for (const id of __metro.VOICE_IDS) {
+      voices[id] = {
+        norm: stats(await __metro.renderVoiceOffline(id, { accent: false, vol: 1, sampleRate: 48000 })),
+        acc: stats(await __metro.renderVoiceOffline(id, { accent: true, vol: 1, sampleRate: 48000 })),
+      };
+      voices44[id] = {
+        norm: stats(await __metro.renderVoiceOffline(id, { accent: false, vol: 1, sampleRate: 44100 })),
+        acc: stats(await __metro.renderVoiceOffline(id, { accent: true, vol: 1, sampleRate: 44100 })),
+      };
+    }
+    const oc = await oldClick(false), oca = await oldClick(true);
+    const liftNorm = 20 * Math.log10(voices.click.norm.rms / oc.rms);
+    const liftAcc = 20 * Math.log10(voices.click.acc.rms / oca.rms);
+    const contrastClick = 20 * Math.log10(voices.click.acc.rms / voices.click.norm.rms);
+    const contrastClick60 = 20 * Math.log10(
+      stats(await __metro.renderVoiceOffline('click', { accent: true, vol: 0.6 })).rms /
+      stats(await __metro.renderVoiceOffline('click', { accent: false, vol: 0.6 })).rms
+    );
+    // Quiet buffer peak-normalizes to ~0.95; very quiet (-60 dBFS) caps at +30 dB; near-silence stays untouched.
+    const quiet = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
+    quiet.getChannelData(0).fill(0.2);
+    const qNorm = __metro.prepSample(quiet).getChannelData(0)[100];
+    const veryQuiet = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
+    veryQuiet.getChannelData(0).fill(0.001);
+    const vqNorm = __metro.prepSample(veryQuiet).getChannelData(0)[100];
+    const silent = new AudioBuffer({ numberOfChannels: 1, length: 1000, sampleRate: 48000 });
+    silent.getChannelData(0).fill(0.00001);
+    const sNorm = __metro.prepSample(silent).getChannelData(0)[100];
+    return { voices, voices44, liftNorm, liftAcc, contrastClick, contrastClick60, qNorm, vqNorm, sNorm, maxGain: __metro.SAMPLE_MAX_GAIN };
+  })()`);
+  const allBounded = [...Object.values(dsp.voices), ...Object.values(dsp.voices44)].every(v => v.norm.finite && v.acc.finite && v.norm.peak <= 0.95 && v.acc.peak <= 0.95 && v.norm.rms > 0.01);
+  check('metronome voice bus keeps all 7 voices bounded at 48 kHz and 44.1 kHz (peak <= 0.95, finite, audible)', allBounded, JSON.stringify({
+    r48: Object.fromEntries(Object.entries(dsp.voices).map(([k, v]) => [k, { pN: +v.norm.peak.toFixed(3), pA: +v.acc.peak.toFixed(3), rN: +v.norm.rms.toFixed(3) }])),
+    r44: Object.fromEntries(Object.entries(dsp.voices44).map(([k, v]) => [k, { pN: +v.norm.peak.toFixed(3), pA: +v.acc.peak.toFixed(3) }])),
+  }));
+  check('metronome loudness lift is >= +6 dB RMS on normal and accent click vs old graph', dsp.liftNorm >= 6 && dsp.liftAcc >= 6, `norm=+${dsp.liftNorm.toFixed(1)}dB acc=+${dsp.liftAcc.toFixed(1)}dB`);
+  check('metronome preserves accent vs normal contrast (>= 2.0 dB at 100% and 60%)', dsp.contrastClick >= 2.0 && dsp.contrastClick60 >= 2.0, `100%=${dsp.contrastClick.toFixed(2)}dB 60%=${dsp.contrastClick60.toFixed(2)}dB`);
+  check('lowWoodblock and warmClick are lower-pitched than woodblock and click', dsp.voices.lowWoodblock.norm.zc < dsp.voices.woodblock.norm.zc && dsp.voices.warmClick.norm.zc < dsp.voices.click.norm.zc, `zc lowWood=${dsp.voices.lowWoodblock.norm.zc} vs wood=${dsp.voices.woodblock.norm.zc}, warm=${dsp.voices.warmClick.norm.zc} vs click=${dsp.voices.click.norm.zc}`);
+  check('prepSample peak-normalizes quiet sample to ~0.95, caps gain at +30 dB, and leaves near-silence untouched', Math.abs(dsp.qNorm - 0.95) < 1e-4 && Math.abs(dsp.vqNorm - 0.001 * dsp.maxGain) < 1e-5 && dsp.vqNorm < 0.05 && Math.abs(dsp.sNorm - 0.00001) < 1e-6, `q=${dsp.qNorm} vq=${dsp.vqNorm} s=${dsp.sNorm}`);
   await setSel('set-sound-main', 'woodblock');
   check('each role\'s sound is stored with the metronome settings', await js('(() => { const m = JSON.parse(localStorage.getItem("metronome")); return m.sounds.main === "woodblock" && m.sounds.accent === "click" && m.sounds.sub === "click" && !("sound" in m); })()'));
   await js('{ const b = document.querySelector(\'[data-fk="set-bpm"]\'); b.value = "200"; b.dispatchEvent(new Event("change")); const v = document.querySelector(\'[data-fk="set-volume"]\'); v.value = "0.4"; v.dispatchEvent(new Event("input")); }');
@@ -3276,8 +3513,8 @@ async function run() {
     const longHit = wavBytes(3, 2, 48000, (_i, c) => (c ? -8192 : 16384));   // left +0.5, right −0.25
     await choose('accent', source('Long Hit.wav', longHit));
     await checkSoon('samples: a 3 s file is trimmed to 2 s, and says so', async () => (await toastNow()) === '“Long Hit.wav” is trimmed to its first 2 seconds.', toastNow);
-    check('samples: stereo is mixed to mono by averaging, not normalised (+0.5 and −0.25 → +0.125), faded out where cut',
-      await js('(() => { const b = __metro.samples.buffers.accent, d = b.getChannelData(0); return b.numberOfChannels === 1 && b.length === 96000 && Math.abs(d[1000] - 0.125) < 1e-3 && Math.abs(d[95999]) < 1e-3 && d[95700] > 0.12; })()'),
+    check('samples: stereo is mixed to mono by averaging and peak-normalised to ~0.95 (+0.5 and −0.25 → +0.95), faded out where cut',
+      await js('(() => { const b = __metro.samples.buffers.accent, d = b.getChannelData(0); return b.numberOfChannels === 1 && b.length === 96000 && Math.abs(d[1000] - 0.95) < 1e-3 && Math.abs(d[95999]) < 1e-3 && d[95700] > 0.9; })()'),
       await js('(() => { const b = __metro.samples.buffers.accent, d = b.getChannelData(0); return b.numberOfChannels + " ch, " + b.length + ", " + d[1000] + " … " + d[95999]; })()'));
     check('samples: the copy is the whole file', fs.readFileSync(path.join(sdir, 'accent.wav')).equals(longHit), stored());
     await js('document.querySelector(\'[data-fk="set-snd-sub"]\').scrollIntoView({ block: "center" })');
@@ -3330,7 +3567,7 @@ async function run() {
     await openSet();
     await choose('main', source('Clave.aiff', aiffBytes(0.2)));
     await checkSoon('samples: re-picking overwrites the role\'s copy (main.wav → main.aiff)', async () => stored() === 'main.aiff,sub.wav' && (await js('__metro.state.samples.main.name')) === 'Clave.aiff', stored);
-    check('samples: uncompressed AIFF is read (0.2 s at 44.1 kHz, first samples exact)', await js('(() => { const b = __metro.samples.buffers.main, d = b.getChannelData(0); return b.sampleRate === 44100 && b.length === 8820 && Math.abs(d[0] + 16000 / 32768) < 1e-6 && Math.abs(d[1] + 15990 / 32768) < 1e-6; })()'),
+    check('samples: uncompressed AIFF is read (0.2 s at 44.1 kHz, peak-normalised to ~0.95 with exact ratios)', await js('(() => { const b = __metro.samples.buffers.main, d = b.getChannelData(0); return b.sampleRate === 44100 && b.length === 8820 && Math.abs(d[0] + 0.95) < 1e-5 && Math.abs(d[1] + 0.95 * (15990 / 16000)) < 1e-5; })()'),
       await js('(() => { const b = __metro.samples.buffers.main; return b && b.sampleRate + " " + b.length + " " + b.getChannelData(0)[0]; })()'));
     // Rejected files change nothing.
     const unchanged = async () => stored() === 'main.aiff,sub.wav' && await js('__metro.state.samples.main.name === "Clave.aiff" && __metro.samples.buffers.main.length === 8820 && document.querySelector(\'[data-fk="set-sound-main"]\').value === "custom"');
@@ -4049,9 +4286,11 @@ async function run() {
     await checkSoon('a fake pedal connects through the page\'s real connect code (no demo)', () => js('state.connected && !__ui.demo && state.device === fakeA.device && fakeA.device.gatt.connected'));
 
     // (a) the link drops, but the OS still holds it: Chromium reports gattserverdisconnected while gatt.connected is true.
+    await js('state.tuner.baseFrequency = 432; state.tuner.muted = true; state.tuner.live = false; state.tuner.open = true; document.getElementById("tunerOverlay").hidden = false;');
     n0 = await txCount();
     await js('fakeA.emit()');
     await checkSoon('the link drops (gattserverdisconnected) while the OS still holds it: Disconnected, gatt.disconnect() called, no reference kept', () => js('!state.connected && __bt.released(fakeA) && state.server === null && state.c304 === null && state.c305 === null'), async () => JSON.stringify(await js('({ connected: state.connected, gatt: fakeA.device.gatt.connected, disconnects: fakeA.disconnects, kept: __ble.devices.has(fakeA.device), dev: !!state.device })')));
+    check('… and closes the tuner and resets baseFrequency=440, muted=false, live=true', await js('!state.tuner.open && document.getElementById("tunerOverlay").hidden && state.tuner.baseFrequency === 440 && state.tuner.muted === false && state.tuner.live === true'));
     check('… the Activity log says the link was released while it was still open', await btLog(n0, '/^Bluetooth link to Neural DSP Nano Cortex released \\(it was still open\\)\\.$/'));
 
     // (a) a write fails because the link is gone (no event came): disconnected and released.
@@ -7643,23 +7882,70 @@ async function run() {
       await discardEdits();
 
       // 7. Preset switch mid-import stops immediately: capture log mark BEFORE switching, NO fake dirty reset!
+      // Synchronize deterministically on the write/notify pipeline instead of racing a wall-clock writeDelay against
+      // the demo's 30ms dirty notification timer: let Step 0 (Gate) complete, pause Step 1 (TX Amp gain) in-flight
+      // until every queued preset-3 type-115 dirty notification has been delivered, then atomically switch to preset 4
+      // and release the held write so zero stale notify timers remain pending.
       nextOpenPath = exportedFile;
-      await js('__demo.hooks.writeDelay = 150; 0');
-      await click('#importBtn');
-      await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
-      await click('.modal-bg .modal .row button.primary');
-      // Wait for first write's 30ms dirty notification to land on preset 3 while write 1 is still in flight (150ms),
-      // so zero stale preset-3 notify timers remain pending when we switch to preset 4.
-      await waitFor('__ui.presetIOBusy && state.presetDirty');
-      // Capture log sequence atomically BEFORE triggering the preset switch (never call settle() mid-import!).
-      const switchMark = await js('(() => { const m = __ui.logSeq; NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); return m; })()');
-      await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
-      await sleep(200);
-      const abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
-      const leakedTx = (await txSince(switchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
-      const p4State = await js('({ preset: state.selectedPreset, dirty: state.presetDirty, pre1: state.blocks.pre1.model, pre2: state.blocks.pre2.model, post1: state.blocks.post1.model, post2: state.blocks.post2.model })');
+      await js(`(() => {
+        const origWrite = state.c304.writeValueWithResponse.bind(state.c304);
+        const origOnC305 = window.onC305;
+        let releaseGate = null;
+        const gatePromise = new Promise((r) => { releaseGate = r; });
+        const DIRTY_TYPES = new Set([26, 28, 31, 94, 99, 136]);
+        const gate = {
+          expected115: 0,
+          received115: 0,
+          paused: false,
+          release() { if (releaseGate) { const fn = releaseGate; releaseGate = null; fn(); } },
+          restore() {
+            this.release();
+            if (state.c304 && state.c304.writeValueWithResponse === wrappedWrite) state.c304.writeValueWithResponse = origWrite;
+            if (window.onC305 === wrappedOnC305) window.onC305 = origOnC305;
+            delete window.__importSwitchGate;
+          },
+        };
+        const wrappedOnC305 = (e) => {
+          const buf = e && e.target && e.target.value && e.target.value.buffer;
+          if (buf && frameType(new Uint8Array(buf)) === MSG.PresetDirtyStateChanged) gate.received115++;
+          return origOnC305(e);
+        };
+        const wrappedWrite = async (bytes) => {
+          const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          const t = frameType(u);
+          if (DIRTY_TYPES.has(t)) gate.expected115++;
+          const label = (window.__ui.logs.at(-1) || { text: '' }).text;
+          const res = await origWrite(bytes);
+          if (!gate.paused && label.startsWith('TX Amp gain')) {
+            gate.paused = true;
+            await gatePromise;
+          }
+          return res;
+        };
+        window.onC305 = wrappedOnC305;
+        state.c304.writeValueWithResponse = wrappedWrite;
+        window.__importSwitchGate = gate;
+        return 0;
+      })()`);
+      let switchMark, abortTxt, leakedTx, p4State;
+      try {
+        await click('#importBtn');
+        await waitFor('!!document.querySelector(\'[data-fk="preset-import-modal"]\')');
+        await click('.modal-bg .modal .row button.primary');
+        await waitFor('window.__importSwitchGate && __importSwitchGate.paused && __importSwitchGate.expected115 > 0 && __importSwitchGate.received115 >= __importSwitchGate.expected115 && __ui.presetIOBusy && state.presetDirty', 10000);
+        // Capture log sequence, trigger preset switch, and release the held write atomically (never call settle() mid-import!).
+        switchMark = await js('(() => { const m = __ui.logSeq; NanoLive.loadStarts(); state.selectedPreset = 4; __demo.load(4); NanoLive.presetKnown(); window.__importSwitchGate.release(); return m; })()');
+        await waitFor('!!document.querySelector(\'[data-fk="import-aborted"]\')', 10000);
+        await sleep(200);
+        abortTxt = await js('document.querySelector(\'[data-fk="import-aborted"]\').textContent');
+        leakedTx = (await txSince(switchMark)).filter((t) => !/^TX (Expression assignments request|Current preset state request)/.test(t));
+        p4State = await js('({ preset: state.selectedPreset, dirty: state.presetDirty, pre1: state.blocks.pre1.model, pre2: state.blocks.pre2.model, post1: state.blocks.post1.model, post2: state.blocks.post2.model })');
+      } finally {
+        await js('window.__importSwitchGate && window.__importSwitchGate.restore(); 0');
+      }
       check('preset switch mid-import stops immediately: preset 4 stays clean (without fake reset) with its own FX intact and zero leaked edit writes',
         /switched to another preset mid-import/i.test(abortTxt) && /Nothing was saved/i.test(abortTxt)
+        && !/\b0 settings sent before stopping/i.test(abortTxt)
         && p4State.preset === 4 && p4State.dirty === false
         && p4State.pre1 === 'OD250' && p4State.pre2 === 'Utility Gate' && p4State.post1 === 'Parametric 3' && p4State.post2 === 'None'
         && leakedTx.length === 0,
@@ -8829,6 +9115,7 @@ async function run() {
     await waitFor('document.querySelector(\'[data-fk="lib-insp-name"]\')?.textContent === "Cloud IR Stage"', 5000);
 
     // Open Export JSON… modal -> check IR WAV checkbox is OFF by default and NO capture export option exists!
+    const exportsBefore = agentT.exports.length;
     agentT.nextExportFilename = 'stage-no-ir.nano-preset.json';
     await click('[data-fk="lib-export-btn"]');
     await waitFor('!!document.querySelector(\'[data-fk="lib-export-modal"]\')', 4000);
@@ -8839,15 +9126,15 @@ async function run() {
     })()`);
     await click('.modal-bg .modal .row button.primary');
     await waitFor('!document.querySelector(".modal-bg")', 5000);
-
-    const exportedDirs = fs.readdirSync(agentT.libraryExportsDir);
-    const expOffDir = path.join(agentT.libraryExportsDir, exportedDirs[0]);
-    const expOffJson = JSON.parse(fs.readFileSync(path.join(expOffDir, 'stage-no-ir.nano-preset.json'), 'utf8'));
+    const expOffRec = await agentT.waitForExport(exportsBefore, 'preset', 10000);
+    const expOffDir = expOffRec.subDir;
+    const expOffJson = JSON.parse(fs.readFileSync(expOffRec.targetPath, 'utf8'));
     check('Phase C Export JSON: IR WAV checkbox is OFF by default, no capture export offered, exported JSON omits cab.wav',
       exportModalState.exists === true && exportModalState.checked === false && exportModalState.disabled === false
       && exportModalState.mentionsCaptureExport === false
+      && expOffRec.res && expOffRec.res.ok && path.basename(expOffRec.targetPath) === 'stage-no-ir.nano-preset.json'
       && !expOffJson.preset.cab.wav && !fs.existsSync(path.join(expOffDir, 'irs')),
-      JSON.stringify({ exportModalState, hasWav: Boolean(expOffJson.preset.cab.wav) }));
+      JSON.stringify({ exportModalState, exportRes: expOffRec.res, hasWav: Boolean(expOffJson.preset.cab.wav) }));
 
     // Also test dropping a .nano-backup.json -> offers Add to Backups / Extract modal -> Add to Backups!
     const backupDropPromise = js(`__libraryUI.handleDroppedPayloads([{
@@ -9207,8 +9494,9 @@ async function run() {
       })()`);
 
       // Test Export Report (.txt)… button
+      const reportsBefore = agentT.exports.length;
       await click('[data-fk="restore-export-report-btn"]');
-      await sleep(150);
+      await agentT.waitForExport(reportsBefore, 'restore-report', 10000);
       await click('.modal-bg .modal .row button.primary');
       await waitFor('!document.querySelector(".modal-bg")', 4000);
 

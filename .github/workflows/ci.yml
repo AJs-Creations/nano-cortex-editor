@@ -58,6 +58,8 @@ jobs:
       - run: npm ci
       - run: npm run build:core
       - run: git diff --exit-code pro/core.js
+      - name: Windows lock path & reparse-tag tests
+        run: npm run test:lock
 
   ux-test:
     runs-on: macos-latest
@@ -76,6 +78,7 @@ jobs:
         with:
           name: ux-test-output
           path: test-output/
+          retention-days: 7
 
   # The same UX test on Linux under a virtual display. Not one of the required checks on staging/main.
   ux-test-linux:
@@ -101,3 +104,4 @@ jobs:
         with:
           name: ux-test-output-linux
           path: test-output/
+          retention-days: 7

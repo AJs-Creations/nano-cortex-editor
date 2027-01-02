@@ -1,0 +1,35 @@
+Guard and clamp tuner reference pitch (field 46) and mute (field 63) in state dumps while the tuner is open, and
+reset tuner settings on disconnect (and in demo stop via forgetPedal) so no stale state survives across links.
+Applies on top of 0010.
+
+--- a/editor/index.html
++++ b/editor/index.html
+@@ -3975,6 +3975,9 @@
+       state.presetSlots = { a1: -1, b1: -1, a2: -1, b2: -1 };
+       state.selectedPreset = 0;
+       state.library = { factory: [], user: [], irFactory: [], irUser: [], loaded: false, requested: false };
++      state.tuner.baseFrequency = 440;
++      state.tuner.muted = false;
++      state.tuner.live = true;
+     }
+ 
+     function onDisconnected() {
+@@ -4156,11 +4159,14 @@
+       state.presetSlots = { a1: varintField(14, 0), b1: varintField(15, 0), a2: varintField(38, 0), b2: varintField(39, 0) };
+       state.fourPresetMode = Boolean(varintField(37, 0));
+       state.presetDirty = Boolean(varintField(41, 0));
+-      const tunerFreq = fields[46] && fields[46][0];
+-      if (tunerFreq && tunerFreq.wire === 5) {
+-        state.tuner.baseFrequency = Math.round(new DataView(Uint8Array.from(tunerFreq.raw).buffer).getFloat32(0, true)) || 440;
++      if (!state.tuner.open) {
++        const tunerFreq = fields[46] && fields[46][0];
++        if (tunerFreq && tunerFreq.wire === 5 && tunerFreq.raw.length === 4) {
++          const raw = new DataView(Uint8Array.from(tunerFreq.raw).buffer).getFloat32(0, true);
++          state.tuner.baseFrequency = Number.isFinite(raw) && raw > 0 ? Math.max(400, Math.min(480, Math.round(raw))) : 440;
++        }
++        state.tuner.muted = Boolean(varintField(63, 0));
+       }
+-      state.tuner.muted = Boolean(varintField(63, 0));
+       // 24 firmwareVersion ("2.3.0+05c36621"), 55 tempoIsGlobal, 56 tempo (float32), 61 externalMidiClockRunning
+       if (fields[24] && fields[24][0] && fields[24][0].wire === 2) metro.firmware = utf8(fields[24][0].raw);
+       const tempoField = fields[56] && fields[56][0];

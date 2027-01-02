@@ -382,6 +382,12 @@ html.preset-dragging, html.preset-dragging * { cursor: grabbing !important; }
 .knob:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
 .knob.locked { opacity: .38; }
 .knob.locked svg { cursor: not-allowed; }
+.knob.device-wide .label { text-decoration: underline dotted var(--dim); text-underline-offset: 3px; cursor: help; }
+.knob .knob-tag {
+  margin-top: 2px; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--raised); color: var(--dim);
+  font-size: 10px; line-height: 1.3; white-space: nowrap; cursor: help;
+}
 .knob .arc-bg { stroke: #373737; }
 .knob .arc { stroke: var(--c, var(--accent)); }
 .knob .cap { fill: url(#capGrad); stroke: #121212; }
@@ -653,7 +659,7 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 
 /* ---- tuner */
 .tuner { position: fixed; inset: 0; z-index: 45; display: flex; align-items: center; justify-content: center; background: #0008; }
-.tuner-card { width: min(420px, calc(100% - 32px)); padding: 26px 24px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 60px #000c; text-align: center; }
+.tuner-card { width: min(460px, calc(100% - 32px)); padding: 26px 24px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 60px #000c; text-align: center; }
 .tuner-note { font-size: 64px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; min-height: 64px; }
 .tuner-scale { position: relative; height: 14px; margin: 18px 10px 6px; border-radius: 7px; background: linear-gradient(90deg, var(--danger), var(--raised-hi) 45%, var(--raised-hi) 55%, var(--danger)); }
 .tuner-scale::before { content: ''; position: absolute; left: 50%; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--text); opacity: .6; }
@@ -661,8 +667,10 @@ body:not(.dev-tools) .dev-only { display: none !important; }
 .tuner.in-tune .tuner-needle, .tuner.in-tune .tuner-note { color: var(--ok); background-color: var(--ok); }
 .tuner.in-tune .tuner-note { background: none; }
 .tuner-cents { min-height: 20px; color: var(--dim); font-variant-numeric: tabular-nums; }
-.tuner-row { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 16px; color: var(--dim); font-size: 13px; }
-.tuner-row input { width: 64px; padding: 4px 6px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-sm); font: inherit; }
+.tuner-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; color: var(--dim); font-size: 13px; }
+.tuner-ref { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.tuner-stepper input { width: 44px; padding: 0; border: 0; background: none; border-radius: 0; }
+.tuner-stepper button:disabled { opacity: .4; cursor: default; }
 .tuner-row .btn.on { background: var(--warn); color: #000; }
 
 /* ---- session recording */
