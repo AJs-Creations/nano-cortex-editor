@@ -1583,31 +1583,38 @@ async function run() {
   // ---------------------------------------------------------------- tuner reference pitch (A4, 400-480 Hz)
   await click('#tunerBtn');
   await checkSoon('tuner opens with Reference A4 label and 440 Hz', 'state.tuner.open && document.querySelector("#tunerOverlay label[for=\\"tunerFreq\\"]")?.textContent === "Reference A4" && document.getElementById("tunerFreq").value === "440"');
+  // Earlier tuner test left state.tuner.muted === true (closeTuner preserves muted), so explicitly unmute first.
+  if (await js('state.tuner.muted')) {
+    n0 = await mark();
+    await click('#tunerMute');
+    await txWait(n0, t => t.some(x => /^TX Tuner settings \(440 Hz\): /.test(x)));
+  }
+  check('reference pitch test starts unmuted', await js('state.tuner.muted === false && document.getElementById("tunerMute").getAttribute("aria-pressed") === "false"'));
   // − / + steppers update baseFrequency and TX type 127 field 5 float32 bytes
   n0 = await mark();
   await click('#tunerFreqDown');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(439 Hz\)/.test(x)));
-  check('tuner − stepper decrements to 439 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 439 && document.getElementById("tunerFreq").value === "439"') && tx.some(x => /^TX Tuner settings \(439 Hz\): .*2D 00 00 DB 43 .*7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  check('tuner − stepper decrements to 439 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 439 && document.getElementById("tunerFreq").value === "439"') && tx.some(x => /^TX Tuner settings \(439 Hz\): .*2D 00 80 DB 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   n0 = await mark();
   await click('#tunerFreqUp');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(440 Hz\)/.test(x)));
-  check('tuner + stepper increments back to 440 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && tx.some(x => /^TX Tuner settings \(440 Hz\): .*2D 00 00 DC 43 .*7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  check('tuner + stepper increments back to 440 Hz and sends type 127 field 5', await js('state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && tx.some(x => /^TX Tuner settings \(440 Hz\): .*2D 00 00 DC 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   // Typing 432 + Enter sends 00 00 D8 43 and demo stateDump reports field 46
   n0 = await mark();
   await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('432'); await key('Return');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz\)/.test(x)));
-  check('typing 432 + Enter sends 432 Hz float32 (00 00 D8 43)', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432" && document.activeElement.id !== "tunerFreq"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 .*7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  check('typing 432 + Enter sends 432 Hz float32 (00 00 D8 43)', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432" && document.activeElement.id !== "tunerFreq"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   check('demo stateDump reports tuner field 46 as 432 Hz', await js('(() => { const f = framePayloadFields(__demo.stateDump()); return f[46] && f[46][0] && Math.round(new DataView(Uint8Array.from(f[46][0].raw).buffer).getFloat32(0, true)) === 432; })()'));
-  // ArrowUp / ArrowDown inside #tunerFreq step cleanly
+  // Up / Down inside #tunerFreq step cleanly (Electron key names: Up / Down)
   await click('#tunerFreq');
   n0 = await mark();
-  await key('ArrowUp');
+  await key('Up');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(433 Hz\)/.test(x)));
-  check('ArrowUp inside #tunerFreq steps to 433 Hz', await js('state.tuner.baseFrequency === 433 && document.getElementById("tunerFreq").value === "433"') && tx.length > 0, JSON.stringify(tx));
+  check('Up inside #tunerFreq steps to 433 Hz', await js('state.tuner.baseFrequency === 433 && document.getElementById("tunerFreq").value === "433"') && tx.some(x => /^TX Tuner settings \(433 Hz\): .*2D 00 80 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   n0 = await mark();
-  await key('ArrowDown');
+  await key('Down');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz\)/.test(x)));
-  check('ArrowDown inside #tunerFreq steps back to 432 Hz', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && tx.length > 0, JSON.stringify(tx));
+  check('Down inside #tunerFreq steps back to 432 Hz', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && tx.some(x => /^TX Tuner settings \(432 Hz\): .*2D 00 00 D8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   // Clearing input reverts to previous Hz (does NOT send 400)
   n0 = await mark();
   await js('{ const f = document.getElementById("tunerFreq"); f.focus(); f.value = ""; }');
@@ -1618,23 +1625,31 @@ async function run() {
   await js('{ const f = document.getElementById("tunerFreq"); f.focus(); f.value = ""; f.blur(); }');
   await settle({ quiet: 300 });
   check('empty input + blur reverts to 432 Hz without sending 400', await js('state.tuner.baseFrequency === 432 && document.getElementById("tunerFreq").value === "432"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  // Typing 450 without committing and pressing Up steps from typed value (451, not 433)
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('450');
+  await key('Up');
+  tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(451 Hz\)/.test(x)));
+  check('Up after typing 450 at 432 steps to 451 Hz', await js('state.tuner.baseFrequency === 451 && document.getElementById("tunerFreq").value === "451"') && tx.some(x => /^TX Tuner settings \(451 Hz\): .*2D 00 80 E1 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   // Typing 500 + Enter clamps to 480 and visibly displays 480; 350 clamps to 400
   n0 = await mark();
   await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('500'); await key('Return');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(480 Hz\)/.test(x)));
-  check('typing 500 + Enter clamps, sends 480, displays 480, and disables +', await js('state.tuner.baseFrequency === 480 && document.getElementById("tunerFreq").value === "480" && document.getElementById("tunerFreqUp").disabled') && tx.length > 0, JSON.stringify(tx));
+  check('typing 500 + Enter clamps, sends 480, displays 480, and disables +', await js('state.tuner.baseFrequency === 480 && document.getElementById("tunerFreq").value === "480" && document.getElementById("tunerFreqUp").disabled') && tx.some(x => /^TX Tuner settings \(480 Hz\): .*2D 00 00 F0 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   n0 = await mark();
   await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('350'); await key('Return');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(400 Hz\)/.test(x)));
-  check('typing 350 + Enter clamps, sends 400, displays 400, and disables −', await js('state.tuner.baseFrequency === 400 && document.getElementById("tunerFreq").value === "400" && document.getElementById("tunerFreqDown").disabled') && tx.length > 0, JSON.stringify(tx));
+  check('typing 350 + Enter clamps, sends 400, displays 400, and disables −', await js('state.tuner.baseFrequency === 400 && document.getElementById("tunerFreq").value === "400" && document.getElementById("tunerFreqDown").disabled') && tx.some(x => /^TX Tuner settings \(400 Hz\): .*2D 00 00 C8 43 30 01 38 00 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   // Changing reference pitch preserves state.tuner.muted (and demo stateDump emits field 63)
+  check('tuner is unmuted before testing mute preservation', await js('state.tuner.muted === false'));
   n0 = await mark();
   await click('#tunerMute');
   await txWait(n0, t => t.some(x => /^TX Tuner settings \(400 Hz, muted\)/.test(x)));
+  check('mute toggle transitions false -> true', await js('state.tuner.muted === true && document.getElementById("tunerMute").getAttribute("aria-pressed") === "true"'));
   n0 = await mark();
   await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('432'); await key('Return');
   tx = await txWait(n0, t => t.some(x => /^TX Tuner settings \(432 Hz, muted\)/.test(x)));
-  check('changing reference pitch preserves muted state and demo reports field 63', await js('state.tuner.muted === true && state.tuner.baseFrequency === 432 && (() => { const f = framePayloadFields(__demo.stateDump()); return f[63] && f[63][0] && f[63][0].value === 1; })()') && tx.some(x => /38 01 7F 00 00 00$/.test(x)), JSON.stringify(tx));
+  check('changing reference pitch preserves muted state and demo reports field 63', await js('state.tuner.muted === true && state.tuner.baseFrequency === 432 && (() => { const f = framePayloadFields(__demo.stateDump()); return f[63] && f[63][0] && f[63][0].value === 1; })()') && tx.some(x => /^TX Tuner settings \(432 Hz, muted\): .*2D 00 00 D8 43 30 01 38 01 7F 00 00 00$/.test(x)), JSON.stringify(tx));
   // Escape inside #tunerFreq reverts text and keeps tuner open; second Escape closes it
   n0 = await mark();
   await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('450');
@@ -1678,6 +1693,15 @@ async function run() {
   // Reset both UI state and demo pedal back to default 440 Hz / unmuted for subsequent tests (real onDisconnected is checked below).
   await js('openTuner(false); setTunerOption({ baseFrequency: 440, muted: false }); closeTuner(true); renderTuner();');
   await checkSoon('tuner back at 440 Hz, unmuted, closed', '!state.tuner.open && state.tuner.baseFrequency === 440 && !state.tuner.muted && document.getElementById("tunerFreq").value === "440"');
+  // P2-2: blur/change fired when disconnect or close hides the overlay must revert stale typed Hz instead of overwriting 440
+  await click('#tunerBtn');
+  await checkSoon('tuner reopens for disconnect-blur check', 'state.tuner.open && state.tuner.baseFrequency === 440');
+  n0 = await mark();
+  await click('#tunerFreq'); await js('document.getElementById("tunerFreq").select()'); await type('465');
+  await js('{ const f = document.getElementById("tunerFreq"); state.tuner.baseFrequency = 440; state.tuner.muted = false; state.tuner.live = true; closeTuner(false); if (document.activeElement === f) f.blur(); else f.dispatchEvent(new FocusEvent("blur")); }');
+  await settle({ quiet: 300 });
+  check('blur after close/disconnect reverts to 440 without committing stale 465', await js('!state.tuner.open && state.tuner.baseFrequency === 440 && document.getElementById("tunerFreq").value === "440"') && (await txSince(n0)).filter(x => /^TX Tuner/.test(x)).length === 0, JSON.stringify(await txSince(n0)));
+  await js('openTuner(false); closeTuner(true); renderTuner();');
   await settle();
 
   // ---------------------------------------------------------------- header Mute and the tuner's mute re-arm

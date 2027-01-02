@@ -1041,6 +1041,7 @@
   }
   function commitTunerFreq() {
     const f = $('tunerFreq');
+    if (!state.tuner.open) { f.value = String(state.tuner.baseFrequency); return; }
     const raw = f.value.trim();
     const num = Number(raw);
     if (!raw || !Number.isFinite(num) || num <= 0 || f.validity?.badInput) {
@@ -1061,7 +1062,15 @@
     e.stopPropagation();
     if (e.key === 'Enter') { e.preventDefault(); commitTunerFreq(); e.target.blur(); }
     else if (e.key === 'Escape') { e.preventDefault(); e.target.value = String(state.tuner.baseFrequency); e.target.blur(); }
-    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); setTunerFreq(state.tuner.baseFrequency + (e.key === 'ArrowUp' ? 1 : -1)); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const raw = e.target.value.trim();
+      const typed = Number(raw);
+      const base = raw && Number.isFinite(typed) && typed > 0 && !e.target.validity?.badInput
+        ? clampTunerHz(typed)
+        : state.tuner.baseFrequency;
+      setTunerFreq(base + (e.key === 'ArrowUp' ? 1 : -1));
+    }
   });
 
   // ------------------------------------------------------------------ metronome
