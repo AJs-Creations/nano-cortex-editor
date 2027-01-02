@@ -1015,6 +1015,8 @@
   };
 
   // ------------------------------------------------------------------ tuner
+  const TUNER_MIN_HZ = 400, TUNER_MAX_HZ = 480;
+  const clampTunerHz = (hz) => Math.max(TUNER_MIN_HZ, Math.min(TUNER_MAX_HZ, Math.round(hz)));
   function toggleTuner() {
     if (!state.connected) { toast('Connect your Nano Cortex to use the tuner'); return; }
     if (state.tuner.open) closeTuner(); else openTuner(false);
@@ -1028,14 +1030,47 @@
     mute.setAttribute('aria-pressed', String(state.tuner.muted));
     const f = $('tunerFreq');
     if (document.activeElement !== f) f.value = String(state.tuner.baseFrequency);
+    $('tunerFreqDown').disabled = state.tuner.baseFrequency <= TUNER_MIN_HZ;
+    $('tunerFreqUp').disabled = state.tuner.baseFrequency >= TUNER_MAX_HZ;
+  }
+  function setTunerFreq(hz) {
+    const next = clampTunerHz(hz);
+    if (next !== state.tuner.baseFrequency) setTunerOption({ baseFrequency: next });
+    $('tunerFreq').value = String(state.tuner.baseFrequency);
+    renderTuner();
+  }
+  function commitTunerFreq() {
+    const f = $('tunerFreq');
+    if (!state.tuner.open) { f.value = String(state.tuner.baseFrequency); return; }
+    const raw = f.value.trim();
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num <= 0 || f.validity?.badInput) {
+      f.value = String(state.tuner.baseFrequency);
+      renderTuner();
+      return;
+    }
+    setTunerFreq(num);
   }
   $('tunerClose').addEventListener('click', () => { closeTuner(); renderTuner(); });
   $('tunerOverlay').addEventListener('click', (e) => { if (e.target === e.currentTarget) { closeTuner(); renderTuner(); } }); // backdrop click closes
   $('tunerMute').addEventListener('click', () => { setTunerOption({ muted: !state.tuner.muted }); renderTuner(); });
-  $('tunerFreq').addEventListener('change', (e) => {
-    const hz = Math.round(Number(e.target.value));
-    setTunerOption({ baseFrequency: Number.isFinite(hz) ? Math.max(400, Math.min(480, hz)) : 440 });
-    renderTuner();
+  $('tunerFreqDown').addEventListener('click', () => setTunerFreq(state.tuner.baseFrequency - 1));
+  $('tunerFreqUp').addEventListener('click', () => setTunerFreq(state.tuner.baseFrequency + 1));
+  $('tunerFreq').addEventListener('change', commitTunerFreq);
+  $('tunerFreq').addEventListener('blur', commitTunerFreq);
+  $('tunerFreq').addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); commitTunerFreq(); e.target.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.target.value = String(state.tuner.baseFrequency); e.target.blur(); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const raw = e.target.value.trim();
+      const typed = Number(raw);
+      const base = raw && Number.isFinite(typed) && typed > 0 && !e.target.validity?.badInput
+        ? clampTunerHz(typed)
+        : state.tuner.baseFrequency;
+      setTunerFreq(base + (e.key === 'ArrowUp' ? 1 : -1));
+    }
   });
 
   // ------------------------------------------------------------------ metronome
@@ -10741,11 +10776,14 @@
     // The (demo) pedal's footswitch slots, 0-based preset indices; reported in the state dump as fields 14/15/38/39.
     const fsSlots = { a1: 0, b1: 2, a2: 6, b2: 14 };
     const FS_FIELDS = [['a1', 5], ['b1', 6], ['a2', 7], ['b2', 8]];
-    // The footswitch part of a type-2 state dump: 13 current preset, 14 IA, 15 IB, 38 IIA, 39 IIB; zeros omitted.
+    // The footswitch and tuner parts of a type-2 state dump: 13 current preset, 14 IA, 15 IB, 38 IIA, 39 IIB, 46 tuner baseFrequency, 63 tuner muted; zeros omitted.
+    let tunerFreqHz = 440, tunerMuted = false;
     function stateDump() {
       const out = [];
       const put = (tag, value) => { if (value) out.push(...tag, ...encodeVarint(value)); };
       put([0x68], state.selectedPreset - 1); put([0x70], fsSlots.a1); put([0x78], fsSlots.b1); put([0xB0, 0x02], fsSlots.a2); put([0xB8, 0x02], fsSlots.b2);
+      out.push(0xF5, 0x02, ...float32LE(tunerFreqHz));
+      put([0xF8, 0x03], tunerMuted ? 1 : 0);
       return buildFrame(out, 2);
     }
     // What the core's state-dump parse does with those fields (the full parse would need a whole dump).
@@ -11046,7 +11084,16 @@
         render();
       } else if (type === MSG.TunerMode) {
         const f = framePayloadFields(bytes);
-        tunerDemo(Boolean(f[4] && f[4][0] && f[4][0].value));
+        const on = Boolean(f[4] && f[4][0] && f[4][0].value);
+        if (on) {
+          const fq = f[5] && f[5][0];
+          if (fq && fq.wire === 5 && fq.raw.length === 4) {
+            const raw = new DataView(Uint8Array.from(fq.raw).buffer).getFloat32(0, true);
+            if (Number.isFinite(raw) && raw > 0) tunerFreqHz = Math.max(400, Math.min(480, Math.round(raw)));
+          }
+          if (f[7] && f[7][0] && f[7][0].wire === 0) tunerMuted = Boolean(f[7][0].value);
+        }
+        tunerDemo(on);
       } else if (type === NanoTransfer.MSG_PREVIEW_CAPTURE) {
         previewReply(Array.from(bytes.slice(2, bytes.length - 4)));
       } else if (type === NanoTransfer.MSG_DOWNLOAD_IR) {

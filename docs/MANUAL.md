@@ -369,8 +369,10 @@ Press **T** or click **Tuner** in the header.
 ![The tuner showing E, a needle at +13.7 cents, the 440 Hz reference, Mute and Close](images/tuner.png)
 
 The tuner shows the note and how many cents sharp or flat you are; the needle centres when you are in tune. The pedal
-only reports pitch while a string is sounding. Set the **Reference** (400–480 Hz, default 440) and click **Mute** to
-silence the pedal's output while you tune. **Esc** or **Close** ends the tuner. If the guitar input was muted
+only reports pitch while a string is sounding. Set **Reference A4** (400–480 Hz, default 440) with **−** / **+**, the
+arrow keys, or by typing a number and pressing **Enter**; leaving the field empty reverts to the previous value, and
+pressing **Esc** while editing the field reverts your edit without closing the tuner. Click **Mute** to silence the
+pedal's output while you tune. **Esc** (outside the field) or **Close** ends the tuner. If the guitar input was muted
 (header **Mute**) when you opened the tuner, it is muted again when the tuner closes.
 
 ## 10. Metronome
